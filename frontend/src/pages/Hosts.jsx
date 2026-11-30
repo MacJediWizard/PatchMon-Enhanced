@@ -34,6 +34,7 @@ import {
 	Trash2,
 	Wifi,
 	WifiOff,
+	Wrench,
 	X,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -47,8 +48,11 @@ import {
 import InlineEdit from "../components/InlineEdit";
 import InlineMultiGroupEdit from "../components/InlineMultiGroupEdit";
 import InlineToggle from "../components/InlineToggle";
+import PatchWizard from "../components/PatchWizard";
 import ModalPortal from "../components/ui/ModalPortal";
 import Tooltip from "../components/ui/Tooltip";
+import { useAuth } from "../contexts/AuthContext";
+import { useToast } from "../contexts/ToastContext";
 import {
 	HOSTS_SORT_FIELDS,
 	useHostsUrlFilters,
@@ -70,6 +74,7 @@ import {
 	countGroupMembers,
 	groupCheckState,
 } from "../utils/bulkGroupChanges";
+import { resolvePatchHosts } from "../utils/bulkPatchHosts";
 import {
 	hasConfigVersionMismatch,
 	hasHostIdMismatch,
@@ -146,6 +151,9 @@ const Hosts = () => {
 	);
 	const [showBulkAssignModal, setShowBulkAssignModal] = useState(false);
 	const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
+	const [bulkPatchHosts, setBulkPatchHosts] = useState(null);
+	const { canManagePatching, hasModule } = useAuth();
+	const toast = useToast();
 	const [bulkFetchReportMessage, setBulkFetchReportMessage] = useState({
 		text: "",
 		type: "success", // "success" or "error"
@@ -847,6 +855,43 @@ const Hosts = () => {
 
 	const handleBulkFetchReport = () => {
 		bulkFetchReportMutation.mutate(selectedHosts);
+	};
+
+	// The wizard works on a snapshot of the selection taken when it opens, so a
+	// table refetch or page change underneath cannot change what gets patched.
+	const bulkPatchMutation = useMutation({
+		mutationFn: (hostIds) =>
+			resolvePatchHosts(hostIds, hosts, (id) =>
+				dashboardAPI.getHostDetail(id).then((res) => res.data),
+			),
+		onSuccess: ({ hosts: presetHosts, missing }) => {
+			if (missing.length > 0) {
+				toast.warning(
+					`${missing.length} selected host${missing.length !== 1 ? "s no longer exist" : " no longer exists"} and will not be patched.`,
+				);
+			}
+			if (presetHosts.length > 0) setBulkPatchHosts(presetHosts);
+		},
+		onError: (err) =>
+			toast.error(
+				`Could not load the selected hosts: ${err.response?.data?.error || err.message}`,
+			),
+	});
+
+	const handleBulkPatchSuccess = (mode, info) => {
+		queryClient.invalidateQueries({ queryKey: ["patching-runs"] });
+		queryClient.invalidateQueries({ queryKey: ["patching-dashboard"] });
+		const runs = info?.runs || [];
+		const count = `${runs.length} patch run${runs.length !== 1 ? "s" : ""}`;
+		if (mode === "approval") {
+			toast.success(`Submitted ${count} for approval`);
+			return;
+		}
+		if (!info?.deferred && runs.length === 1 && runs[0].immediate) {
+			navigate(`/patching/runs/${runs[0].runId}`);
+			return;
+		}
+		toast.success(`Queued ${count}. View progress in Patching.`);
 	};
 
 	// Resolve selected host IDs for filter=selected (from URL or state)
@@ -1929,6 +1974,19 @@ const Hosts = () => {
 									<span className="hidden sm:inline">Fetch Reports</span>
 									<span className="sm:hidden">Fetch</span>
 								</button>
+								{canManagePatching() && hasModule("patching") && (
+									<button
+										type="button"
+										onClick={() => bulkPatchMutation.mutate(selectedHosts)}
+										disabled={bulkPatchMutation.isPending}
+										className="btn-outline flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 min-h-[44px] text-xs sm:text-sm"
+										title="Patch all available updates on the selected hosts"
+									>
+										<Wrench className="h-4 w-4 flex-shrink-0" />
+										<span className="hidden sm:inline">Patch Selected</span>
+										<span className="sm:hidden">Patch</span>
+									</button>
+								)}
 								<button
 									type="button"
 									onClick={() => setShowBulkAssignModal(true)}
@@ -2732,6 +2790,19 @@ const Hosts = () => {
 					onClose={() => setShowBulkDeleteModal(false)}
 					onDelete={handleBulkDelete}
 					isLoading={bulkDeleteMutation.isPending}
+				/>
+			)}
+
+			{/* Bulk Patch Wizard (patch_all across the selected hosts) */}
+			{bulkPatchHosts && (
+				<PatchWizard
+					isOpen
+					onClose={() => setBulkPatchHosts(null)}
+					mode="trigger"
+					patchType="patch_all"
+					lockHosts
+					presetHosts={bulkPatchHosts}
+					onSuccess={handleBulkPatchSuccess}
 				/>
 			)}
 
