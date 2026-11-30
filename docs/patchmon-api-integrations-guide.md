@@ -1369,7 +1369,7 @@ For each listed container the script first moves the container's `config.yml`, `
 
 **1. Auto-Enrollment Token** (Script → PatchMon)
 - **Purpose**: Create new host entries
-- **Scope**: Limited to enrollment operations only
+- **Scope**: Limited to enrollment operations only. Tokens created for the API or for gethomepage cannot enroll hosts
 - **Storage**: Secret is hashed in database
 - **Lifespan**: Reusable until revoked/expired
 - **Security**: Rate limits + IP restrictions
@@ -2412,6 +2412,8 @@ Authorization: Bearer <jwt_token>
 }
 ```
 
+`metadata.integration_type` must be `proxmox-lxc`, `direct-host`, `api` or `gethomepage`; any other value returns `400` (`Unknown integration type`). Only `proxmox-lxc` and `direct-host` tokens can enroll hosts or download the enrollment script. If it is omitted, `proxmox-lxc` is used.
+
 **Response:** `201 Created`
 ```json
 {
@@ -2540,7 +2542,7 @@ X-Auto-Enrollment-Secret: def456...
 curl "https://patchmon.example.com/api/v1/auto-enrollment/script?type=proxmox-lxc&token_key=KEY&token_secret=SECRET&force=true"
 ```
 
-**Response:** `200 OK` (bash script with credentials injected)
+**Response:** `200 OK` (bash script with credentials injected), or `403 Forbidden` when the token is not an enrollment token.
 
 ##### Enroll Single Host
 
@@ -2583,6 +2585,13 @@ curl "https://patchmon.example.com/api/v1/auto-enrollment/script?type=proxmox-lx
 **Response:** `200 OK` when `host_id` names a host this token created that has never reported. Same body as `201`, with `"message": "Host credentials re-issued"`, `"reenrolled": true` and `host.host_group` set to `null`. The host keeps its ID, API ID and host groups; only the API key is new.
 
 **Error Responses:**
+
+`403 Forbidden` - The token was created for another integration, such as `api` or `gethomepage`:
+```json
+{
+  "error": "Token is not authorized for enrollment"
+}
+```
 
 `409 Conflict` - Nothing is created and no credentials are issued. The `code` field says why:
 
@@ -2940,7 +2949,7 @@ The API version is `v1` and is fixed in the server.
 
 **Tier 1: Auto-Enrollment Token**
 - **Purpose**: Create new host entries via enrollment
-- **Scope**: Limited to enrollment operations only
+- **Scope**: Limited to enrollment operations only. Tokens created for the API or for gethomepage cannot enroll hosts
 - **Authentication**: `X-Auto-Enrollment-Key` + `X-Auto-Enrollment-Secret` headers
 - **Rate Limited**: Yes (configurable hosts per day per token)
 - **Storage**: Secret is hashed (bcrypt) in the database
@@ -3024,6 +3033,8 @@ All admin endpoints require JWT authentication and "Manage Settings" permission.
   }
 }
 ```
+
+`metadata.integration_type` must be `proxmox-lxc`, `direct-host`, `api` or `gethomepage`; any other value returns `400` (`Unknown integration type`). Only `proxmox-lxc` and `direct-host` tokens can enroll hosts or download the enrollment script. If it is omitted, `proxmox-lxc` is used.
 
 **Response:** `201 Created`
 ```json
@@ -3188,7 +3199,7 @@ This endpoint validates the token credentials, then serves a bash script with th
 curl "https://patchmon.example.com/api/v1/auto-enrollment/script?type=proxmox-lxc&token_key=KEY&token_secret=SECRET"
 ```
 
-**Response:** `200 OK`. Plain text bash script with credentials injected.
+**Response:** `200 OK`. Plain text bash script with credentials injected, or `403 Forbidden` when the token is not an enrollment token.
 
 Both scripts can be run again on a host that is already enrolled. They skip a host whose agent works, reuse its credentials if PatchMon still accepts them, and otherwise enrol with the host's `host_id` so that a host which never reported gets new credentials rather than a duplicate record. See [Running the Script Again](#running-the-script-again) in the Proxmox chapter; the `direct-host` script behaves the same way for the machine it runs on. On a machine with no usable `/etc/machine-id` or `/var/lib/dbus/machine-id` (most containers), the `direct-host` and install scripts generate a machine ID once and keep it in `/var/lib/patchmon/machine-id`, so every later run sends the same one; the removal script leaves that file in place, as it does `/etc/machine-id`. Existing credentials and `host_id` are only used when the agent's `config.yml` points at the same PatchMon URL the script was downloaded from, so after a change of server URL repair the host with the install command from its host page. To create a new host for this machine even when its agent works (for example on a cloned machine), set `FORCE_NEW_HOST=true`. The script moves `/etc/patchmon/config.yml`, `credentials.yml` and their backups into `/etc/patchmon/pre-force-new-<timestamp>/` first, so they are never reused, and puts them back if no new host is created. If PatchMon answers that a host with this machine ID and name already exists, that host is the original (or one an earlier `FORCE_NEW_HOST` run created for this machine). Do not remove it; rerun with a different `FRIENDLY_NAME`, or give the clone its own `/etc/machine-id` (or, if it has none, delete its copied `/var/lib/patchmon/machine-id`):
 
@@ -3308,6 +3319,7 @@ Responses from this path carry `code` and `host_id` alongside `error`, plus `fri
 | `401` | `Invalid token secret` | Secret does not match |
 | `401` | `Token expired` | Token has passed its expiration date |
 | `403` | `IP address not authorized for this token` | Client IP not in `allowed_ip_ranges` |
+| `403` | `Token is not authorized for enrollment` | Token was created for another integration, such as `api` or `gethomepage` |
 | `409` | `Host already enrolled` | Code `machine_id_match`. No `host_id` was sent and a host with the same `machine_id` and name already exists; the body also carries that host's `friendly_name` |
 | `409` | (message) | Code `host_reporting` or `host_not_reenrollable`; see the table above |
 | `429` | `Rate limit exceeded` | Token's `max_hosts_per_day` limit reached on a request that would create a host |
