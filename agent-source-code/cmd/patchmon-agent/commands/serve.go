@@ -516,7 +516,7 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 					if runtime.GOOS == "windows" {
 						err = runPatchWindows(msg.patchRunID, msg.windowsPatch, msg.patchParseError)
 					} else {
-						err = runPatch(msg.patchRunID, msg.patchType, msg.packageNames, msg.dryRun)
+						err = runPatch(msg.patchRunID, msg.patchType, msg.packageNames, msg.dryRun, msg.rebootIfRequired)
 					}
 					switch {
 					case errors.Is(err, errPatchRunStopped):
@@ -1427,13 +1427,14 @@ type wsMsg struct {
 	sshProxyCols       int    // Terminal columns
 	sshProxyRows       int    // Terminal rows
 	// run_patch fields
-	patchRunID      string
-	patchType       string
-	packageNames    []string
-	dryRun          bool
-	windowsPatch    packages.WindowsPatchRequest
-	patchParseError string
-	sshProxyData    string // SSH input data
+	patchRunID       string
+	patchType        string
+	packageNames     []string
+	dryRun           bool
+	windowsPatch     packages.WindowsPatchRequest
+	patchParseError  string
+	rebootIfRequired bool   // reboot after success iff host still needs it
+	sshProxyData     string // SSH input data
 	// reboot_host fields
 	rebootRequestID    string
 	rebootDelayMinutes int
@@ -1941,14 +1942,15 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 			Rows       int    `json:"rows"`        // Terminal rows
 			Data       string `json:"data"`        // SSH input data
 			// run_patch fields
-			PatchRunID     string                        `json:"patch_run_id"`
-			PatchType      string                        `json:"patch_type"`
-			PackageName    string                        `json:"package_name"`
-			PackageNames   []string                      `json:"package_names"`
-			DryRun         bool                          `json:"dry_run"`
-			Targets        []packages.WindowsPatchTarget `json:"targets"`
-			IncludeUpdates *bool                         `json:"include_updates"`
-			IncludeApps    *bool                         `json:"include_apps"`
+			PatchRunID       string                        `json:"patch_run_id"`
+			PatchType        string                        `json:"patch_type"`
+			PackageName      string                        `json:"package_name"`
+			PackageNames     []string                      `json:"package_names"`
+			DryRun           bool                          `json:"dry_run"`
+			RebootIfRequired bool                          `json:"reboot_if_required"`
+			Targets          []packages.WindowsPatchTarget `json:"targets"`
+			IncludeUpdates   *bool                         `json:"include_updates"`
+			IncludeApps      *bool                         `json:"include_apps"`
 			// reboot_host fields
 			RequestID          string `json:"request_id"`
 			RebootDelayMinutes int    `json:"reboot_delay_minutes"`
@@ -2043,17 +2045,19 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 				continue
 			}
 			logger.WithFields(logutil.SanitizeMap(map[string]interface{}{
-				"patch_run_id":  payload.PatchRunID,
-				"patch_type":    patchType,
-				"package_names": packageNames,
-				"dry_run":       payload.DryRun,
+				"patch_run_id":       payload.PatchRunID,
+				"patch_type":         patchType,
+				"package_names":      packageNames,
+				"dry_run":            payload.DryRun,
+				"reboot_if_required": payload.RebootIfRequired,
 			})).Info("run_patch received")
 			dispatchWSMessage(out, wsMsg{
-				kind:         "run_patch",
-				patchRunID:   payload.PatchRunID,
-				patchType:    patchType,
-				packageNames: packageNames,
-				dryRun:       payload.DryRun,
+				kind:             "run_patch",
+				patchRunID:       payload.PatchRunID,
+				patchType:        patchType,
+				packageNames:     packageNames,
+				dryRun:           payload.DryRun,
+				rebootIfRequired: payload.RebootIfRequired,
 			})
 		case "compliance_scan":
 			// Validate profile ID to prevent command injection
@@ -2664,7 +2668,7 @@ func patchTypeRefusal(pkgManager, patchType string, dryRun bool) string {
 // runPatch runs package manager update and upgrade (patch_all) or install (patch_package).
 // Supports apt-get (Debian/Ubuntu), dnf, yum (RHEL-based), pkg (FreeBSD), pacman (Arch),
 // apk (Alpine) and zypper (openSUSE, SLES). When dryRun is true, simulates and sends dry_run_completed instead of completed.
-func runPatch(patchRunID, patchType string, packageNames []string, dryRun bool) error {
+func runPatch(patchRunID, patchType string, packageNames []string, dryRun, rebootIfRequired bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
@@ -2961,6 +2965,12 @@ func runPatch(patchRunID, patchType string, packageNames []string, dryRun bool) 
 	// buffer or the persisted one.
 	trailer := patchRunTrailer(wasStopped, stepErr, dryRun)
 	sink.WriteString(trailer)
+	// Before the result is sent, so that the outcome is part of it.
+	if rebootIfRequired && !dryRun && !wasStopped && stepErr == nil {
+		outcome := postPatchReboot()
+		logger.Info(logutil.Sanitize(outcome))
+		sink.WriteString(outcome + "\n")
+	}
 	sink.Flush()
 
 	// Use a background context for the final status send so a cancelled
@@ -3010,6 +3020,7 @@ func runPatch(patchRunID, patchType string, packageNames []string, dryRun bool) 
 	if wasStopped {
 		return errPatchRunStopped
 	}
+
 	return nil
 }
 
