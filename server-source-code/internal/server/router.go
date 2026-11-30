@@ -114,7 +114,8 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	trustedDevicesStore := store.NewTrustedDevicesStore(dbProvider)
 	tfaReplay := store.NewTfaReplayStore(redisResolver)
 	auditLogsStore := store.NewAuditLogsStore(dbProvider)
-	authHandler := handler.NewAuthHandler(cfg, resolved, usersStore, store.NewSessionsStore(dbProvider), trustedDevicesStore, settingsStore, tfaLockout, loginLockout, store.NewPendingLoginStore(redisResolver), releaseNotesAcceptanceStore, dbProvider, notifyEmit, log).WithPermissions(permissionsStore).WithConfigResolver(cfgResolver).WithTfaReplay(tfaReplay).WithAudit(auditLogsStore)
+	userApiTokenStore := store.NewUserApiTokenStore(dbProvider)
+	authHandler := handler.NewAuthHandler(cfg, resolved, usersStore, store.NewSessionsStore(dbProvider), trustedDevicesStore, settingsStore, tfaLockout, loginLockout, store.NewPendingLoginStore(redisResolver), releaseNotesAcceptanceStore, dbProvider, notifyEmit, log).WithPermissions(permissionsStore).WithConfigResolver(cfgResolver).WithTfaReplay(tfaReplay).WithAudit(auditLogsStore).WithApiTokens(userApiTokenStore)
 	var oidcHandler *handler.OidcHandler
 	if rdb != nil {
 		oidcResolved, _ := config.ResolveOidcConfig(ctx, cfg, settingsStore.GetFirst)
@@ -170,7 +171,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	}
 
 	permissionsHandler := handler.NewPermissionsHandler(permissionsStore)
-	usersHandler := handler.NewUsersHandler(usersStore, store.NewSessionsStore(dbProvider), trustedDevicesStore, permissionsStore, settingsStore, resolved, cfg, dbProvider, notifyEmit, log).WithConfigResolver(cfgResolver).WithTfaReset(tfaLockout, auditLogsStore, tfaReplay)
+	usersHandler := handler.NewUsersHandler(usersStore, store.NewSessionsStore(dbProvider), trustedDevicesStore, permissionsStore, settingsStore, resolved, cfg, dbProvider, notifyEmit, log).WithConfigResolver(cfgResolver).WithTfaReset(tfaLockout, auditLogsStore, tfaReplay).WithApiTokens(userApiTokenStore)
 	hostsStore := store.NewHostsStore(dbProvider)
 	billingHandler := handler.NewBillingHandler(cfg, log, hostsStore)
 	metricsHandler := handler.NewMetricsHandler(settingsStore, hostsStore, cfg)
@@ -204,6 +205,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	complianceHandler := handler.NewComplianceHandler(complianceStore, hostsStore, registry, queueClient, queueInspector, integrationStatusStore, cfg.SSGContentDir, notifyEmit, reportStore).WithJobHistory(store.NewJobHistoryStore(dbProvider))
 	autoEnrollmentStore := store.NewAutoEnrollmentStore(dbProvider)
 	autoEnrollmentHandler := handler.NewAutoEnrollmentHandler(autoEnrollmentStore, hostGroupsStore, hostsStore, settingsStore, registry, log, cfg)
+	userApiTokenHandler := handler.NewUserApiTokenHandler(userApiTokenStore, permissionsStore, auditLogsStore, log)
 
 	var bootstrapStore *store.BootstrapStore
 	var sshTicketStore *store.SshTicketStore
@@ -423,7 +425,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 
 		r.Group(func(r chi.Router) {
 			r.Use(middleware.RateLimit(redisResolver, cfgResolver, middleware.RateLimitGeneral))
-			r.Use(middleware.AuthWithSessionCheck(cfg, store.NewSessionsStore(dbProvider), cfgResolver, log))
+			r.Use(middleware.AuthWithUserApiToken(cfg, store.NewSessionsStore(dbProvider), cfgResolver, userApiTokenStore, log))
 			// Swagger UI - JWT protected, documents integration API endpoints only
 			r.Get("/api-docs", func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
@@ -745,6 +747,11 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_settings", permissionsStore)).Get("/auto-enrollment/tokens/{tokenId}", autoEnrollmentHandler.GetByID)
 			r.With(middleware.RequirePermission("can_manage_settings", permissionsStore)).Patch("/auto-enrollment/tokens/{tokenId}", autoEnrollmentHandler.Update)
 			r.With(middleware.RequirePermission("can_manage_settings", permissionsStore)).Delete("/auto-enrollment/tokens/{tokenId}", autoEnrollmentHandler.Delete)
+
+			// User API tokens (long-lived tokens for automation/scripting)
+			r.Get("/api-tokens", userApiTokenHandler.List)
+			r.Post("/api-tokens", userApiTokenHandler.Create)
+			r.Delete("/api-tokens/{id}", userApiTokenHandler.Delete)
 		})
 	})
 
