@@ -14,6 +14,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/agentregistry"
 	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/hostreboot"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/queue"
@@ -37,6 +38,8 @@ type HostsHandler struct {
 	db                database.DBProvider
 	notify            *notifications.Emitter
 	queueInspector    *asynq.Inspector
+	reboot            *hostreboot.Service
+	audit             *store.AuditLogsStore
 }
 
 // NewHostsHandler creates a new hosts handler.

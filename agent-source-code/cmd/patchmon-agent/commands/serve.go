@@ -507,7 +507,7 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 			case "run_patch":
 				endPatchRun, ok := beginPatchRun()
 				if !ok {
-					go rejectPatchRun(m.patchRunID, msgAgentUpdating)
+					go rejectPatchRun(m.patchRunID, patchRefusalReason())
 					break
 				}
 				go func(msg wsMsg) {
@@ -527,6 +527,8 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 						logger.Info("run_patch completed successfully")
 					}
 				}(m)
+			case "reboot_host":
+				go handleRebootRequest(m.rebootRequestID, m.rebootDelayMinutes, m.rebootReason)
 			case "compliance_scan":
 				logger.WithFields(logutil.SanitizeMap(map[string]interface{}{
 					"profile_type":       m.profileType,
@@ -1432,6 +1434,10 @@ type wsMsg struct {
 	windowsPatch    packages.WindowsPatchRequest
 	patchParseError string
 	sshProxyData    string // SSH input data
+	// reboot_host fields
+	rebootRequestID    string
+	rebootDelayMinutes int
+	rebootReason       string
 	// RDP proxy fields
 	rdpProxySessionID string // Unique session ID for RDP proxy
 	rdpProxyHost      string // RDP target host (default localhost)
@@ -1943,6 +1949,10 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 			Targets        []packages.WindowsPatchTarget `json:"targets"`
 			IncludeUpdates *bool                         `json:"include_updates"`
 			IncludeApps    *bool                         `json:"include_apps"`
+			// reboot_host fields
+			RequestID          string `json:"request_id"`
+			RebootDelayMinutes int    `json:"reboot_delay_minutes"`
+			RebootReason       string `json:"reboot_reason"`
 		}
 		if err := json.Unmarshal(data, &payload); err != nil {
 			logger.WithError(err).WithField("message_bytes", len(data)).Warn("Failed to parse WebSocket message")
@@ -2079,6 +2089,14 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 			}
 			logger.WithField("patch_run_id", logutil.Sanitize(payload.PatchRunID)).Info("patch_run_stop received")
 			dispatchWSMessage(out, wsMsg{kind: "patch_run_stop", patchRunID: payload.PatchRunID})
+		case "reboot_host":
+			logger.WithField("delay_minutes", payload.RebootDelayMinutes).Info("reboot_host received")
+			dispatchWSMessage(out, wsMsg{
+				kind:               "reboot_host",
+				rebootRequestID:    payload.RequestID,
+				rebootDelayMinutes: payload.RebootDelayMinutes,
+				rebootReason:       payload.RebootReason,
+			})
 		case "upgrade_ssg":
 			logger.WithField("version", payload.Version).Info("upgrade_ssg received from WebSocket")
 			dispatchWSMessage(out, wsMsg{kind: "upgrade_ssg", version: payload.Version})
