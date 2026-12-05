@@ -81,6 +81,7 @@ import {
 	settingsAPI,
 } from "../utils/api";
 import { complianceAPI } from "../utils/complianceApi";
+import { scannerSetupSummary } from "../utils/complianceStatus";
 import { shortImageId } from "../utils/docker";
 import {
 	hostIsFreeBSD,
@@ -724,6 +725,8 @@ const HostDetail = () => {
 			// whether the scanning tools are still installed on the host.
 			enabled: !!hostId && hasModule("compliance"),
 		});
+
+	const scannerSetup = scannerSetupSummary(complianceSetupStatus?.status);
 
 	// Compliance tools the agent has reported as present on this host.
 	const installedComplianceTools = useMemo(() => {
@@ -1525,12 +1528,16 @@ const HostDetail = () => {
 														<div className="flex items-center gap-2">
 															<AlertTriangle className="h-4 w-4 text-warning-600 dark:text-warning-400" />
 															<span className="text-sm font-medium text-warning-700 dark:text-warning-300">
-																Partial Installation
+																{scannerSetup.installFailed
+																	? "Partial Installation"
+																	: "Some Scanners Not Installed"}
 															</span>
 														</div>
 														<p className="text-xs text-secondary-600 dark:text-white">
-															{complianceSetupStatus.status.message ||
-																"Some components failed to install. Install OpenSCAP (and optionally Docker) on this host. See the Compliance Installation guide in the documentation."}
+															{scannerSetup.installFailed
+																? complianceSetupStatus.status.message ||
+																	"Some components failed to install. Check the install steps above and the agent log."
+																: `${scannerSetup.missingText} Use Install scanner below, or see the Compliance Installation guide in the documentation.`}
 														</p>
 														{complianceSetupStatus.status.components && (
 															<div className="flex flex-wrap gap-2">
@@ -1568,12 +1575,17 @@ const HostDetail = () => {
 														<div className="flex items-center gap-2">
 															<AlertCircle className="h-4 w-4 text-danger-600 dark:text-danger-400" />
 															<span className="text-sm font-medium text-danger-700 dark:text-danger-300">
-																Installation Failed
+																{scannerSetup.installFailed
+																	? "Installation Failed"
+																	: "Scanner Not Installed"}
 															</span>
 														</div>
 														<p className="text-xs text-danger-600 dark:text-danger-400">
-															{complianceSetupStatus?.status?.message ||
-																"Setup failed - check agent logs"}
+															{scannerSetup.installFailed ||
+															!scannerSetup.missingText
+																? complianceSetupStatus?.status?.message ||
+																	"Setup failed - check agent logs"
+																: `${scannerSetup.missingText} Use Install scanner below.`}
 														</p>
 													</div>
 												)}
