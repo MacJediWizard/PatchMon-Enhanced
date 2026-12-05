@@ -83,3 +83,20 @@ func TestWingetStoreAppGatedOnItsOwnCapability(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityCapability(t *testing.T) {
+	t.Cleanup(func() { serverAcceptsSecurity.Store(false) })
+	for _, tc := range []struct {
+		caps []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"wingetPinned"}, false},
+		{[]string{"wingetPinned", "security"}, true},
+	} {
+		recordServerCapabilities(&models.PingResponse{Capabilities: tc.caps})
+		if got := serverAcceptsSecurity.Load(); got != tc.want {
+			t.Errorf("caps %v: security %v, want %v", tc.caps, got, tc.want)
+		}
+	}
+}

@@ -297,6 +297,9 @@ type IntegrationStatusResponse struct {
 	ComplianceMode               string `json:"compliance_mode,omitempty"`
 	ComplianceOpenscapEnabled    *bool  `json:"compliance_openscap_enabled,omitempty"`
 	ComplianceDockerBenchEnabled *bool  `json:"compliance_docker_bench_enabled,omitempty"`
+	// SecurityConfig is nil when security monitoring is off for this host or
+	// the server predates the watchdog.
+	SecurityConfig *SecurityConfig `json:"security_config,omitempty"`
 }
 
 // InstallEvent represents a single notable event during scanner installation
