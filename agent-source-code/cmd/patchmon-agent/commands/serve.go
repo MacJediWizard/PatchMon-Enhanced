@@ -370,6 +370,11 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 		}
 	}()
 
+	// Security watchdog: idle until the server enables it for this host.
+	secCtx, secCancel := context.WithCancel(ctx)
+	defer secCancel()
+	startSecurityWatchdog(secCtx, httpClient)
+
 	var compScheduler *complianceScheduler
 	if cfgManager.IsIntegrationEnabled("compliance") && !cfgManager.IsComplianceOnDemandOnly() {
 		compScheduler = newComplianceScheduler(cfgManager.GetComplianceScanInterval())

@@ -1,0 +1,295 @@
+// Package security is the agent half of the host security watchdog. Every
+// interval it runs the checks the server enabled for this host and posts one
+// report to /api/v1/hosts/security/report.
+//
+// The agent is read-only: it never changes the host, and it never sends
+// command arguments, environment variables, file contents or passwords.
+package security
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"patchmon-agent/pkg/models"
+
+	"github.com/sirupsen/logrus"
+)
+
+// SchemaVersion is the report schema this agent speaks.
+const SchemaVersion = 1
+
+// Check names, matching the server.
+const (
+	Auth       = "auth"
+	Privesc    = "privesc"
+	FileAccess = "file_access"
+	TmpExec    = "tmp_exec"
+	Listeners  = "listeners"
+	Configs    = "configs"
+	Processes  = "processes"
+)
+
+// Check statuses, matching the server.
+const (
+	StatusOK          = "ok"
+	StatusError       = "error"
+	StatusUnavailable = "unavailable"
+	StatusUnsupported = "unsupported"
+)
+
+const (
+	defaultInterval = 300 * time.Second
+	minInterval     = 60 * time.Second
+	maxInterval     = time.Hour
+	// idleInterval is how often a host with monitoring off re-checks its config.
+	idleInterval = 300 * time.Second
+)
+
+// Result is one check's output before hashing.
+type Result struct {
+	Status string
+	Reason string
+	// Data is the check's payload. For hashed checks it must already be in a
+	// stable order, because the hash covers its JSON encoding.
+	Data any
+	// Hashed checks send a hash; once the server accepts it, unchanged data
+	// is left out of later reports.
+	Hashed bool
+}
+
+// Host runs the checks on one operating system.
+type Host interface {
+	// Collect runs one check. Unknown or unimplemented checks return
+	// StatusUnsupported with a reason.
+	Collect(ctx context.Context, check string) Result
+	// System returns host context for the report; nil is allowed.
+	System() *models.SecuritySystem
+}
+
+// Server is what the runner needs from the PatchMon server.
+type Server interface {
+	// Config returns the host's security config, or nil when monitoring is off.
+	Config(ctx context.Context) (*models.SecurityConfig, error)
+	// Send posts a report. It returns ErrDisabled when the server reports
+	// monitoring is off.
+	Send(ctx context.Context, r *models.SecurityReport) (*models.SecurityReportResponse, error)
+}
+
+// ErrDisabled means the server turned monitoring off for this host.
+var ErrDisabled = errors.New("security monitoring is disabled for this host")
+
+// Runner schedules checks and talks to the server.
+type Runner struct {
+	host    Host
+	server  Server
+	enabled func() bool // the server advertises the "security" capability
+	log     *logrus.Logger
+	now     func() time.Time
+
+	mu       sync.Mutex
+	accepted map[string]string // check -> hash the server last accepted
+	saltID   string
+}
+
+// NewRunner creates a Runner. enabled reports whether the server supports
+// the watchdog; while it returns false the runner makes no requests.
+func NewRunner(host Host, server Server, enabled func() bool, log *logrus.Logger) *Runner {
+	return &Runner{host: host, server: server, enabled: enabled, log: log, now: time.Now, accepted: map[string]string{}}
+}
+
+// Run ticks until ctx is done. The first tick waits a short delay so it
+// does not compete with the agent's startup report.
+func (r *Runner) Run(ctx context.Context, firstDelay time.Duration) {
+	timer := time.NewTimer(firstDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			timer.Reset(r.Tick(ctx))
+		}
+	}
+}
+
+// Tick fetches the config, runs the enabled checks and sends one report.
+// It returns how long to wait before the next tick.
+func (r *Runner) Tick(ctx context.Context) time.Duration {
+	if !r.enabled() {
+		r.reset()
+		return idleInterval
+	}
+	cfg, err := r.server.Config(ctx)
+	if err != nil {
+		r.log.WithError(err).Debug("security: could not fetch config")
+		return idleInterval
+	}
+	if cfg == nil || len(cfg.Collectors) == 0 {
+		r.reset()
+		return idleInterval
+	}
+	interval := clampInterval(time.Duration(cfg.IntervalS) * time.Second)
+
+	r.mu.Lock()
+	if r.saltID != cfg.SaltID {
+		// A new salt changes every hashed value, so start from a full snapshot.
+		r.accepted = map[string]string{}
+		r.saltID = cfg.SaltID
+	}
+	r.mu.Unlock()
+
+	results := r.collect(ctx, cfg)
+	resp, err := r.send(ctx, cfg, results, false)
+	if err == nil && resp.SnapshotRequired {
+		// The server lost track of a check we omitted: resend everything once.
+		resp, err = r.send(ctx, cfg, results, true)
+	}
+	switch {
+	case errors.Is(err, ErrDisabled):
+		r.log.Info("security: monitoring is off for this host; checks paused")
+		r.reset()
+		return idleInterval
+	case err != nil:
+		r.log.WithError(err).Warn("security: report failed")
+		r.reset() // the server's view is unknown; send full data next time
+		return interval
+	}
+	r.mu.Lock()
+	r.accepted = map[string]string{}
+	for k, v := range resp.AcceptedHashes {
+		r.accepted[k] = v
+	}
+	r.mu.Unlock()
+	if resp.NextIntervalS > 0 {
+		interval = clampInterval(time.Duration(resp.NextIntervalS) * time.Second)
+	}
+	r.log.WithFields(logrus.Fields{"risk_score": resp.RiskScore, "posture": resp.Posture}).Debug("security: report sent")
+	return interval
+}
+
+func (r *Runner) reset() {
+	r.mu.Lock()
+	r.accepted = map[string]string{}
+	r.mu.Unlock()
+}
+
+type collected struct {
+	Result
+	hash string
+}
+
+func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[string]collected {
+	out := make(map[string]collected, len(cfg.Collectors))
+	for _, name := range cfg.Collectors {
+		if _, dup := out[name]; dup || !slices.Contains(allChecks, name) {
+			continue
+		}
+		res := r.host.Collect(ctx, name)
+		c := collected{Result: res}
+		if res.Status == StatusOK && res.Hashed {
+			c.hash = hashData(res.Data)
+		}
+		out[name] = c
+	}
+	return out
+}
+
+var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes}
+
+func (r *Runner) send(ctx context.Context, cfg *models.SecurityConfig, results map[string]collected, full bool) (*models.SecurityReportResponse, error) {
+	rep := r.buildReport(cfg, results, full)
+	return r.server.Send(ctx, rep)
+}
+
+func (r *Runner) buildReport(cfg *models.SecurityConfig, results map[string]collected, full bool) *models.SecurityReport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rep := &models.SecurityReport{
+		Schema:      SchemaVersion,
+		CollectedAt: r.now().UTC().Truncate(time.Second),
+		IntervalS:   int(clampInterval(time.Duration(cfg.IntervalS) * time.Second).Seconds()),
+		SaltID:      cfg.SaltID,
+		Snapshot:    full,
+		System:      r.host.System(),
+		Collectors:  make(map[string]models.SecurityCollectorResult, len(results)),
+	}
+	for name, c := range results {
+		out := models.SecurityCollectorResult{Status: c.Status, Reason: c.Reason}
+		if c.Status == StatusOK {
+			out.Hash = c.hash
+			out.Data = c.Data
+			if c.hash != "" && !full && r.accepted[name] == c.hash {
+				out.Data = nil // unchanged since the server accepted it
+			}
+		}
+		rep.Collectors[name] = out
+	}
+	return rep
+}
+
+// hashData is the sha256 of the JSON encoding of v.
+func hashData(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func clampInterval(d time.Duration) time.Duration {
+	switch {
+	case d <= 0:
+		return defaultInterval
+	case d < minInterval:
+		return minInterval
+	case d > maxInterval:
+		return maxInterval
+	}
+	return d
+}
+
+// Payload shapes, matching the server.
+
+// Listener is one listening socket, in the shape the server expects.
+type Listener struct {
+	Proto string `json:"proto"`
+	Addr  string `json:"addr"`
+	Port  int    `json:"port"`
+	Proc  string `json:"proc"`
+	Pkg   string `json:"pkg"`
+}
+
+// Config is one watched file, in the shape the server expects.
+type Config struct {
+	Path         string     `json:"path"`
+	SHA256       string     `json:"sha256"`
+	Mode         string     `json:"mode"`
+	Owner        string     `json:"owner"`
+	Pkg          string     `json:"pkg"`
+	PkgChangedAt *time.Time `json:"pkg_changed_at"`
+}
+
+// ProcessStats is the processes check payload.
+type ProcessStats struct {
+	Total   int      `json:"total"`
+	Zombies int      `json:"zombies"`
+	HighFD  []HighFD `json:"high_fd"`
+}
+
+// HighFD is a process with many open files.
+type HighFD struct {
+	Name string `json:"name"`
+	FDs  int    `json:"fds"`
+}
+
+// unsupported is the result for a check this agent does not implement here.
+func unsupported(reason string) Result {
+	return Result{Status: StatusUnsupported, Reason: reason}
+}

@@ -4,7 +4,9 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -352,6 +354,38 @@ func (c *Client) SendComplianceData(ctx context.Context, payload *models.Complia
 		return nil, fmt.Errorf("invalid response format")
 	}
 
+	return result, nil
+}
+
+// ErrSecurityDisabled is returned by SendSecurityReport when the server says
+// security monitoring is off for this host (HTTP 409).
+var ErrSecurityDisabled = errors.New("security monitoring is disabled for this host")
+
+// SendSecurityReport sends a security watchdog report.
+func (c *Client) SendSecurityReport(ctx context.Context, report *models.SecurityReport) (*models.SecurityReportResponse, error) {
+	url := fmt.Sprintf("%s/api/%s/hosts/security/report", c.config.PatchmonServer, c.config.APIVersion)
+	resp, err := c.client.R().
+		SetContext(ctx).
+		SetHeader("Content-Type", "application/json").
+		SetHeader("X-API-ID", c.credentials.APIID).
+		SetHeader("X-API-KEY", c.credentials.APIKey).
+		SetBody(report).
+		SetResult(&models.SecurityReportResponse{}).
+		Post(url)
+	if err != nil {
+		return nil, fmt.Errorf("security report request failed: %w", err)
+	}
+	switch resp.StatusCode() {
+	case http.StatusOK:
+	case http.StatusConflict:
+		return nil, ErrSecurityDisabled
+	default:
+		return nil, fmt.Errorf("security report request failed with status %d: %s", resp.StatusCode(), truncateResponse(resp.String(), 200))
+	}
+	result, ok := resp.Result().(*models.SecurityReportResponse)
+	if !ok {
+		return nil, fmt.Errorf("invalid response format")
+	}
 	return result, nil
 }
 
