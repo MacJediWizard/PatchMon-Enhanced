@@ -1234,28 +1234,7 @@ func reportIntegrationStatus(ctx context.Context) {
 			components["oscap-docker"] = "unavailable"
 		}
 
-		// Determine overall status based on component statuses
-		overallStatus := "ready"
-		statusMessage := "Compliance tools ready"
-		hasReady := false
-		hasFailed := false
-
-		for _, status := range components {
-			if status == "ready" {
-				hasReady = true
-			}
-			if status == "failed" {
-				hasFailed = true
-			}
-		}
-
-		if hasFailed && hasReady {
-			overallStatus = "partial"
-			statusMessage = "Some compliance tools failed to install"
-		} else if hasFailed && !hasReady {
-			overallStatus = "error"
-			statusMessage = "All compliance tools failed to install"
-		}
+		overallStatus, statusMessage := complianceStatusSummary(components)
 
 		if err := httpClient.SendIntegrationSetupStatus(ctx, &models.IntegrationSetupStatus{
 			Integration: "compliance",
