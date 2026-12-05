@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
@@ -99,7 +100,7 @@ func (e *Emitter) emit(ctx context.Context, d *database.DB, tenantHost string, e
 	if observedAt.IsZero() {
 		observedAt = time.Now()
 	}
-	if target, ok := cancelPairs[ev.Type]; ok {
+	if target, ok := cancelTarget(ev.Type); ok {
 		if refID := eventRefID(ev); refID != "" {
 			e.CancelPending(ctx, tenantHost, target, map[string]time.Time{refID: observedAt})
 		}
@@ -478,6 +479,24 @@ var cancelPairs = map[string]string{
 	"container_started":              "container_stopped",
 	"host_security_updates_resolved": "host_security_updates_exceeded",
 	"host_pending_updates_resolved":  "host_pending_updates_exceeded",
+}
+
+var cancelPairsMu sync.RWMutex
+
+// RegisterCancelPair makes resolvedType cancel any pending delayed notification
+// of targetType for the same reference, as host_recovered does for host_down.
+// Alert checks call it when they register their types.
+func RegisterCancelPair(resolvedType, targetType string) {
+	cancelPairsMu.Lock()
+	defer cancelPairsMu.Unlock()
+	cancelPairs[resolvedType] = targetType
+}
+
+func cancelTarget(eventType string) (string, bool) {
+	cancelPairsMu.RLock()
+	defer cancelPairsMu.RUnlock()
+	t, ok := cancelPairs[eventType]
+	return t, ok
 }
 
 const pendingGrace = 24 * time.Hour

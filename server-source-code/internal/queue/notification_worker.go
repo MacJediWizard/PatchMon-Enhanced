@@ -1216,73 +1216,65 @@ func (h *NotificationDeliverHandler) sendInternal(ctx context.Context, d *databa
 	return nil
 }
 
+// dedupKeyFields names the metadata field that identifies "the same condition"
+// for event types that predate condition_key. Any other event type is
+// deduplicated only when it carries a condition_key.
+var dedupKeyFields = map[string]string{
+	"host_down":                      "host_id",
+	"agent_update":                   "latest_version",
+	"server_update":                  "latest_version",
+	"host_security_updates_exceeded": "host_id",
+	"host_pending_updates_exceeded":  "host_id",
+	"container_stopped":              "container_id",
+	"container_started":              "container_id",
+}
+
+// dedupKey returns the metadata field and value that identify this event's
+// condition, or ok=false when the event should never be deduplicated.
+func dedupKey(eventType string, meta map[string]interface{}) (field, value string, ok bool) {
+	field, known := dedupKeyFields[eventType]
+	if !known {
+		field = "condition_key"
+	}
+	value = nocMetaStr(meta, field)
+	return field, value, value != ""
+}
+
+// matchesActiveAlert reports whether any active alert's metadata carries the
+// same value for field.
+func matchesActiveAlert(field, value string, active [][]byte) bool {
+	for _, raw := range active {
+		if len(raw) == 0 {
+			continue
+		}
+		var m map[string]interface{}
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		if v, _ := m[field].(string); v == value {
+			return true
+		}
+	}
+	return false
+}
+
 // hasActiveMatchingAlert returns true if an active alert already exists that
-// matches this event's type and key metadata, preventing duplicate records
-// from periodic checks.
+// matches this event's type and condition, preventing duplicate records from
+// periodic checks.
 func (h *NotificationDeliverHandler) hasActiveMatchingAlert(ctx context.Context, d *database.DB, p notifications.NotificationDeliverPayload) bool {
+	field, value, ok := dedupKey(p.EventType, p.Metadata)
+	if !ok {
+		return false
+	}
 	active, err := d.Queries.ListActiveAlertsByType(ctx, p.EventType)
 	if err != nil || len(active) == 0 {
 		return false
 	}
-	switch p.EventType {
-	case "host_down":
-		hostID := nocMetaStr(p.Metadata, "host_id")
-		if hostID == "" {
-			return false
-		}
-		for _, a := range active {
-			var m map[string]interface{}
-			if len(a.Metadata) > 0 {
-				_ = json.Unmarshal(a.Metadata, &m)
-			}
-			if hid, _ := m["host_id"].(string); hid == hostID {
-				return true
-			}
-		}
-	case "agent_update", "server_update":
-		latestVer := nocMetaStr(p.Metadata, "latest_version")
-		if latestVer == "" {
-			return false
-		}
-		for _, a := range active {
-			var m map[string]interface{}
-			if len(a.Metadata) > 0 {
-				_ = json.Unmarshal(a.Metadata, &m)
-			}
-			if lv, _ := m["latest_version"].(string); lv == latestVer {
-				return true
-			}
-		}
-	case "host_security_updates_exceeded", "host_pending_updates_exceeded":
-		hostID := nocMetaStr(p.Metadata, "host_id")
-		if hostID == "" {
-			return false
-		}
-		for _, a := range active {
-			var m map[string]interface{}
-			if len(a.Metadata) > 0 {
-				_ = json.Unmarshal(a.Metadata, &m)
-			}
-			if hid, _ := m["host_id"].(string); hid == hostID {
-				return true
-			}
-		}
-	case "container_stopped", "container_started":
-		containerID := nocMetaStr(p.Metadata, "container_id")
-		if containerID == "" {
-			return false
-		}
-		for _, a := range active {
-			var m map[string]interface{}
-			if len(a.Metadata) > 0 {
-				_ = json.Unmarshal(a.Metadata, &m)
-			}
-			if cid, _ := m["container_id"].(string); cid == containerID {
-				return true
-			}
-		}
+	metas := make([][]byte, len(active))
+	for i, a := range active {
+		metas[i] = a.Metadata
 	}
-	return false
+	return matchesActiveAlert(field, value, metas)
 }
 
 func (h *NotificationDeliverHandler) logDelivery(ctx context.Context, d *database.DB, p notifications.NotificationDeliverPayload, status string, logErr error, errMsg string) {
