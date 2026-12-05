@@ -29,6 +29,7 @@ type IntegrationsHandler struct {
 	jobHistory        *store.JobHistoryStore
 	queueClient       *asynq.Client
 	queueInspector    *asynq.Inspector
+	security          *store.SecurityStore
 }
 
 // NewIntegrationsHandler creates a new integrations handler.
@@ -544,9 +545,23 @@ func (h *IntegrationsHandler) AgentGetIntegrationStatus(w http.ResponseWriter, r
 		}
 	}
 
+	// security_config is null when monitoring is off; otherwise the agent runs
+	// exactly these collectors with this salt.
+	var securityConfig *store.SecurityAgentConfig
+	if h.security != nil {
+		cfg, err := h.security.AgentConfig(r.Context(), host.ID)
+		if err != nil {
+			slog.Error("security: agent config failed", "host_id", host.ID, "error", err)
+			JSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to load integration status"})
+			return
+		}
+		securityConfig = cfg
+	}
+
 	JSON(w, http.StatusOK, map[string]interface{}{
 		"success":                         true,
 		"integrations":                    map[string]bool{"docker": host.DockerEnabled, "compliance": host.ComplianceEnabled},
+		"security_config":                 securityConfig,
 		"compliance_mode":                 complianceMode,
 		"compliance_openscap_enabled":     host.ComplianceOpenscapEnabled,
 		"compliance_docker_bench_enabled": host.ComplianceDockerBenchEnabled,
@@ -574,4 +589,11 @@ func (h *IntegrationsHandler) recordInstallOutcome(ctx context.Context, hostID, 
 	if err := h.jobHistory.RecordOutcome(ctx, jobID, failure); err != nil {
 		slog.Warn("compliance install: failed to record outcome", "error", err, "host_id", hostID)
 	}
+}
+
+// WithSecurity lets the agent integration status carry the host security
+// watchdog config.
+func (h *IntegrationsHandler) WithSecurity(s *store.SecurityStore) *IntegrationsHandler {
+	h.security = s
+	return h
 }

@@ -184,3 +184,15 @@ DELETE FROM host_security_hourly WHERE hour < $1;
 
 -- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
 DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1;
+
+-- name: LockHostForSecurityIngest :one
+-- Serialises reports from one host so baselines are updated one at a time.
+SELECT id FROM hosts WHERE id = $1 FOR UPDATE;
+
+-- name: ListHostContainerPorts :many
+SELECT ports FROM docker_containers WHERE host_id = $1 AND ports IS NOT NULL;
+
+-- name: ListHostSecurityUpdatePackageNames :many
+SELECT p.name FROM host_packages hp
+JOIN packages p ON p.id = hp.package_id
+WHERE hp.host_id = $1 AND hp.needs_update AND hp.is_security_update;

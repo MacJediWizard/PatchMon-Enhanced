@@ -157,6 +157,31 @@ func TestScorePatchMonFactors(t *testing.T) {
 	}
 }
 
+func TestScoreVulnExposedCoversKnownListeners(t *testing.T) {
+	sshd := Listener{"tcp", 22, "sshd", "openssh-server"}
+	ctx := Context{VulnerablePkgs: map[string]bool{"openssh-server": true}}
+	for _, n := range []int{0, learnedN} {
+		risk, fs := Score(Input{SampleCount: n, Listeners: []Listener{sshd}, Context: ctx})
+		f := codes(fs)
+		if f[CodeVulnExposed] != 10 || risk != 10 {
+			t.Fatalf("n=%d: a known vulnerable listener must score 10, got risk=%d %+v", n, risk, f)
+		}
+		if _, ok := f[CodeNewListener]; ok {
+			t.Fatalf("n=%d: a known listener is not new", n)
+		}
+	}
+	// Listed in both sets: one evidence entry.
+	_, fs := Score(Input{SampleCount: learnedN, Listeners: []Listener{sshd}, NewListeners: []Listener{sshd}, Context: ctx})
+	for _, f := range fs {
+		if f.Code == CodeVulnExposed && len(f.Evidence) != 1 {
+			t.Fatalf("evidence must be deduplicated: %v", f.Evidence)
+		}
+	}
+	if _, fs := Score(Input{SampleCount: learnedN, Listeners: []Listener{{"tcp", 22, "sshd", ""}}, Context: ctx}); len(fs) != 0 {
+		t.Fatalf("a listener without a package cannot match: %+v", fs)
+	}
+}
+
 func TestScoreDeterministicJSON(t *testing.T) {
 	in := Input{
 		Collectors:     map[string]string{"z": CollectorError, "a": CollectorError, "m": CollectorUnavailable},

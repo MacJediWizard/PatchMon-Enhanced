@@ -539,6 +539,7 @@ type Querier interface {
 	ListDockerImageChecksByHost(ctx context.Context, hostID string) ([]ListDockerImageChecksByHostRow, error)
 	ListExistingHostApiIDs(ctx context.Context, dollar_1 []string) ([]string, error)
 	ListFleetSecurityHourly(ctx context.Context, hour pgtype.Timestamp) ([]ListFleetSecurityHourlyRow, error)
+	ListHostContainerPorts(ctx context.Context, hostID string) ([][]byte, error)
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
 	ListHostIDsWithPendingAutoPatchRuns(ctx context.Context) ([]string, error)
@@ -549,6 +550,7 @@ type Querier interface {
 	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
 	ListHostSecurityReports(ctx context.Context, arg ListHostSecurityReportsParams) ([]HostSecurityReport, error)
 	ListHostSecurityStates(ctx context.Context) ([]ListHostSecurityStatesRow, error)
+	ListHostSecurityUpdatePackageNames(ctx context.Context, hostID string) ([]string, error)
 	ListHosts(ctx context.Context) ([]Host, error)
 	ListHostsForComplianceDashboard(ctx context.Context) ([]ListHostsForComplianceDashboardRow, error)
 	ListHostsForPackage(ctx context.Context, arg ListHostsForPackageParams) ([]ListHostsForPackageRow, error)
@@ -603,6 +605,8 @@ type Querier interface {
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error)
 	ListVolumes(ctx context.Context, arg ListVolumesParams) ([]DockerVolume, error)
 	LockAdminSet(ctx context.Context) error
+	// Serialises reports from one host so baselines are updated one at a time.
+	LockHostForSecurityIngest(ctx context.Context, id string) (string, error)
 	LockPatchRunStatus(ctx context.Context, arg LockPatchRunStatusParams) (LockPatchRunStatusRow, error)
 	LockUserForApiTokens(ctx context.Context, id string) (string, error)
 	// User-initiated cancel from StopRun. Deliberately does NOT touch shell_output

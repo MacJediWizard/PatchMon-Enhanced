@@ -1331,6 +1331,138 @@
 				}
 			}
 		},
+		"/hosts/security/report": {
+			"post": {
+				"tags": ["Integrations"],
+				"summary": "Submit a host security watchdog report",
+				"description": "Agent endpoint. Requires X-API-ID and X-API-KEY. Body limit 1 MiB. Collectors: auth, privesc, file_access, tmp_exec, listeners, configs, processes. A collector whose hash matches the server's accepted hash may omit data.",
+				"parameters": [
+					{
+						"name": "X-API-ID",
+						"in": "header",
+						"required": true,
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "X-API-KEY",
+						"in": "header",
+						"required": true,
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object"
+							},
+							"example": {
+								"schema": 1,
+								"collected_at": "2026-12-05T10:00:00Z",
+								"salt_id": "s_1a2b3c4d",
+								"collectors": {
+									"listeners": {
+										"status": "ok",
+										"hash": "9f2c",
+										"data": [
+											{
+												"proto": "tcp",
+												"addr": "0.0.0.0",
+												"port": 22,
+												"proc": "sshd",
+												"pkg": "openssh-server"
+											}
+										]
+									},
+									"privesc": {
+										"status": "unavailable",
+										"reason": "auditd not installed"
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object"
+								},
+								"example": {
+									"accepted": true,
+									"accepted_hashes": {
+										"listeners": "9f2c"
+									},
+									"snapshot_required": false,
+									"next_interval_s": 300,
+									"expected_salt_id": "s_1a2b3c4d",
+									"risk_score": 0,
+									"posture": "LEARNING"
+								}
+							}
+						}
+					},
+					"400": {
+						"description": "Invalid report",
+						"content": {
+							"application/json": {
+								"example": {
+									"error": "unsupported schema 2 (server speaks 1)"
+								}
+							}
+						}
+					},
+					"401": {
+						"description": "Unauthorized",
+						"content": {
+							"application/json": {
+								"example": {
+									"error": "Invalid API credentials"
+								}
+							}
+						}
+					},
+					"409": {
+						"description": "Security monitoring is off for this host",
+						"content": {
+							"application/json": {
+								"example": {
+									"error": "security monitoring is disabled for this host"
+								}
+							}
+						}
+					},
+					"413": {
+						"description": "Report too large",
+						"content": {
+							"application/json": {
+								"example": {
+									"error": "Security report is too large"
+								}
+							}
+						}
+					},
+					"500": {
+						"description": "Internal Server Error",
+						"content": {
+							"application/json": {
+								"example": {
+									"error": "Failed to store security report"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
 		"/hosts/integrations": {
 			"get": {
 				"tags": ["Integrations"],
@@ -1361,7 +1493,13 @@
 									"integrations": { "docker": true, "compliance": false },
 									"compliance_mode": "disabled",
 									"compliance_openscap_enabled": false,
-									"compliance_docker_bench_enabled": false
+									"compliance_docker_bench_enabled": false,
+									"security_config": {
+										"collectors": ["auth", "listeners"],
+										"salt": "<base64, 32 bytes>",
+										"salt_id": "s_1a2b3c4d",
+										"interval_s": 300
+									}
 								}
 							}
 						}

@@ -354,6 +354,30 @@ func (q *Queries) ListFleetSecurityHourly(ctx context.Context, hour pgtype.Times
 	return items, nil
 }
 
+const listHostContainerPorts = `-- name: ListHostContainerPorts :many
+SELECT ports FROM docker_containers WHERE host_id = $1 AND ports IS NOT NULL
+`
+
+func (q *Queries) ListHostContainerPorts(ctx context.Context, hostID string) ([][]byte, error) {
+	rows, err := q.db.Query(ctx, listHostContainerPorts, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items [][]byte
+	for rows.Next() {
+		var ports []byte
+		if err := rows.Scan(&ports); err != nil {
+			return nil, err
+		}
+		items = append(items, ports)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityBaselineKeys = `-- name: ListHostSecurityBaselineKeys :many
 SELECT host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id
 FROM host_security_baseline_keys
@@ -618,6 +642,32 @@ func (q *Queries) ListHostSecurityStates(ctx context.Context) ([]ListHostSecurit
 	return items, nil
 }
 
+const listHostSecurityUpdatePackageNames = `-- name: ListHostSecurityUpdatePackageNames :many
+SELECT p.name FROM host_packages hp
+JOIN packages p ON p.id = hp.package_id
+WHERE hp.host_id = $1 AND hp.needs_update AND hp.is_security_update
+`
+
+func (q *Queries) ListHostSecurityUpdatePackageNames(ctx context.Context, hostID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityUpdatePackageNames, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		items = append(items, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOpenHostSecurityEventKeys = `-- name: ListOpenHostSecurityEventKeys :many
 SELECT id, condition_key FROM host_security_events WHERE host_id = $1 AND resolved_at IS NULL
 `
@@ -645,6 +695,17 @@ func (q *Queries) ListOpenHostSecurityEventKeys(ctx context.Context, hostID stri
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockHostForSecurityIngest = `-- name: LockHostForSecurityIngest :one
+SELECT id FROM hosts WHERE id = $1 FOR UPDATE
+`
+
+// Serialises reports from one host so baselines are updated one at a time.
+func (q *Queries) LockHostForSecurityIngest(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRow(ctx, lockHostForSecurityIngest, id)
+	err := row.Scan(&id)
+	return id, err
 }
 
 const refreshHostSecurityBaselineKey = `-- name: RefreshHostSecurityBaselineKey :execrows

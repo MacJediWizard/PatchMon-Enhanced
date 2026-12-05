@@ -87,7 +87,8 @@ type Input struct {
 	SensitiveFiles []string // distinct paths
 	TmpExecs       []string // distinct sha256 of executables run from tmp dirs
 	PasswordChange bool
-	NewListeners   []Listener
+	NewListeners   []Listener // listeners not in the baseline
+	Listeners      []Listener // every listener in this report, for VULN_EXPOSED
 	ConfigChanges  []ConfigChange
 	PrivescEvents  float64
 	PrivescStats   Stats
@@ -176,16 +177,13 @@ func Score(in Input) (risk int, factors []Factor) {
 
 	newListener := false
 	if learned {
-		var scored, expected, vulnerable []string
+		var scored, expected []string
 		for _, l := range in.NewListeners {
 			if in.Context.ContainerPorts[l.Key()] {
 				expected = append(expected, l.Key())
 				continue
 			}
 			scored = append(scored, l.Key())
-			if l.Pkg != "" && in.Context.VulnerablePkgs[l.Pkg] {
-				vulnerable = append(vulnerable, l.Key()+" "+l.Pkg)
-			}
 		}
 		scored, expected = dedup(scored), dedup(expected)
 		if len(scored) > 0 {
@@ -197,10 +195,18 @@ func Score(in Input) (risk int, factors []Factor) {
 			add(CodeDockerExpected, OriginPatchMon, 0,
 				plural(len(expected), "new port")+" published by this host's containers", expected...)
 		}
-		if len(vulnerable) > 0 {
-			add(CodeVulnExposed, OriginPatchMon, 10,
-				"A new listening program has a pending security update", sorted(vulnerable)...)
+	}
+	// Exposure needs no baseline: a listening program with a pending security
+	// update is a risk whether or not the port is new.
+	var vulnerable []string
+	for _, l := range slices.Concat(in.Listeners, in.NewListeners) {
+		if l.Pkg != "" && in.Context.VulnerablePkgs[l.Pkg] {
+			vulnerable = append(vulnerable, l.Key()+" "+l.Pkg)
 		}
+	}
+	if vulnerable = dedup(vulnerable); len(vulnerable) > 0 {
+		add(CodeVulnExposed, OriginPatchMon, 10,
+			"A listening program has a pending security update", vulnerable...)
 	}
 
 	critical := in.Context.CriticalConfigs

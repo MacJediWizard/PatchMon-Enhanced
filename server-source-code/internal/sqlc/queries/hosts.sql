@@ -137,7 +137,7 @@ UPDATE hosts SET last_update = NOW(), updated_at = NOW(), status = 'active' WHER
 -- and the six per-section hashes the server compares against incoming agent
 -- hashes.
 SELECT
-    id, api_key, friendly_name, hostname, docker_enabled, compliance_enabled,
+    id, api_key, friendly_name, hostname, docker_enabled, compliance_enabled, security_enabled,
     packages_hash, repos_hash, interfaces_hash, hostname_hash, docker_hash, compliance_hash,
     reported_host_id, identity_fingerprint, identity_prev_fingerprint,
     identity_fingerprint_changed_at, identity_conflict_at

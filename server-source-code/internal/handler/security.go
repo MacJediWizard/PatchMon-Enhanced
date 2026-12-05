@@ -1,0 +1,142 @@
+package handler
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/util"
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+)
+
+// SecurityHandler serves the host security watchdog endpoints.
+type SecurityHandler struct {
+	security *store.SecurityStore
+	hosts    *store.HostsStore
+	reports  *store.ReportStore
+}
+
+// NewSecurityHandler creates a SecurityHandler. reports is optional; when set,
+// the first report of each hour is recorded in Agent Activity.
+func NewSecurityHandler(security *store.SecurityStore, hosts *store.HostsStore, reports *store.ReportStore) *SecurityHandler {
+	return &SecurityHandler{security: security, hosts: hosts, reports: reports}
+}
+
+// ReceiveReport handles POST /api/v1/hosts/security/report (agent, API key auth).
+func (h *SecurityHandler) ReceiveReport(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	apiID := r.Header.Get("X-API-ID")
+	apiKey := r.Header.Get("X-API-KEY")
+	if apiID == "" || apiKey == "" {
+		JSON(w, http.StatusUnauthorized, map[string]string{"error": "API credentials required"})
+		return
+	}
+	host, err := h.hosts.GetByApiID(r.Context(), apiID)
+	if err != nil || host == nil {
+		JSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid API credentials"})
+		return
+	}
+	if ok, err := util.VerifyAPIKey(apiKey, host.ApiKey); err != nil || !ok {
+		JSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid API credentials"})
+		return
+	}
+
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			JSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "Security report is too large"})
+			return
+		}
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "Could not read request body"})
+		return
+	}
+	var rep store.SecurityReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		JSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+
+	res, err := h.security.Ingest(r.Context(), host.ID, &rep)
+	if err != nil {
+		var invalid *store.SecurityValidationError
+		switch {
+		case errors.As(err, &invalid):
+			JSON(w, http.StatusBadRequest, map[string]string{"error": invalid.Msg})
+		case errors.Is(err, store.ErrSecurityDisabled):
+			// 409 tells the agent to stop its collectors until the next config fetch.
+			JSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		default:
+			slog.Error("security: ingest failed", "host_id", host.ID, "error", err)
+			JSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to store security report"})
+		}
+		return
+	}
+
+	if h.reports != nil && res.RecordActivity {
+		kb := float64(len(raw)) / 1024
+		proc := time.Since(start).Seconds()
+		if err := h.reports.InsertActivityRow(r.Context(), store.AgentActivityInsert{
+			HostID:            host.ID,
+			ReportType:        "security",
+			SectionsSent:      []string{"security"},
+			SectionsUnchanged: []string{},
+			PayloadSizeKb:     &kb,
+			ServerProcessing:  &proc,
+			Status:            "success",
+		}); err != nil {
+			slog.Warn("security: failed to record agent activity row", "host_id", host.ID, "error", err)
+		}
+	}
+	JSON(w, http.StatusOK, res)
+}
+
+// GetSettings handles GET /api/v1/hosts/{hostId}/security.
+func (h *SecurityHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := h.security.GetSettings(r.Context(), chi.URLParam(r, "hostId"))
+	if errors.Is(err, pgx.ErrNoRows) {
+		Error(w, http.StatusNotFound, "Host not found")
+		return
+	}
+	if err != nil {
+		Error(w, http.StatusInternalServerError, "Failed to load security settings")
+		return
+	}
+	JSON(w, http.StatusOK, map[string]any{
+		"enabled":     settings.Enabled,
+		"collectors":  settings.Collectors,
+		"available":   store.SecurityCollectors,
+		"recommended": store.RecommendedSecurityCollectors,
+	})
+}
+
+// UpdateSettings handles PUT /api/v1/hosts/{hostId}/security.
+func (h *SecurityHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
+	hostID := chi.URLParam(r, "hostId")
+	var req store.SecuritySettings
+	if err := decodeJSON(r, &req); err != nil {
+		Error(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	existing, err := h.hosts.GetByID(r.Context(), hostID)
+	if err != nil || existing == nil {
+		Error(w, http.StatusNotFound, "Host not found")
+		return
+	}
+	if err := h.security.UpdateSettings(r.Context(), hostID, req); err != nil {
+		var invalid *store.SecurityValidationError
+		if errors.As(err, &invalid) {
+			Error(w, http.StatusBadRequest, invalid.Msg)
+			return
+		}
+		slog.Error("security: update settings failed", "host_id", hostID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to save security settings")
+		return
+	}
+	h.GetSettings(w, r)
+}
