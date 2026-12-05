@@ -63,6 +63,7 @@ type Listener struct {
 	Proto string
 	Port  int
 	Proc  string
+	Pkg   string // package owning the process binary, "" if unknown
 }
 
 // Key is the stable identity used in evidence and condition keys.
@@ -104,7 +105,7 @@ type Context struct {
 	BruteForceHits  int                 // failures from one source to count as brute force; 0 = default
 	ContainerPorts  map[string]bool     // Listener.Key() of ports published by this host's containers
 	UpdatedPackages map[string]bool     // packages changed within one interval of this report
-	VulnerableProcs map[string]bool     // listener process names whose package has a pending security update
+	VulnerablePkgs  map[string]bool     // packages with a pending security update on this host
 	FleetAttackers  map[string]bool     // source IPs failing on 3+ hosts in the last 24h
 	CriticalConfigs map[string]struct{} // nil = defaultCriticalConfigs
 }
@@ -182,8 +183,8 @@ func Score(in Input) (risk int, factors []Factor) {
 				continue
 			}
 			scored = append(scored, l.Key())
-			if l.Proc != "" && in.Context.VulnerableProcs[l.Proc] {
-				vulnerable = append(vulnerable, l.Key()+" "+l.Proc)
+			if l.Pkg != "" && in.Context.VulnerablePkgs[l.Pkg] {
+				vulnerable = append(vulnerable, l.Key()+" "+l.Pkg)
 			}
 		}
 		scored, expected = dedup(scored), dedup(expected)

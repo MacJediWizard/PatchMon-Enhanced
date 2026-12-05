@@ -48,7 +48,7 @@ func TestScoreCapsAndDedup(t *testing.T) {
 		SensitiveFiles: []string{"/a", "/a", "/b"},
 		TmpExecs:       []string{"s1", "s2", "s3", "s1"},
 		NewAuthSources: []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"},
-		NewListeners:   []Listener{{"tcp", 1, ""}, {"tcp", 2, ""}, {"tcp", 3, ""}, {"tcp", 4, ""}},
+		NewListeners:   []Listener{{"tcp", 1, "", ""}, {"tcp", 2, "", ""}, {"tcp", 3, "", ""}, {"tcp", 4, "", ""}},
 		HighFDProcs:    []string{"a", "b", "c", "d", "e", "f"},
 		Zombies:        40,
 		Collectors:     map[string]string{"a": CollectorError, "b": CollectorUnavailable, "c": CollectorError, "d": CollectorError, "e": CollectorUnsupported},
@@ -76,7 +76,7 @@ func TestScoreLearnedGates(t *testing.T) {
 	}
 	base := Input{
 		NewAuthSources: []string{"198.51.100.4"},
-		NewListeners:   []Listener{{"tcp", 8080, "node"}},
+		NewListeners:   []Listener{{"tcp", 8080, "node", ""}},
 		PrivescEvents:  40,
 		PrivescStats:   stats,
 	}
@@ -100,7 +100,7 @@ func must(_ int, fs []Factor) []Factor { return fs }
 func TestScoreContextCancels(t *testing.T) {
 	in := Input{
 		SampleCount:   learnedN,
-		NewListeners:  []Listener{{"tcp", 8443, "docker-proxy"}},
+		NewListeners:  []Listener{{"tcp", 8443, "docker-proxy", ""}},
 		ConfigChanges: []ConfigChange{{Path: "/etc/nginx/nginx.conf", Pkg: "nginx"}},
 		Context: Context{
 			ContainerPorts:  map[string]bool{"tcp:8443": true},
@@ -138,10 +138,10 @@ func TestScorePatchMonFactors(t *testing.T) {
 		AuthFailures:   2,
 		FailureSources: []SourceFailures{{IP: "203.0.113.7", Failures: 2}},
 		TmpExecs:       []string{"abc"},
-		NewListeners:   []Listener{{"tcp", 4444, "nc"}},
+		NewListeners:   []Listener{{"tcp", 4444, "nc", "netcat-openbsd"}, {"tcp", 4445, "nc", ""}},
 		Context: Context{
-			VulnerableProcs: map[string]bool{"nc": true},
-			FleetAttackers:  map[string]bool{"203.0.113.7": true},
+			VulnerablePkgs: map[string]bool{"netcat-openbsd": true},
+			FleetAttackers: map[string]bool{"203.0.113.7": true},
 		},
 	}
 	c := codes(must(Score(in)))
