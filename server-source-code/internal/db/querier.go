@@ -207,12 +207,17 @@ type Querier interface {
 	DeleteHostPackagesByHostID(ctx context.Context, hostID string) error
 	DeleteHostPackagesExceptWindowsUpdates(ctx context.Context, hostID string) error
 	DeleteHostRepositoriesByHostID(ctx context.Context, hostID string) error
+	DeleteHostSecurityBaselineKey(ctx context.Context, arg DeleteHostSecurityBaselineKeyParams) (int64, error)
+	DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg DeleteHostSecurityBaselineKeysByKindParams) error
 	DeleteHostsByIDs(ctx context.Context, dollar_1 []string) error
 	DeleteImageByID(ctx context.Context, id string) error
 	DeleteImagesByIDs(ctx context.Context, dollar_1 []string) error
 	DeleteNetwork(ctx context.Context, id string) error
 	DeleteNotificationDestination(ctx context.Context, id string) error
 	DeleteNotificationRoute(ctx context.Context, id string) error
+	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
+	DeleteOldHostSecurityReports(ctx context.Context, receivedAt pgtype.Timestamp) (int64, error)
+	DeleteOldResolvedHostSecurityEvents(ctx context.Context, resolvedAt pgtype.Timestamp) (int64, error)
 	// Retention sweep target, deliberately batched. Steady state deletes a day's
 	// worth of rows, but the FIRST sweep after upgrading an existing install has
 	// to clear the entire pre-2.0.3 update_history backlog, which was never pruned
@@ -241,6 +246,7 @@ type Querier interface {
 	DeleteStaleContainers(ctx context.Context, arg DeleteStaleContainersParams) error
 	DeleteStaleDockerHostImages(ctx context.Context, arg DeleteStaleDockerHostImagesParams) error
 	DeleteStaleDockerImageChecks(ctx context.Context, arg DeleteStaleDockerImageChecksParams) error
+	DeleteStaleLearnedHostSecurityBaselineKeys(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
 	DeleteStaleNetworks(ctx context.Context, arg DeleteStaleNetworksParams) error
 	DeleteStaleVolumes(ctx context.Context, arg DeleteStaleVolumesParams) error
 	DeleteUser(ctx context.Context, id string) error
@@ -363,6 +369,12 @@ type Querier interface {
 	GetHostRepositoriesByHostID(ctx context.Context, hostID string) ([]GetHostRepositoriesByHostIDRow, error)
 	GetHostRepositoriesForRepo(ctx context.Context, repositoryID string) ([]GetHostRepositoriesForRepoRow, error)
 	GetHostRepositoryCountByHostIDs(ctx context.Context, dollar_1 []string) ([]GetHostRepositoryCountByHostIDsRow, error)
+	GetHostSecurityEventsByIDs(ctx context.Context, ids []string) ([]HostSecurityEvent, error)
+	// Host security watchdog (000067).
+	GetHostSecuritySalt(ctx context.Context, hostID string) (HostSecuritySalt, error)
+	GetHostSecuritySettings(ctx context.Context, id string) (GetHostSecuritySettingsRow, error)
+	GetHostSecurityState(ctx context.Context, hostID string) (HostSecurityState, error)
+	GetHostSecurityStateForUpdate(ctx context.Context, hostID string) (HostSecurityState, error)
 	// Windows Update (WUA) specific queries
 	// These operate on host_packages rows where category='Windows Update' and wua_guid IS NOT NULL
 	// Returns all Windows Update entries for a host, most recently checked first.
@@ -392,6 +404,7 @@ type Querier interface {
 	GetLatestCompletedScansByProfile(ctx context.Context, profileID string) ([]GetLatestCompletedScansByProfileRow, error)
 	GetLatestComplianceScanByHost(ctx context.Context, hostID string) (GetLatestComplianceScanByHostRow, error)
 	GetLatestComplianceScanByHostAndType(ctx context.Context, arg GetLatestComplianceScanByHostAndTypeParams) (GetLatestComplianceScanByHostAndTypeRow, error)
+	GetLatestHostSecurityReport(ctx context.Context, hostID string) (HostSecurityReport, error)
 	GetLatestSystemStatistics(ctx context.Context) (GetLatestSystemStatisticsRow, error)
 	GetNavigationStats(ctx context.Context) (GetNavigationStatsRow, error)
 	// Networks
@@ -487,6 +500,8 @@ type Querier interface {
 	// already run by then.
 	InsertHostGroupMembership(ctx context.Context, arg InsertHostGroupMembershipParams) error
 	InsertHostRepository(ctx context.Context, arg InsertHostRepositoryParams) error
+	InsertHostSecurityReport(ctx context.Context, arg InsertHostSecurityReportParams) error
+	InsertHostSecuritySaltIfMissing(ctx context.Context, arg InsertHostSecuritySaltIfMissingParams) (HostSecuritySalt, error)
 	InsertJobHistory(ctx context.Context, arg InsertJobHistoryParams) error
 	InsertNotificationDeliveryLog(ctx context.Context, arg InsertNotificationDeliveryLogParams) (NotificationDeliveryLog, error)
 	InsertPatchRunItems(ctx context.Context, arg InsertPatchRunItemsParams) error
@@ -523,10 +538,17 @@ type Querier interface {
 	ListDockerHostsPaginated(ctx context.Context, arg ListDockerHostsPaginatedParams) ([]ListDockerHostsPaginatedRow, error)
 	ListDockerImageChecksByHost(ctx context.Context, hostID string) ([]ListDockerImageChecksByHostRow, error)
 	ListExistingHostApiIDs(ctx context.Context, dollar_1 []string) ([]string, error)
+	ListFleetSecurityHourly(ctx context.Context, hour pgtype.Timestamp) ([]ListFleetSecurityHourlyRow, error)
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
 	ListHostIDsWithPendingAutoPatchRuns(ctx context.Context) ([]string, error)
 	ListHostOptions(ctx context.Context, arg ListHostOptionsParams) ([]ListHostOptionsRow, error)
+	ListHostSecurityBaselineKeys(ctx context.Context, hostID string) ([]HostSecurityBaselineKey, error)
+	ListHostSecurityBaselines(ctx context.Context, hostID string) ([]HostSecurityBaseline, error)
+	ListHostSecurityEvents(ctx context.Context, arg ListHostSecurityEventsParams) ([]HostSecurityEvent, error)
+	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
+	ListHostSecurityReports(ctx context.Context, arg ListHostSecurityReportsParams) ([]HostSecurityReport, error)
+	ListHostSecurityStates(ctx context.Context) ([]ListHostSecurityStatesRow, error)
 	ListHosts(ctx context.Context) ([]Host, error)
 	ListHostsForComplianceDashboard(ctx context.Context) ([]ListHostsForComplianceDashboardRow, error)
 	ListHostsForPackage(ctx context.Context, arg ListHostsForPackageParams) ([]ListHostsForPackageRow, error)
@@ -539,6 +561,7 @@ type Querier interface {
 	ListNotificationDestinations(ctx context.Context) ([]NotificationDestination, error)
 	ListNotificationRoutes(ctx context.Context) ([]ListNotificationRoutesRow, error)
 	ListNotificationRoutesForEvent(ctx context.Context, dollar_1 string) ([]ListNotificationRoutesForEventRow, error)
+	ListOpenHostSecurityEventKeys(ctx context.Context, hostID string) ([]ListOpenHostSecurityEventKeysRow, error)
 	ListOrphanedContainers(ctx context.Context) ([]ListOrphanedContainersRow, error)
 	ListOrphanedImages(ctx context.Context) ([]ListOrphanedImagesRow, error)
 	ListOrphanedPackages(ctx context.Context) ([]ListOrphanedPackagesRow, error)
@@ -604,11 +627,13 @@ type Querier interface {
 	// only one of them updates a row here, and the loser must be told so rather
 	// than going on to create a second patch run and enqueue a second task.
 	MarkValidationApproved(ctx context.Context, arg MarkValidationApprovedParams) (int64, error)
+	RefreshHostSecurityBaselineKey(ctx context.Context, arg RefreshHostSecurityBaselineKeyParams) (int64, error)
 	ReissueHostApiKey(ctx context.Context, arg ReissueHostApiKeyParams) (int64, error)
 	RemoveHostGroupMemberships(ctx context.Context, arg RemoveHostGroupMembershipsParams) error
 	RequeuePatchRun(ctx context.Context, arg RequeuePatchRunParams) (int64, error)
 	ResetUserTfa(ctx context.Context, id string) (bool, error)
 	ResolveDockerImageIDs(ctx context.Context, arg ResolveDockerImageIDsParams) ([]ResolveDockerImageIDsRow, error)
+	ResolveHostSecurityEvent(ctx context.Context, arg ResolveHostSecurityEventParams) (int64, error)
 	ResolveWindowsPatchTargets(ctx context.Context, arg ResolveWindowsPatchTargetsParams) ([]ResolveWindowsPatchTargetsRow, error)
 	RevokeAllSessionsForUser(ctx context.Context, userID string) error
 	RevokeAllSessionsForUserExcept(ctx context.Context, arg RevokeAllSessionsForUserExceptParams) error
@@ -617,6 +642,7 @@ type Querier interface {
 	RevokeTrustedDeviceByID(ctx context.Context, arg RevokeTrustedDeviceByIDParams) error
 	SetHostAwaitingPostPatchReport(ctx context.Context, arg SetHostAwaitingPostPatchReportParams) error
 	SetHostPatchRebootPending(ctx context.Context, arg SetHostPatchRebootPendingParams) error
+	SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error
 	SetNewsletterSubscribed(ctx context.Context, id string) error
 	SetPatchRunPolicySnapshot(ctx context.Context, arg SetPatchRunPolicySnapshotParams) error
 	SetPatchRunRebootRequired(ctx context.Context, arg SetPatchRunRebootRequiredParams) error
@@ -624,6 +650,9 @@ type Querier interface {
 	SetupCompleted(ctx context.Context) (*bool, error)
 	SkipScheduledPatchRun(ctx context.Context, arg SkipScheduledPatchRunParams) (int64, error)
 	ToggleHostRepository(ctx context.Context, arg ToggleHostRepositoryParams) error
+	// Learns a key (source=learned) or refreshes last_seen; never downgrades
+	// an accepted or pinned key.
+	TouchHostSecurityBaselineKey(ctx context.Context, arg TouchHostSecurityBaselineKeyParams) error
 	TouchTrustedDeviceLastUsed(ctx context.Context, arg TouchTrustedDeviceLastUsedParams) error
 	UpdateAlert(ctx context.Context, id string) error
 	UpdateAlertAssignment(ctx context.Context, arg UpdateAlertAssignmentParams) error
@@ -656,6 +685,7 @@ type Querier interface {
 	UpdateHostNotes(ctx context.Context, arg UpdateHostNotesParams) error
 	UpdateHostPing(ctx context.Context, id string) error
 	UpdateHostPrimaryInterface(ctx context.Context, arg UpdateHostPrimaryInterfaceParams) error
+	UpdateHostSecuritySettings(ctx context.Context, arg UpdateHostSecuritySettingsParams) error
 	// Task IDs recur across runs, so only the newest row for a job_id is the current run.
 	UpdateJobHistoryCompleted(ctx context.Context, jobID string) error
 	UpdateJobHistoryDelayed(ctx context.Context, jobID string) error
@@ -744,6 +774,12 @@ type Querier interface {
 	UpsertDockerImageCheck(ctx context.Context, arg UpsertDockerImageCheckParams) error
 	UpsertDockerNetwork(ctx context.Context, arg UpsertDockerNetworkParams) error
 	UpsertDockerVolume(ctx context.Context, arg UpsertDockerVolumeParams) error
+	UpsertHostSecurityBaseline(ctx context.Context, arg UpsertHostSecurityBaselineParams) error
+	// Opens an event, or bumps the open event with the same condition_key.
+	UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error)
+	UpsertHostSecurityHourly(ctx context.Context, arg UpsertHostSecurityHourlyParams) error
+	UpsertHostSecuritySalt(ctx context.Context, arg UpsertHostSecuritySaltParams) (HostSecuritySalt, error)
+	UpsertHostSecurityState(ctx context.Context, arg UpsertHostSecurityStateParams) error
 	UpsertPatchRunItemsFromAgent(ctx context.Context, arg UpsertPatchRunItemsFromAgentParams) error
 	UpsertPendingConfig(ctx context.Context, arg UpsertPendingConfigParams) error
 	// Replaces the previous GetRepositoryByURLDistComponents + InsertRepository
