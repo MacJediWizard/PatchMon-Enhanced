@@ -53,23 +53,32 @@ type pkgDB interface {
 // procHost collects from a Linux-style /proc and /etc under root. root is
 // "/" in production and a fixture directory in tests.
 type procHost struct {
-	root string
-	pkgs pkgDB
+	root     string
+	pkgs     pkgDB
+	journal  journal
+	stateDir string // where read positions are saved; "" keeps them in memory
+	now      func() time.Time
 
 	mu      sync.Mutex
 	owners  map[string]string // exe or config path -> package ("" = none)
 	configs map[string]Config // path -> last result, reused while the file is unchanged
+
+	authMu  sync.Mutex
+	authPos *authPos // nil until loaded from stateDir
 }
 
-func newProcHost(root string, pkgs pkgDB) *procHost {
-	return &procHost{root: root, pkgs: pkgs, owners: map[string]string{}, configs: map[string]Config{}}
+func newProcHost(root string, pkgs pkgDB, j journal, stateDir string) *procHost {
+	return &procHost{root: root, pkgs: pkgs, journal: j, stateDir: stateDir, now: time.Now,
+		owners: map[string]string{}, configs: map[string]Config{}}
 }
 
 func (h *procHost) path(p string) string { return filepath.Join(h.root, p) }
 
 // Collect implements Host.
-func (h *procHost) Collect(ctx context.Context, check string) Result {
+func (h *procHost) Collect(ctx context.Context, check string, env Env) Result {
 	switch check {
+	case Auth:
+		return h.auth(ctx, env)
 	case Listeners:
 		ls, err := h.listeners(ctx)
 		if err != nil {

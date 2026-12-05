@@ -19,7 +19,7 @@ type stubHost struct {
 	calls   []string
 }
 
-func (h *stubHost) Collect(_ context.Context, check string) Result {
+func (h *stubHost) Collect(_ context.Context, check string, _ Env) Result {
 	h.calls = append(h.calls, check)
 	if r, ok := h.results[check]; ok {
 		return r
@@ -291,5 +291,41 @@ func TestRunnerRunStopsOnCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestRunnerCommitsOnlyAfterAccept(t *testing.T) {
+	h, s := baseHost(), &stubServer{cfg: baseCfg()}
+	s.cfg.Collectors = append(s.cfg.Collectors, Auth)
+	commits := 0
+	h.results[Auth] = Result{Status: StatusOK, Data: map[string]int{"failures": 1}, Commit: func() error {
+		commits++
+		return errors.New("disk full") // logged, does not fail the tick
+	}}
+	r := newTestRunner(h, s, true)
+
+	r.Tick(context.Background())
+	if commits != 1 {
+		t.Fatalf("accepted report: %d commits", commits)
+	}
+	s.replies = append(s.replies, func(*models.SecurityReport) (*models.SecurityReportResponse, error) {
+		return nil, errors.New("network down")
+	})
+	r.Tick(context.Background())
+	s.replies = append(s.replies, func(*models.SecurityReport) (*models.SecurityReportResponse, error) {
+		return nil, ErrDisabled
+	})
+	r.Tick(context.Background())
+	if commits != 1 {
+		t.Errorf("failed or refused sends must not commit: %d", commits)
+	}
+	s.replies = append(s.replies,
+		func(*models.SecurityReport) (*models.SecurityReportResponse, error) {
+			return &models.SecurityReportResponse{Accepted: true, SnapshotRequired: true}, nil
+		},
+		acceptAll)
+	r.Tick(context.Background())
+	if commits != 2 {
+		t.Errorf("snapshot resend must commit once: %d", commits)
 	}
 }

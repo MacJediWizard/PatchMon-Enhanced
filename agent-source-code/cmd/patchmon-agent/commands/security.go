@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"patchmon-agent/internal/client"
@@ -40,6 +41,7 @@ func (s securityServer) Send(ctx context.Context, r *models.SecurityReport) (*mo
 // is cancelled. It makes no requests while the server does not advertise the
 // "security" capability, so it is inert against older servers.
 func startSecurityWatchdog(ctx context.Context, c *client.Client) {
-	r := security.NewRunner(security.NewHost(), securityServer{c: c}, serverAcceptsSecurity.Load, logger)
+	host := security.NewHost(filepath.Dir(cfgManager.GetConfigFile()))
+	r := security.NewRunner(host, securityServer{c: c}, serverAcceptsSecurity.Load, logger)
 	go r.Run(ctx, securityFirstDelay)
 }
