@@ -1,0 +1,186 @@
+-- Host security watchdog (000067).
+
+-- name: GetHostSecuritySalt :one
+SELECT host_id, salt_id, salt, created_at FROM host_security_salts WHERE host_id = $1;
+
+-- name: UpsertHostSecuritySalt :one
+INSERT INTO host_security_salts (host_id, salt_id, salt, created_at)
+VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+ON CONFLICT (host_id) DO UPDATE SET salt_id = EXCLUDED.salt_id, salt = EXCLUDED.salt, created_at = EXCLUDED.created_at
+RETURNING host_id, salt_id, salt, created_at;
+
+-- name: InsertHostSecuritySaltIfMissing :one
+INSERT INTO host_security_salts (host_id, salt_id, salt, created_at)
+VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+ON CONFLICT (host_id) DO UPDATE SET host_id = host_security_salts.host_id
+RETURNING host_id, salt_id, salt, created_at;
+
+-- name: GetHostSecuritySettings :one
+SELECT security_enabled, security_collectors FROM hosts WHERE id = $1;
+
+-- name: UpdateHostSecuritySettings :exec
+UPDATE hosts SET security_enabled = $2, security_collectors = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1;
+
+-- name: InsertHostSecurityReport :exec
+INSERT INTO host_security_reports (
+    id, host_id, collected_at, received_at, schema_version, salt_id,
+    coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7, $8, $9, $10, $11, $12);
+
+-- name: ListHostSecurityReports :many
+SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
+       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+FROM host_security_reports
+WHERE host_id = $1
+ORDER BY collected_at DESC
+LIMIT $2;
+
+-- name: GetLatestHostSecurityReport :one
+SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
+       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+FROM host_security_reports
+WHERE host_id = $1
+ORDER BY collected_at DESC
+LIMIT 1;
+
+-- name: GetHostSecurityState :one
+SELECT * FROM host_security_state WHERE host_id = $1;
+
+-- name: GetHostSecurityStateForUpdate :one
+SELECT * FROM host_security_state WHERE host_id = $1 FOR UPDATE;
+
+-- name: UpsertHostSecurityState :exec
+INSERT INTO host_security_state (
+    host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since,
+    below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP)
+ON CONFLICT (host_id) DO UPDATE SET
+    last_report_at = EXCLUDED.last_report_at,
+    sample_count = EXCLUDED.sample_count,
+    phase = EXCLUDED.phase,
+    risk_score = EXCLUDED.risk_score,
+    posture = EXCLUDED.posture,
+    risk_high_since = EXCLUDED.risk_high_since,
+    below_clear_count = EXCLUDED.below_clear_count,
+    accepted_hashes = EXCLUDED.accepted_hashes,
+    expected_salt_id = EXCLUDED.expected_salt_id,
+    last_factors = EXCLUDED.last_factors,
+    updated_at = CURRENT_TIMESTAMP;
+
+-- name: ListHostSecurityStates :many
+SELECT s.*, h.friendly_name, h.hostname
+FROM host_security_state s
+JOIN hosts h ON h.id = s.host_id
+WHERE h.security_enabled
+ORDER BY s.risk_score DESC NULLS LAST, h.friendly_name;
+
+-- name: ListHostSecurityBaselines :many
+SELECT host_id, metric, n, mean, m2, ewma_mean, ewma_var, updated_at
+FROM host_security_baselines WHERE host_id = $1;
+
+-- name: UpsertHostSecurityBaseline :exec
+INSERT INTO host_security_baselines (host_id, metric, n, mean, m2, ewma_mean, ewma_var, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+ON CONFLICT (host_id, metric) DO UPDATE SET
+    n = EXCLUDED.n, mean = EXCLUDED.mean, m2 = EXCLUDED.m2,
+    ewma_mean = EXCLUDED.ewma_mean, ewma_var = EXCLUDED.ewma_var, updated_at = CURRENT_TIMESTAMP;
+
+-- name: ListHostSecurityBaselineKeys :many
+SELECT host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id
+FROM host_security_baseline_keys
+WHERE host_id = $1
+ORDER BY kind, key;
+
+-- name: TouchHostSecurityBaselineKey :exec
+-- Learns a key (source=learned) or refreshes last_seen; never downgrades
+-- an accepted or pinned key.
+INSERT INTO host_security_baseline_keys (host_id, kind, key, source, first_seen, last_seen)
+VALUES ($1, $2, $3, 'learned', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+ON CONFLICT (host_id, kind, key) DO UPDATE SET last_seen = CURRENT_TIMESTAMP;
+
+-- name: RefreshHostSecurityBaselineKey :execrows
+UPDATE host_security_baseline_keys SET last_seen = CURRENT_TIMESTAMP
+WHERE host_id = $1 AND kind = $2 AND key = $3;
+
+-- name: SetHostSecurityBaselineKeySource :exec
+INSERT INTO host_security_baseline_keys (host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id)
+VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $5)
+ON CONFLICT (host_id, kind, key) DO UPDATE SET source = EXCLUDED.source, accepted_by_user_id = EXCLUDED.accepted_by_user_id;
+
+-- name: DeleteHostSecurityBaselineKey :execrows
+DELETE FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2 AND key = $3;
+
+-- name: DeleteHostSecurityBaselineKeysByKind :exec
+DELETE FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2 AND source <> 'pinned';
+
+-- name: UpsertHostSecurityEvent :one
+-- Opens an event, or bumps the open event with the same condition_key.
+INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count)
+VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
+ON CONFLICT (host_id, condition_key) WHERE resolved_at IS NULL DO UPDATE SET
+    severity = EXCLUDED.severity,
+    evidence = EXCLUDED.evidence,
+    last_seen = CURRENT_TIMESTAMP,
+    count = host_security_events.count + 1
+RETURNING id, (xmax = 0)::BOOLEAN AS inserted;
+
+-- name: ListHostSecurityEvents :many
+SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
+FROM host_security_events
+WHERE host_id = $1 AND (sqlc.arg(include_resolved)::BOOLEAN OR resolved_at IS NULL)
+ORDER BY last_seen DESC
+LIMIT $2;
+
+-- name: GetHostSecurityEventsByIDs :many
+SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
+FROM host_security_events
+WHERE id = ANY(sqlc.arg(ids)::TEXT[]);
+
+-- name: ListOpenHostSecurityEventKeys :many
+SELECT id, condition_key FROM host_security_events WHERE host_id = $1 AND resolved_at IS NULL;
+
+-- name: ResolveHostSecurityEvent :execrows
+UPDATE host_security_events SET resolved_at = CURRENT_TIMESTAMP
+WHERE host_id = $1 AND condition_key = $2 AND resolved_at IS NULL;
+
+-- name: UpsertHostSecurityHourly :exec
+INSERT INTO host_security_hourly (host_id, hour, max_risk, risk_sum, reports, auth_failures, events, coverage_ok, coverage_total)
+VALUES ($1, $2, $3, $3, 1, $4, $5, $6, $7)
+ON CONFLICT (host_id, hour) DO UPDATE SET
+    max_risk = GREATEST(host_security_hourly.max_risk, EXCLUDED.max_risk),
+    risk_sum = host_security_hourly.risk_sum + EXCLUDED.risk_sum,
+    reports = host_security_hourly.reports + 1,
+    auth_failures = host_security_hourly.auth_failures + EXCLUDED.auth_failures,
+    events = host_security_hourly.events + EXCLUDED.events,
+    coverage_ok = EXCLUDED.coverage_ok,
+    coverage_total = EXCLUDED.coverage_total;
+
+-- name: ListHostSecurityHourly :many
+SELECT host_id, hour, max_risk, risk_sum, reports, auth_failures, events, coverage_ok, coverage_total
+FROM host_security_hourly
+WHERE host_id = $1 AND hour >= $2
+ORDER BY hour;
+
+-- name: ListFleetSecurityHourly :many
+SELECT hour,
+       MAX(max_risk)::INTEGER AS max_risk,
+       (SUM(risk_sum)::DOUBLE PRECISION / NULLIF(SUM(reports), 0))::DOUBLE PRECISION AS avg_risk,
+       SUM(auth_failures)::INTEGER AS auth_failures,
+       SUM(events)::INTEGER AS events,
+       COUNT(DISTINCT host_id)::INTEGER AS hosts
+FROM host_security_hourly
+WHERE hour >= $1
+GROUP BY hour
+ORDER BY hour;
+
+-- name: DeleteOldHostSecurityReports :execrows
+DELETE FROM host_security_reports WHERE received_at < $1;
+
+-- name: DeleteOldResolvedHostSecurityEvents :execrows
+DELETE FROM host_security_events WHERE resolved_at IS NOT NULL AND resolved_at < $1;
+
+-- name: DeleteOldHostSecurityHourly :execrows
+DELETE FROM host_security_hourly WHERE hour < $1;
+
+-- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
+DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1;

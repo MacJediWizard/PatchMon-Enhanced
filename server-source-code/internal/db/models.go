@@ -348,6 +348,8 @@ type Host struct {
 	IdentityFingerprintChangedAt pgtype.Timestamp   `json:"identity_fingerprint_changed_at"`
 	IdentityConflictAt           pgtype.Timestamp   `json:"identity_conflict_at"`
 	EnrolmentMachineID           *string            `json:"enrolment_machine_id"`
+	SecurityEnabled              bool               `json:"security_enabled"`
+	SecurityCollectors           []byte             `json:"security_collectors"`
 }
 
 type HostGroup struct {
@@ -408,6 +410,90 @@ type HostRepository struct {
 	RepositoryID string           `json:"repository_id"`
 	IsEnabled    bool             `json:"is_enabled"`
 	LastChecked  pgtype.Timestamp `json:"last_checked"`
+}
+
+type HostSecurityBaseline struct {
+	HostID    string           `json:"host_id"`
+	Metric    string           `json:"metric"`
+	N         int32            `json:"n"`
+	Mean      float64          `json:"mean"`
+	M2        float64          `json:"m2"`
+	EwmaMean  float64          `json:"ewma_mean"`
+	EwmaVar   float64          `json:"ewma_var"`
+	UpdatedAt pgtype.Timestamp `json:"updated_at"`
+}
+
+type HostSecurityBaselineKey struct {
+	HostID           string           `json:"host_id"`
+	Kind             string           `json:"kind"`
+	Key              string           `json:"key"`
+	Source           string           `json:"source"`
+	FirstSeen        pgtype.Timestamp `json:"first_seen"`
+	LastSeen         pgtype.Timestamp `json:"last_seen"`
+	AcceptedByUserID *string          `json:"accepted_by_user_id"`
+}
+
+type HostSecurityEvent struct {
+	ID           string           `json:"id"`
+	HostID       string           `json:"host_id"`
+	Type         string           `json:"type"`
+	Severity     string           `json:"severity"`
+	ConditionKey string           `json:"condition_key"`
+	Evidence     []byte           `json:"evidence"`
+	FirstSeen    pgtype.Timestamp `json:"first_seen"`
+	LastSeen     pgtype.Timestamp `json:"last_seen"`
+	Count        int32            `json:"count"`
+	ResolvedAt   pgtype.Timestamp `json:"resolved_at"`
+}
+
+type HostSecurityHourly struct {
+	HostID        string           `json:"host_id"`
+	Hour          pgtype.Timestamp `json:"hour"`
+	MaxRisk       int32            `json:"max_risk"`
+	RiskSum       int32            `json:"risk_sum"`
+	Reports       int32            `json:"reports"`
+	AuthFailures  int32            `json:"auth_failures"`
+	Events        int32            `json:"events"`
+	CoverageOk    int32            `json:"coverage_ok"`
+	CoverageTotal int32            `json:"coverage_total"`
+}
+
+type HostSecurityReport struct {
+	ID              string           `json:"id"`
+	HostID          string           `json:"host_id"`
+	CollectedAt     pgtype.Timestamp `json:"collected_at"`
+	ReceivedAt      pgtype.Timestamp `json:"received_at"`
+	SchemaVersion   int32            `json:"schema_version"`
+	SaltID          *string          `json:"salt_id"`
+	CoverageOk      int32            `json:"coverage_ok"`
+	CoverageTotal   int32            `json:"coverage_total"`
+	RiskScore       *int32           `json:"risk_score"`
+	Posture         string           `json:"posture"`
+	Factors         []byte           `json:"factors"`
+	CollectorStatus []byte           `json:"collector_status"`
+	Metrics         []byte           `json:"metrics"`
+}
+
+type HostSecuritySalt struct {
+	HostID    string           `json:"host_id"`
+	SaltID    string           `json:"salt_id"`
+	Salt      []byte           `json:"salt"`
+	CreatedAt pgtype.Timestamp `json:"created_at"`
+}
+
+type HostSecurityState struct {
+	HostID          string           `json:"host_id"`
+	LastReportAt    pgtype.Timestamp `json:"last_report_at"`
+	SampleCount     int32            `json:"sample_count"`
+	Phase           string           `json:"phase"`
+	RiskScore       *int32           `json:"risk_score"`
+	Posture         string           `json:"posture"`
+	RiskHighSince   pgtype.Timestamp `json:"risk_high_since"`
+	BelowClearCount int32            `json:"below_clear_count"`
+	AcceptedHashes  []byte           `json:"accepted_hashes"`
+	ExpectedSaltID  *string          `json:"expected_salt_id"`
+	LastFactors     []byte           `json:"last_factors"`
+	UpdatedAt       pgtype.Timestamp `json:"updated_at"`
 }
 
 type InstallState struct {
