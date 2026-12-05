@@ -417,7 +417,7 @@ func (q *Queries) GetHostByMachineIDAndName(ctx context.Context, arg GetHostByMa
 
 const getHostCheckin = `-- name: GetHostCheckin :one
 SELECT
-    id, api_key, friendly_name, hostname, docker_enabled, compliance_enabled,
+    id, api_key, friendly_name, hostname, docker_enabled, compliance_enabled, security_enabled,
     packages_hash, repos_hash, interfaces_hash, hostname_hash, docker_hash, compliance_hash,
     reported_host_id, identity_fingerprint, identity_prev_fingerprint,
     identity_fingerprint_changed_at, identity_conflict_at
@@ -432,6 +432,7 @@ type GetHostCheckinRow struct {
 	Hostname                     *string          `json:"hostname"`
 	DockerEnabled                bool             `json:"docker_enabled"`
 	ComplianceEnabled            bool             `json:"compliance_enabled"`
+	SecurityEnabled              bool             `json:"security_enabled"`
 	PackagesHash                 *string          `json:"packages_hash"`
 	ReposHash                    *string          `json:"repos_hash"`
 	InterfacesHash               *string          `json:"interfaces_hash"`
@@ -458,6 +459,7 @@ func (q *Queries) GetHostCheckin(ctx context.Context, apiID string) (GetHostChec
 		&i.Hostname,
 		&i.DockerEnabled,
 		&i.ComplianceEnabled,
+		&i.SecurityEnabled,
 		&i.PackagesHash,
 		&i.ReposHash,
 		&i.InterfacesHash,

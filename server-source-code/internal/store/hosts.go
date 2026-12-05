@@ -475,6 +475,7 @@ type HostCheckin struct {
 	Hostname          *string
 	DockerEnabled     bool
 	ComplianceEnabled bool
+	SecurityEnabled   bool
 	Hashes            HostHashes
 	ReportedHostID    *string
 	Identity          IdentityFingerprintState
@@ -503,6 +504,7 @@ func (s *HostsStore) GetCheckin(ctx context.Context, apiID string) (*HostCheckin
 		Hostname:          row.Hostname,
 		DockerEnabled:     row.DockerEnabled,
 		ComplianceEnabled: row.ComplianceEnabled,
+		SecurityEnabled:   row.SecurityEnabled,
 		Hashes: HostHashes{
 			PackagesHash:   row.PackagesHash,
 			ReposHash:      row.ReposHash,

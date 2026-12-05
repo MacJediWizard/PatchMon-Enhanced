@@ -497,6 +497,7 @@ func (h *InstallHandler) ServePing(w http.ResponseWriter, r *http.Request) {
 		"integrations": map[string]bool{
 			"docker":     checkin.DockerEnabled,
 			"compliance": checkin.ComplianceEnabled,
+			"security":   checkin.SecurityEnabled,
 		},
 		"hostId": checkin.ID,
 	}
@@ -1215,4 +1216,4 @@ func agentAutoUpdateGate(serverAutoUpdate, hostAutoUpdate, patchRunActive bool) 
 	return false, ""
 }
 
-var agentCapabilities = []string{"wingetPinned", "wingetStoreApp"}
+var agentCapabilities = []string{"wingetPinned", "wingetStoreApp", "security"}
