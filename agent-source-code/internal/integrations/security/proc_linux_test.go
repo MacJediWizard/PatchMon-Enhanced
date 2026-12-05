@@ -101,8 +101,8 @@ func fixtureRoot(t *testing.T) string {
 func TestProcHostListeners(t *testing.T) {
 	root := fixtureRoot(t)
 	db := &fakePkgDB{owners: map[string]string{"/usr/sbin/sshd": "openssh-server", "/usr/sbin/mysqld": "mysql-server"}}
-	h := newProcHost(root, db)
-	res := h.Collect(context.Background(), Listeners)
+	h := newProcHost(root, db, nil, "")
+	res := h.Collect(context.Background(), Listeners, Env{})
 	if res.Status != StatusOK || !res.Hashed {
 		t.Fatalf("status %s (%s)", res.Status, res.Reason)
 	}
@@ -125,12 +125,12 @@ func TestProcHostListeners(t *testing.T) {
 	}
 	// Package owners are cached per executable.
 	before := db.ownerCalls
-	h.Collect(context.Background(), Listeners)
+	h.Collect(context.Background(), Listeners, Env{})
 	if db.ownerCalls != before {
 		t.Errorf("owner lookups repeated: %d -> %d", before, db.ownerCalls)
 	}
 	// The hash is stable across runs over the same state.
-	if hashData(got) != hashData(h.Collect(context.Background(), Listeners).Data) {
+	if hashData(got) != hashData(h.Collect(context.Background(), Listeners, Env{}).Data) {
 		t.Error("listener hash is not stable")
 	}
 }
@@ -142,8 +142,8 @@ func TestProcHostConfigs(t *testing.T) {
 		owners:  map[string]string{"/etc/ssh/sshd_config": "openssh-server"},
 		changed: map[string]time.Time{"openssh-server": changed},
 	}
-	h := newProcHost(root, db)
-	res := h.Collect(context.Background(), Configs)
+	h := newProcHost(root, db, nil, "")
+	res := h.Collect(context.Background(), Configs, Env{})
 	if res.Status != StatusOK || !res.Hashed {
 		t.Fatalf("status %s (%s)", res.Status, res.Reason)
 	}
@@ -174,13 +174,13 @@ func TestProcHostConfigs(t *testing.T) {
 
 	// Unchanged files reuse the cached package answer.
 	calls := db.changeCalls
-	h.Collect(context.Background(), Configs)
+	h.Collect(context.Background(), Configs, Env{})
 	if db.changeCalls != calls {
 		t.Errorf("package lookups repeated for unchanged files: %d -> %d", calls, db.changeCalls)
 	}
 	// A changed file is looked up again.
 	write(t, root, "/etc/ssh/sshd_config", "PermitRootLogin yes\n", 0o600)
-	res2 := h.Collect(context.Background(), Configs)
+	res2 := h.Collect(context.Background(), Configs, Env{})
 	if db.changeCalls != calls+1 {
 		t.Errorf("changed file not re-checked: %d -> %d", calls, db.changeCalls)
 	}
@@ -190,8 +190,8 @@ func TestProcHostConfigs(t *testing.T) {
 }
 
 func TestProcHostProcesses(t *testing.T) {
-	h := newProcHost(fixtureRoot(t), nil)
-	res := h.Collect(context.Background(), Processes)
+	h := newProcHost(fixtureRoot(t), nil, nil, "")
+	res := h.Collect(context.Background(), Processes, Env{})
 	if res.Status != StatusOK || res.Hashed {
 		t.Fatalf("status %s hashed %v; processes are sent every time", res.Status, res.Hashed)
 	}
@@ -205,26 +205,26 @@ func TestProcHostProcesses(t *testing.T) {
 }
 
 func TestProcHostSystemAndUnsupported(t *testing.T) {
-	h := newProcHost(fixtureRoot(t), nil)
+	h := newProcHost(fixtureRoot(t), nil, nil, "")
 	s := h.System()
 	if s.Kernel != "6.8.0-test" || s.UptimeS != 12345 || s.Load1 != 0.42 || s.MemUsedPct != 75 {
 		t.Errorf("system %+v", s)
 	}
-	for _, c := range []string{Auth, Privesc, FileAccess, TmpExec, "bogus"} {
-		if r := h.Collect(context.Background(), c); r.Status != StatusUnsupported || r.Reason == "" {
+	for _, c := range []string{Privesc, FileAccess, TmpExec, "bogus"} {
+		if r := h.Collect(context.Background(), c, Env{}); r.Status != StatusUnsupported || r.Reason == "" {
 			t.Errorf("%s: %+v", c, r)
 		}
 	}
 }
 
 func TestProcHostMissingProc(t *testing.T) {
-	h := newProcHost(t.TempDir(), nil)
+	h := newProcHost(t.TempDir(), nil, nil, "")
 	for _, c := range []string{Listeners, Processes} {
-		if r := h.Collect(context.Background(), c); r.Status != StatusError {
+		if r := h.Collect(context.Background(), c, Env{}); r.Status != StatusError {
 			t.Errorf("%s without /proc: %+v", c, r)
 		}
 	}
-	if r := h.Collect(context.Background(), Configs); r.Status != StatusOK || len(r.Data.([]Config)) != 0 {
+	if r := h.Collect(context.Background(), Configs, Env{}); r.Status != StatusOK || len(r.Data.([]Config)) != 0 {
 		t.Errorf("configs on an empty root: %+v", r)
 	}
 }

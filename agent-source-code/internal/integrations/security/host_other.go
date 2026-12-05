@@ -12,9 +12,9 @@ import (
 type otherHost struct{}
 
 // NewHost returns the collector for this operating system.
-func NewHost() Host { return otherHost{} }
+func NewHost(string) Host { return otherHost{} }
 
-func (otherHost) Collect(context.Context, string) Result {
+func (otherHost) Collect(context.Context, string, Env) Result {
 	return unsupported("not available on this operating system yet")
 }
 

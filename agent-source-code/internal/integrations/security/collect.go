@@ -8,7 +8,9 @@ package security
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -61,13 +63,32 @@ type Result struct {
 	// Hashed checks send a hash; once the server accepts it, unchanged data
 	// is left out of later reports.
 	Hashed bool
+	// Commit, when set, is called once the server has accepted the report
+	// carrying this result. Checks that read logs advance their read
+	// position here, so a failed send re-reads the same lines next time.
+	Commit func() error
+}
+
+// Env is what a check needs from the server's config.
+type Env struct {
+	// Salt is the per-host key used to hash usernames. It is nil when the
+	// server sent none, and checks must then leave usernames out.
+	Salt []byte
+}
+
+// HashUser returns the pseudonym sent in place of a username:
+// "user_" plus 8 hex characters of HMAC-SHA256(salt, name).
+func HashUser(salt []byte, name string) string {
+	m := hmac.New(sha256.New, salt)
+	m.Write([]byte(name))
+	return "user_" + hex.EncodeToString(m.Sum(nil))[:8]
 }
 
 // Host runs the checks on one operating system.
 type Host interface {
 	// Collect runs one check. Unknown or unimplemented checks return
 	// StatusUnsupported with a reason.
-	Collect(ctx context.Context, check string) Result
+	Collect(ctx context.Context, check string, env Env) Result
 	// System returns host context for the report; nil is allowed.
 	System() *models.SecuritySystem
 }
@@ -166,6 +187,14 @@ func (r *Runner) Tick(ctx context.Context) time.Duration {
 		r.accepted[k] = v
 	}
 	r.mu.Unlock()
+	for _, c := range results {
+		if c.Commit == nil {
+			continue
+		}
+		if err := c.Commit(); err != nil {
+			r.log.WithError(err).Warn("security: could not save check state")
+		}
+	}
 	if resp.NextIntervalS > 0 {
 		interval = clampInterval(time.Duration(resp.NextIntervalS) * time.Second)
 	}
@@ -186,11 +215,17 @@ type collected struct {
 
 func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[string]collected {
 	out := make(map[string]collected, len(cfg.Collectors))
+	env := Env{}
+	if salt, err := base64.StdEncoding.DecodeString(cfg.Salt); err == nil && len(salt) > 0 {
+		env.Salt = salt
+	} else if cfg.Salt != "" {
+		r.log.WithError(err).Warn("security: server sent an invalid salt; usernames are left out")
+	}
 	for _, name := range cfg.Collectors {
 		if _, dup := out[name]; dup || !slices.Contains(allChecks, name) {
 			continue
 		}
-		res := r.host.Collect(ctx, name)
+		res := r.host.Collect(ctx, name, env)
 		c := collected{Result: res}
 		if res.Status == StatusOK && res.Hashed {
 			c.hash = hashData(res.Data)
