@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -51,6 +52,14 @@ var auditCheckKeys = map[string]string{
 
 // tmpDirs are where tmp_exec looks for executed programs.
 var tmpDirs = []string{"/tmp", "/var/tmp", "/dev/shm"}
+
+// auditState is the procHost's auditd read state.
+type auditState struct {
+	auditctl   func(context.Context) (string, error) // lists loaded audit rules; nil = unknown
+	auditMu    sync.Mutex
+	auditPos   *auditPos   // nil until loaded from stateDir
+	auditBatch *auditBatch // this report's shared read of the audit log
+}
 
 // auditPos is where the audit checks resume reading.
 type auditPos struct {

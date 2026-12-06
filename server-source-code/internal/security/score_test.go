@@ -130,6 +130,26 @@ func TestScoreConfigDriftAndPassword(t *testing.T) {
 	if codes(fs)[CodeConfigDrift] != 20 {
 		t.Fatalf("drift must cap at 20: %+v", fs)
 	}
+	// FreeBSD keeps password hashes in /etc/master.passwd and sudo under /usr/local.
+	_, fs = Score(Input{ConfigChanges: []ConfigChange{{Path: "/etc/master.passwd"}}})
+	if c := codes(fs); c[CodeConfigDrift] != 10 || c[CodePasswordChange] != 10 {
+		t.Fatalf("master.passwd is critical and a password change: %+v", c)
+	}
+	_, fs = Score(Input{ConfigChanges: []ConfigChange{{Path: "/usr/local/etc/sudoers"}}})
+	if c := codes(fs); c[CodeConfigDrift] != 10 || c[CodePasswordChange] != 0 {
+		t.Fatalf("FreeBSD sudoers is critical, not a password change: %+v", c)
+	}
+}
+
+func TestIsPasswordFile(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/etc/shadow": true, "/etc/master.passwd": true,
+		"/etc/passwd": false, "/etc/gshadow": false, "C:/Windows/System32/drivers/etc/hosts": false,
+	} {
+		if IsPasswordFile(path) != want {
+			t.Errorf("IsPasswordFile(%q) = %v", path, !want)
+		}
+	}
 }
 
 func TestScorePatchMonFactors(t *testing.T) {

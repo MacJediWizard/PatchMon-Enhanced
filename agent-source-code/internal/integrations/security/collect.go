@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -358,4 +359,13 @@ type TmpExecHit struct {
 // unsupported is the result for a check this agent does not implement here.
 func unsupported(reason string) Result {
 	return Result{Status: StatusUnsupported, Reason: reason}
+}
+
+// cleanString drops NUL bytes and caps length to the server's 4096 limit.
+func cleanString(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	if len(s) > 4096 {
+		s = s[:4096]
+	}
+	return s
 }
