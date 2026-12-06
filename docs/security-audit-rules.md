@@ -22,12 +22,37 @@ running" or "the PatchMon audit rules are not loaded".
 - User names are replaced with a code such as `user_3fa1c2d9`. Each host has
   its own key for this, so the same person gets a different code on each
   host. Without a key the user is left out.
-- The agent never changes the audit rules on its own.
+- The agent never changes the audit rules on its own. It installs them only
+  when someone presses **Install audit rules** for that host (see below).
 
 ## Installing the rules
 
 Requires auditd: `apt install auditd` on Debian and Ubuntu, or
 `dnf install audit` on Fedora, RHEL and similar.
+
+There are two ways to install the rules. Both install exactly the same rules.
+
+### One click from PatchMon
+
+A user who can manage hosts can press **Install audit rules** on a host whose
+security watchdog is on. The agent then writes the rules below to
+`/etc/audit/rules.d/patchmon.rules`, loads them, and checks that all three
+keys are active. PatchMon shows the result, for example "Audit rules
+installed and loaded" or "auditd is not installed on this host".
+
+- The rules are built into the agent. The server only says "install them" and
+  cannot send different rules, so a compromised server cannot use this to
+  change what auditd records.
+- Every attempt, whether it worked or not, is written to the audit log with
+  the user, the host and the result.
+- It needs auditd already installed. The agent does not install packages.
+- If auditd is locked (immutable mode, `-e 2`), new rules cannot load until
+  the host restarts. The agent says so instead of reporting success.
+- Agents older than this feature do not answer; PatchMon then says the agent
+  may need an update.
+- API tokens cannot call it. A person has to press the button.
+
+### By hand
 
 Save the rules below as `/etc/audit/rules.d/patchmon.rules`, then load them:
 

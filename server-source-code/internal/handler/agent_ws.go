@@ -43,6 +43,7 @@ type AgentWSHandler struct {
 	onRDPProxyMessage OnRDPProxyMessage
 	onProgress        OnComplianceProgress
 	onRebootResult    OnRebootResult
+	onAuditRules      OnRebootResult
 	onDisconnect      OnAgentDisconnect
 	onConnect         OnAgentConnect
 	onConnClosed      OnAgentConnClosed
@@ -88,8 +89,17 @@ func WithOnComplianceProgress(f OnComplianceProgress) AgentWSHandlerOption {
 	}
 }
 
-// OnRebootResult is called with an agent's reply to a reboot_host request.
+// OnRebootResult is called with an agent's reply to a one-off request such as
+// reboot_host or install_audit_rules.
 type OnRebootResult func(ctx context.Context, apiID string, raw []byte)
+
+// WithOnAuditRulesResult sets the callback invoked when an agent answers an
+// install_audit_rules request.
+func WithOnAuditRulesResult(f OnRebootResult) AgentWSHandlerOption {
+	return func(h *AgentWSHandler) {
+		h.onAuditRules = f
+	}
+}
 
 // WithOnRebootResult sets the callback invoked when an agent answers a reboot request.
 func WithOnRebootResult(f OnRebootResult) AgentWSHandlerOption {
@@ -266,6 +276,10 @@ func (h *AgentWSHandler) ServeWS(w http.ResponseWriter, r *http.Request) {
 		case "reboot_result":
 			if h.onRebootResult != nil {
 				h.onRebootResult(connCtx, apiID, message)
+			}
+		case "audit_rules_result":
+			if h.onAuditRules != nil {
+				h.onAuditRules(connCtx, apiID, message)
 			}
 		}
 	}

@@ -534,6 +534,8 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 				}(m)
 			case "reboot_host":
 				go handleRebootRequest(m.rebootRequestID, m.rebootDelayMinutes, m.rebootReason)
+			case "install_audit_rules":
+				go handleInstallAuditRules(m.auditRulesRequestID)
 			case "compliance_scan":
 				logger.WithFields(logutil.SanitizeMap(map[string]interface{}{
 					"profile_type":       m.profileType,
@@ -1419,6 +1421,8 @@ type wsMsg struct {
 	rebootRequestID    string
 	rebootDelayMinutes int
 	rebootReason       string
+	// install_audit_rules fields
+	auditRulesRequestID string
 	// RDP proxy fields
 	rdpProxySessionID string // Unique session ID for RDP proxy
 	rdpProxyHost      string // RDP target host (default localhost)
@@ -1931,7 +1935,7 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 			Targets          []packages.WindowsPatchTarget `json:"targets"`
 			IncludeUpdates   *bool                         `json:"include_updates"`
 			IncludeApps      *bool                         `json:"include_apps"`
-			// reboot_host fields
+			// reboot_host and install_audit_rules fields
 			RequestID          string `json:"request_id"`
 			RebootDelayMinutes int    `json:"reboot_delay_minutes"`
 			RebootReason       string `json:"reboot_reason"`
@@ -2081,6 +2085,9 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 				rebootDelayMinutes: payload.RebootDelayMinutes,
 				rebootReason:       payload.RebootReason,
 			})
+		case "install_audit_rules":
+			logger.Info("install_audit_rules received")
+			dispatchWSMessage(out, wsMsg{kind: "install_audit_rules", auditRulesRequestID: payload.RequestID})
 		case "upgrade_ssg":
 			logger.WithField("version", payload.Version).Info("upgrade_ssg received from WebSocket")
 			dispatchWSMessage(out, wsMsg{kind: "upgrade_ssg", version: payload.Version})
