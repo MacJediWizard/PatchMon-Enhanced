@@ -2,14 +2,21 @@ package ai
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/netguard"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/util"
 )
 
@@ -25,6 +32,9 @@ type ProviderConfig struct {
 	Name         string  `json:"name"`
 	Models       []Model `json:"models"`
 	DefaultModel string  `json:"defaultModel"`
+	CustomModel  bool    `json:"customModel,omitempty"`  // the admin types the model name
+	KeyOptional  bool    `json:"keyOptional,omitempty"`  // an API key is not required
+	NeedsBaseURL bool    `json:"needsBaseURL,omitempty"` // the admin gives the server address
 }
 
 // Provider definitions matching Node aiService.js
@@ -76,6 +86,9 @@ var providers = map[string]struct {
 			{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash"},
 		},
 		defaultModel: "gemini-3.5-flash-lite",
+	},
+	OpenAICompatible: {
+		name: "Self-hosted (OpenAI-compatible)",
 	},
 }
 
@@ -176,28 +189,98 @@ ssh-keygen
 apt list --upgradable`
 )
 
-// Service provides AI assistance and completion.
+// OpenAICompatible is the provider id for a self-hosted server that speaks
+// the OpenAI chat completions API (Ollama, LM Studio, vLLM, LocalAI and
+// similar). It has no fixed models: the admin types the model name and the
+// server address.
+const OpenAICompatible = "openai_compatible"
+
+// Limits on provider calls.
+const (
+	callTimeout      = 120 * time.Second
+	maxResponseBytes = 4 << 20
+	maxErrorBody     = 500
+)
+
+// LoopbackEnv, set to true, lets the self-hosted provider reach a server on
+// the same machine as PatchMon (127.0.0.1 or ::1). Cloud metadata and
+// link-local addresses stay blocked either way.
+const LoopbackEnv = "PM_AI_ALLOW_LOOPBACK"
+
+// Service provides AI assistance, completion and AI Insights calls.
 type Service struct {
-	enc *util.Encryption
+	enc      *util.Encryption
+	client   *http.Client
+	loopback *http.Client // only for OpenAICompatible, nil unless LoopbackEnv is true
 }
 
 // NewService creates a new AI service.
 func NewService(enc *util.Encryption) *Service {
-	return &Service{enc: enc}
+	s := &Service{enc: enc, client: netguard.GuardedClient(callTimeout)}
+	if allow, _ := strconv.ParseBool(os.Getenv(LoopbackEnv)); allow {
+		s.loopback = netguard.GuardedClientWith(callTimeout, netguard.Options{AllowLoopback: true})
+	}
+	return s
 }
 
 // GetProviders returns available providers and models (no secrets).
 func (s *Service) GetProviders() []ProviderConfig {
 	out := make([]ProviderConfig, 0, len(providers))
 	for id, cfg := range providers {
+		models := cfg.models
+		if models == nil {
+			models = []Model{}
+		}
+		custom := id == OpenAICompatible
 		out = append(out, ProviderConfig{
 			ID:           id,
 			Name:         cfg.name,
-			Models:       cfg.models,
+			Models:       models,
 			DefaultModel: cfg.defaultModel,
+			CustomModel:  custom,
+			KeyOptional:  custom,
+			NeedsBaseURL: custom,
 		})
 	}
 	return out
+}
+
+// Configured reports whether settings hold enough to call the chosen
+// provider: an API key, or for the self-hosted provider a server address and
+// a model name (its key is optional).
+func Configured(s *models.Settings) bool {
+	if s == nil {
+		return false
+	}
+	if s.AiProvider == OpenAICompatible {
+		return deref(s.AiBaseURL) != "" && deref(s.AiModel) != ""
+	}
+	return deref(s.AiAPIKey) != ""
+}
+
+// NormalizeBaseURL checks a self-hosted server address and returns it without
+// a trailing slash. It must be http or https with no query, fragment or login
+// in it, and must not point at a blocked address (cloud metadata, link-local,
+// and the local machine unless LoopbackEnv is set).
+func (s *Service) NormalizeBaseURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("server address must be a full URL such as http://10.0.0.5:11434/v1")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("server address must start with http:// or https://")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("server address must not contain ? or #")
+	}
+	if err := netguard.ValidateOutboundURLWith(raw, netguard.Options{AllowLoopback: s.loopback != nil}); err != nil {
+		if errors.Is(err, netguard.ErrBlockedAddress) && s.loopback == nil {
+			return "", fmt.Errorf("server address is not allowed: %w (set %s=true to allow a server on this machine)", err, LoopbackEnv)
+		}
+		return "", fmt.Errorf("server address is not allowed: %w", err)
+	}
+	return strings.TrimRight(raw, "/"), nil
 }
 
 // Message represents a chat message.
@@ -206,33 +289,69 @@ type Message struct {
 	Content string `json:"content"`
 }
 
+// Result is one model reply with what it cost.
+type Result struct {
+	Text             string
+	PromptTokens     int
+	CompletionTokens int
+	Provider         string
+	Model            string
+}
+
+// Request is one single-turn AI Insights call.
+type Request struct {
+	System      string
+	User        string
+	MaxTokens   int
+	Temperature float64
+}
+
 // callOptions holds provider call parameters.
 type callOptions struct {
 	maxTokens   int
 	temperature float64
 }
 
+// target is where and how one provider call is sent.
+type target struct {
+	ctx     context.Context
+	client  *http.Client
+	baseURL string
+	apiKey  string
+	model   string
+}
+
+// ErrNotConfigured is returned when settings lack what the provider needs.
+var ErrNotConfigured = errors.New("AI provider is not configured")
+
 // GetAssistance returns AI assistance for terminal questions.
-func (s *Service) GetAssistance(settings *models.Settings, question, context string, history []Message) (string, error) {
+func (s *Service) GetAssistance(settings *models.Settings, question, termContext string, history []Message) (string, error) {
 	return s.callAI(settings, question, &callOptions{
 		maxTokens:   1024,
 		temperature: 0.7,
-	}, systemPromptAssistant, context, history)
+	}, systemPromptAssistant, termContext, history)
 }
 
 // GetCompletion returns a command completion suggestion.
-func (s *Service) GetCompletion(settings *models.Settings, input, context string) (string, error) {
+func (s *Service) GetCompletion(settings *models.Settings, input, termContext string) (string, error) {
 	if len(strings.TrimSpace(input)) < 2 {
 		return "", nil
 	}
 	response, err := s.callAI(settings, "<typed>"+input+"</typed>", &callOptions{
 		maxTokens:   100,
 		temperature: 0.2,
-	}, systemPromptCompletion, context, nil)
+	}, systemPromptCompletion, termContext, nil)
 	if err != nil {
 		return "", err
 	}
 	return normaliseCompletion(input, response), nil
+}
+
+// Generate sends one system and user prompt and returns the reply with its
+// token use. It is what AI Insights calls.
+func (s *Service) Generate(ctx context.Context, settings *models.Settings, req Request) (Result, error) {
+	messages := []Message{{Role: "system", Content: req.System}, {Role: "user", Content: req.User}}
+	return s.call(ctx, settings, messages, &callOptions{maxTokens: req.MaxTokens, temperature: req.Temperature})
 }
 
 const maxCompletionLen = 200
@@ -264,7 +383,7 @@ func normaliseCompletion(input, response string) string {
 }
 
 func unsafeCompletionRune(r rune) bool {
-	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == ' ' || r == ' '
 }
 
 func completionSuffix(input, out string) (string, bool) {
@@ -284,59 +403,161 @@ func completionSuffix(input, out string) (string, bool) {
 	return suffix, true
 }
 
-func (s *Service) callAI(settings *models.Settings, prompt string, opts *callOptions, systemPrompt, context string, history []Message) (string, error) {
-	if s.enc == nil {
-		return "", fmt.Errorf("encryption not configured")
-	}
-	if settings.AiAPIKey == nil || *settings.AiAPIKey == "" {
-		return "", fmt.Errorf("AI API key not configured")
-	}
-	apiKey, err := s.enc.Decrypt(*settings.AiAPIKey)
-	if err != nil || apiKey == "" {
-		return "", fmt.Errorf("failed to decrypt AI API key")
-	}
-
+func (s *Service) callAI(settings *models.Settings, prompt string, opts *callOptions, systemPrompt, termContext string, history []Message) (string, error) {
 	messages := []Message{{Role: "system", Content: systemPrompt}}
-	if context != "" {
+	if termContext != "" {
 		messages = append(messages,
-			Message{Role: "user", Content: "Recent terminal output:\n```\n" + context + "\n```"},
+			Message{Role: "user", Content: "Recent terminal output:\n```\n" + termContext + "\n```"},
 			Message{Role: "assistant", Content: "I've noted the terminal context. How can I help?"},
 		)
 	}
 	messages = append(messages, history...)
 	messages = append(messages, Message{Role: "user", Content: prompt})
+	res, err := s.call(context.Background(), settings, messages, opts)
+	return res.Text, err
+}
 
+// call sends messages to the configured provider.
+func (s *Service) call(ctx context.Context, settings *models.Settings, messages []Message, opts *callOptions) (Result, error) {
+	if !Configured(settings) {
+		return Result{}, ErrNotConfigured
+	}
 	provider := settings.AiProvider
 	if provider == "" {
 		provider = "openrouter"
 	}
-	model := ""
-	if settings.AiModel != nil {
-		model = *settings.AiModel
+	cfg, ok := providers[provider]
+	if !ok {
+		return Result{}, fmt.Errorf("unknown AI provider: %s", provider)
 	}
-	model = ResolveModel(provider, model)
+	t := target{ctx: ctx, client: s.client, baseURL: cfg.baseURL, model: ResolveModel(provider, deref(settings.AiModel))}
+	if enc := deref(settings.AiAPIKey); enc != "" {
+		if s.enc == nil {
+			return Result{}, fmt.Errorf("encryption not configured")
+		}
+		key, err := s.enc.Decrypt(enc)
+		if err != nil || key == "" {
+			return Result{}, fmt.Errorf("failed to decrypt AI API key")
+		}
+		t.apiKey = key
+	}
 
+	var fn func(target, []Message, *callOptions) (Result, error)
 	switch provider {
 	case "openrouter":
-		return callOpenRouter(apiKey, model, messages, opts)
+		fn = callOpenRouter
 	case "anthropic":
-		return callAnthropic(apiKey, model, messages, opts)
+		fn = callAnthropic
 	case "openai":
-		return callOpenAI(apiKey, model, messages, opts)
+		fn = callOpenAI
 	case "gemini":
-		return callGemini(apiKey, model, messages, opts)
+		fn = callGemini
+	case OpenAICompatible:
+		t.baseURL = strings.TrimRight(deref(settings.AiBaseURL), "/")
+		if s.loopback != nil {
+			t.client = s.loopback
+		}
+		fn = callOpenAICompatible
 	default:
-		return "", fmt.Errorf("unknown AI provider: %s", provider)
+		return Result{}, fmt.Errorf("unknown AI provider: %s", provider)
 	}
+	res, err := fn(t, messages, opts)
+	res.Provider, res.Model = provider, t.model
+	return res, err
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// postJSON sends body to url and returns the response body. The body read is
+// capped, and an error reply is cut short so a large error page cannot flood
+// the logs.
+func postJSON(t target, url, name string, body any, headers map[string]string) ([]byte, error) {
+	reqBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	ctx := t.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	client := t.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s API request failed: %w", name, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s API read failed: %w", name, err)
+	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("%s API reply is larger than %d bytes", name, maxResponseBytes)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s API error: %d - %s", name, resp.StatusCode, clip(string(data), maxErrorBody))
+	}
+	return data, nil
+}
+
+// clip cuts s to at most n bytes without splitting a character.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "…"
+}
+
+// parseChatCompletion reads an OpenAI-style chat completions reply.
+func parseChatCompletion(data []byte, name string) (Result, error) {
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return Result{}, err
+	}
+	res := Result{PromptTokens: out.Usage.PromptTokens, CompletionTokens: out.Usage.CompletionTokens}
+	if len(out.Choices) == 0 {
+		return res, nil
+	}
+	if out.Choices[0].Message.Content == "" && out.Choices[0].FinishReason == "length" {
+		return res, fmt.Errorf("%s API returned no text before reaching its token limit", name)
+	}
+	res.Text = out.Choices[0].Message.Content
+	return res, nil
 }
 
 // OpenRouter
-func callOpenRouter(apiKey, model string, messages []Message, opts *callOptions) (string, error) {
-	cfg := providers["openrouter"]
+func callOpenRouter(t target, messages []Message, opts *callOptions) (Result, error) {
+	model := t.model
 	if model == "" {
-		model = cfg.defaultModel
+		model = providers["openrouter"].defaultModel
 	}
-	body := map[string]interface{}{
+	body := map[string]any{
 		"model":      model,
 		"messages":   messages,
 		"max_tokens": opts.maxTokens,
@@ -348,50 +569,22 @@ func callOpenRouter(apiKey, model string, messages []Message, opts *callOptions)
 	} else if !strings.HasPrefix(model, "anthropic/") {
 		body["temperature"] = opts.temperature
 	}
-	reqBody, _ := json.Marshal(body)
-	req, err := http.NewRequest("POST", cfg.baseURL+"/chat/completions", bytes.NewReader(reqBody))
+	data, err := postJSON(t, t.baseURL+"/chat/completions", "OpenRouter", body, map[string]string{
+		"Authorization": "Bearer " + t.apiKey,
+		"HTTP-Referer":  "https://patchmon.app",
+		"X-Title":       "PatchMon Terminal Assistant",
+	})
 	if err != nil {
-		return "", err
+		return Result{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("HTTP-Referer", "https://patchmon.app")
-	req.Header.Set("X-Title", "PatchMon Terminal Assistant")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("OpenRouter API error: %d - %s", resp.StatusCode, string(data))
-	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return "", err
-	}
-	if len(out.Choices) == 0 {
-		return "", nil
-	}
-	if out.Choices[0].Message.Content == "" && out.Choices[0].FinishReason == "length" {
-		return "", fmt.Errorf("OpenRouter API returned no text before reaching its token limit")
-	}
-	return out.Choices[0].Message.Content, nil
+	return parseChatCompletion(data, "OpenRouter")
 }
 
 // Anthropic
-func callAnthropic(apiKey, model string, messages []Message, opts *callOptions) (string, error) {
-	cfg := providers["anthropic"]
+func callAnthropic(t target, messages []Message, opts *callOptions) (Result, error) {
+	model := t.model
 	if model == "" {
-		model = cfg.defaultModel
+		model = providers["anthropic"].defaultModel
 	}
 	var systemMsg string
 	var conv []Message
@@ -402,33 +595,21 @@ func callAnthropic(apiKey, model string, messages []Message, opts *callOptions) 
 			conv = append(conv, m)
 		}
 	}
-	maxTokens := max(opts.maxTokens, anthropicMinMaxTokens[model])
-	body := map[string]interface{}{
+	body := map[string]any{
 		"model":      model,
-		"max_tokens": maxTokens,
+		"max_tokens": max(opts.maxTokens, anthropicMinMaxTokens[model]),
 		"system":     systemMsg,
 		"messages":   conv,
 	}
 	if thinking, ok := anthropicThinking[model]; ok {
 		body["thinking"] = thinking
 	}
-	reqBody, _ := json.Marshal(body)
-	req, err := http.NewRequest("POST", cfg.baseURL+"/messages", bytes.NewReader(reqBody))
+	data, err := postJSON(t, t.baseURL+"/messages", "anthropic", body, map[string]string{
+		"x-api-key":         t.apiKey,
+		"anthropic-version": "2023-06-01",
+	})
 	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("anthropic API error: %d - %s", resp.StatusCode, string(data))
+		return Result{}, err
 	}
 	var out struct {
 		Content []struct {
@@ -436,10 +617,15 @@ func callAnthropic(apiKey, model string, messages []Message, opts *callOptions) 
 			Text string `json:"text"`
 		} `json:"content"`
 		StopReason string `json:"stop_reason"`
+		Usage      struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return "", err
+		return Result{}, err
 	}
+	res := Result{PromptTokens: out.Usage.InputTokens, CompletionTokens: out.Usage.OutputTokens}
 	var text strings.Builder
 	for _, c := range out.Content {
 		if c.Type == "text" {
@@ -449,21 +635,22 @@ func callAnthropic(apiKey, model string, messages []Message, opts *callOptions) 
 	if text.Len() == 0 {
 		switch out.StopReason {
 		case "max_tokens":
-			return "", fmt.Errorf("anthropic API returned no text before reaching max_tokens")
+			return res, fmt.Errorf("anthropic API returned no text before reaching max_tokens")
 		case "refusal":
-			return "", fmt.Errorf("anthropic API declined to answer this request")
+			return res, fmt.Errorf("anthropic API declined to answer this request")
 		}
 	}
-	return text.String(), nil
+	res.Text = text.String()
+	return res, nil
 }
 
 // OpenAI
-func callOpenAI(apiKey, model string, messages []Message, opts *callOptions) (string, error) {
-	cfg := providers["openai"]
+func callOpenAI(t target, messages []Message, opts *callOptions) (Result, error) {
+	model := t.model
 	if model == "" {
-		model = cfg.defaultModel
+		model = providers["openai"].defaultModel
 	}
-	body := map[string]interface{}{
+	body := map[string]any{
 		"model":    model,
 		"messages": messages,
 	}
@@ -474,48 +661,44 @@ func callOpenAI(apiKey, model string, messages []Message, opts *callOptions) (st
 		body["max_tokens"] = opts.maxTokens
 		body["temperature"] = opts.temperature
 	}
-	reqBody, _ := json.Marshal(body)
-	req, err := http.NewRequest("POST", cfg.baseURL+"/chat/completions", bytes.NewReader(reqBody))
+	data, err := postJSON(t, t.baseURL+"/chat/completions", "OpenAI", body, map[string]string{
+		"Authorization": "Bearer " + t.apiKey,
+	})
 	if err != nil {
-		return "", err
+		return Result{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	return parseChatCompletion(data, "OpenAI")
+}
 
-	resp, err := http.DefaultClient.Do(req)
+// callOpenAICompatible talks to a self-hosted server. The key is optional:
+// most local servers need none.
+func callOpenAICompatible(t target, messages []Message, opts *callOptions) (Result, error) {
+	if t.baseURL == "" || t.model == "" {
+		return Result{}, ErrNotConfigured
+	}
+	body := map[string]any{
+		"model":       t.model,
+		"messages":    messages,
+		"max_tokens":  opts.maxTokens,
+		"temperature": opts.temperature,
+		"stream":      false,
+	}
+	headers := map[string]string{}
+	if t.apiKey != "" {
+		headers["Authorization"] = "Bearer " + t.apiKey
+	}
+	data, err := postJSON(t, t.baseURL+"/chat/completions", "OpenAI-compatible", body, headers)
 	if err != nil {
-		return "", err
+		return Result{}, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("OpenAI API error: %d - %s", resp.StatusCode, string(data))
-	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return "", err
-	}
-	if len(out.Choices) == 0 {
-		return "", nil
-	}
-	if out.Choices[0].Message.Content == "" && out.Choices[0].FinishReason == "length" {
-		return "", fmt.Errorf("OpenAI API returned no text before reaching its token limit")
-	}
-	return out.Choices[0].Message.Content, nil
+	return parseChatCompletion(data, "OpenAI-compatible")
 }
 
 // Gemini
-func callGemini(apiKey, model string, messages []Message, opts *callOptions) (string, error) {
-	cfg := providers["gemini"]
+func callGemini(t target, messages []Message, opts *callOptions) (Result, error) {
+	model := t.model
 	if model == "" {
-		model = cfg.defaultModel
+		model = providers["gemini"].defaultModel
 	}
 	type part struct {
 		Text string `json:"text"`
@@ -524,24 +707,23 @@ func callGemini(apiKey, model string, messages []Message, opts *callOptions) (st
 		Role  string `json:"role"`
 		Parts []part `json:"parts"`
 	}
-	var contents []content
-	var systemInstruction *struct {
+	type instruction struct {
 		Parts []part `json:"parts"`
 	}
+	var contents []content
+	var systemInstruction *instruction
 	for _, m := range messages {
 		if m.Role == "system" {
-			systemInstruction = &struct {
-				Parts []part `json:"parts"`
-			}{Parts: []part{{Text: m.Content}}}
-		} else {
-			role := "user"
-			if m.Role == "assistant" {
-				role = "model"
-			}
-			contents = append(contents, content{Role: role, Parts: []part{{Text: m.Content}}})
+			systemInstruction = &instruction{Parts: []part{{Text: m.Content}}}
+			continue
 		}
+		role := "user"
+		if m.Role == "assistant" {
+			role = "model"
+		}
+		contents = append(contents, content{Role: role, Parts: []part{{Text: m.Content}}})
 	}
-	genCfg := map[string]interface{}{
+	genCfg := map[string]any{
 		"maxOutputTokens": opts.maxTokens,
 	}
 	if level, ok := reasoningEffort["gemini"][model]; ok {
@@ -550,29 +732,19 @@ func callGemini(apiKey, model string, messages []Message, opts *callOptions) (st
 	} else {
 		genCfg["temperature"] = opts.temperature
 	}
-	body := map[string]interface{}{
+	body := map[string]any{
 		"contents":         contents,
 		"generationConfig": genCfg,
 	}
 	if systemInstruction != nil {
 		body["systemInstruction"] = systemInstruction
 	}
-	reqBody, _ := json.Marshal(body)
-	url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", cfg.baseURL, model, apiKey)
-	req, err := http.NewRequest("POST", url, bytes.NewReader(reqBody))
+	// The key goes in a header, not the URL, so it cannot show up in a
+	// transport error message or a proxy log.
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent", t.baseURL, url.PathEscape(model))
+	data, err := postJSON(t, endpoint, "gemini", body, map[string]string{"x-goog-api-key": t.apiKey})
 	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("gemini API error: %d - %s", resp.StatusCode, string(data))
+		return Result{}, err
 	}
 	var out struct {
 		Candidates []struct {
@@ -584,12 +756,17 @@ func callGemini(apiKey, model string, messages []Message, opts *callOptions) (st
 			} `json:"content"`
 			FinishReason string `json:"finishReason"`
 		} `json:"candidates"`
+		UsageMetadata struct {
+			PromptTokenCount     int `json:"promptTokenCount"`
+			CandidatesTokenCount int `json:"candidatesTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return "", err
+		return Result{}, err
 	}
+	res := Result{PromptTokens: out.UsageMetadata.PromptTokenCount, CompletionTokens: out.UsageMetadata.CandidatesTokenCount}
 	if len(out.Candidates) == 0 {
-		return "", nil
+		return res, nil
 	}
 	var text strings.Builder
 	for _, p := range out.Candidates[0].Content.Parts {
@@ -598,7 +775,8 @@ func callGemini(apiKey, model string, messages []Message, opts *callOptions) (st
 		}
 	}
 	if text.Len() == 0 && out.Candidates[0].FinishReason == "MAX_TOKENS" {
-		return "", fmt.Errorf("gemini API returned no text before reaching maxOutputTokens")
+		return res, fmt.Errorf("gemini API returned no text before reaching maxOutputTokens")
 	}
-	return text.String(), nil
+	res.Text = text.String()
+	return res, nil
 }

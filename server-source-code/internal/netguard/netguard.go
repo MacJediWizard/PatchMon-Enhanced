@@ -28,6 +28,26 @@ var awsMetadataV6 = net.ParseIP("fd00:ec2::254")
 // link-local/cloud-metadata, or unspecified addresses. DNS resolution is
 // best-effort; the guarded client re-checks the connect-time IP.
 func ValidateOutboundURL(raw string) error {
+	return ValidateOutboundURLWith(raw, Options{})
+}
+
+// Options relax the deny rules for one caller.
+type Options struct {
+	// AllowLoopback lets 127.0.0.0/8 and ::1 through, for a self-hosted
+	// service on the same machine. Metadata, link-local and unspecified
+	// addresses stay blocked.
+	AllowLoopback bool
+}
+
+func (o Options) blocked(ip net.IP) bool {
+	if o.AllowLoopback && ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return ipBlocked(ip)
+}
+
+// ValidateOutboundURLWith is ValidateOutboundURL under the given options.
+func ValidateOutboundURLWith(raw string, o Options) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return fmt.Errorf("invalid url: %w", err)
@@ -48,7 +68,7 @@ func ValidateOutboundURL(raw string) error {
 		return ErrBlockedAddress
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ipBlocked(ip) {
+		if o.blocked(ip) {
 			return ErrBlockedAddress
 		}
 		return nil
@@ -60,7 +80,7 @@ func ValidateOutboundURL(raw string) error {
 		return nil
 	}
 	for _, a := range ips {
-		if ipBlocked(a.IP) {
+		if o.blocked(a.IP) {
 			return ErrBlockedAddress
 		}
 	}
@@ -71,6 +91,11 @@ func ValidateOutboundURL(raw string) error {
 // IP against the deny rules (defeating DNS rebinding) and re-validates each
 // redirect hop.
 func GuardedClient(timeout time.Duration) *http.Client {
+	return GuardedClientWith(timeout, Options{})
+}
+
+// GuardedClientWith is GuardedClient under the given options.
+func GuardedClientWith(timeout time.Duration, o Options) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -80,7 +105,7 @@ func GuardedClient(timeout time.Duration) *http.Client {
 				return ErrBlockedAddress
 			}
 			ip := net.ParseIP(host)
-			if ip == nil || ipBlocked(ip) {
+			if ip == nil || o.blocked(ip) {
 				return ErrBlockedAddress
 			}
 			return nil
@@ -102,7 +127,7 @@ func GuardedClient(timeout time.Duration) *http.Client {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			return ValidateOutboundURL(req.URL.String())
+			return ValidateOutboundURLWith(req.URL.String(), o)
 		},
 	}
 }

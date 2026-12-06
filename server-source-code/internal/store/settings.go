@@ -11,6 +11,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/safeconv"
 )
 
 // SettingsStore provides settings access.
@@ -39,6 +40,24 @@ func (s *SettingsStore) Update(ctx context.Context, settings *models.Settings) e
 	d := s.db.DB(ctx)
 	arg := settingsToUpdateParams(settings)
 	return d.Queries.UpdateSettings(ctx, arg)
+}
+
+// UpdateAI saves only the AI columns (assistant and AI Insights) of settings.
+func (s *SettingsStore) UpdateAI(ctx context.Context, settings *models.Settings) error {
+	return s.db.DB(ctx).Queries.UpdateAISettings(ctx, db.UpdateAISettingsParams{
+		ID:                   settings.ID,
+		AiEnabled:            settings.AiEnabled,
+		AiProvider:           settings.AiProvider,
+		AiModel:              settings.AiModel,
+		AiApiKey:             settings.AiAPIKey,
+		AiBaseUrl:            settings.AiBaseURL,
+		AiInsightsEnabled:    settings.AiInsightsEnabled,
+		AiTriageEnabled:      settings.AiTriageEnabled,
+		AiBriefEnabled:       settings.AiBriefEnabled,
+		AiCorrelationEnabled: settings.AiCorrelationEnabled,
+		AiReviewEnabled:      settings.AiReviewEnabled,
+		AiDailyTokenBudget:   safeconv.ClampToInt32(settings.AiDailyTokenBudget),
+	})
 }
 
 // UpdateConfigKey updates a single config key. Key must be one of the DB-backed config keys.

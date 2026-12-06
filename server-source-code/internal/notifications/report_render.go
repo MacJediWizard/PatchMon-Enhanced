@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PatchMon/PatchMon/server-source-code/internal/ai/insights"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 )
@@ -21,6 +22,15 @@ type ReportDefinition struct {
 	Limits       struct {
 		TopHosts int `json:"top_hosts"`
 	} `json:"limits"`
+}
+
+// ReportOptions are optional extras for a scheduled report.
+type ReportOptions struct {
+	Hours int       // period the report covers; 0 means a day
+	Now   time.Time // zero means time.Now
+	// SecurityBrief writes the AI brief for the security section. It returns
+	// nil when AI Insights are off or no brief could be written.
+	SecurityBrief func(ctx context.Context, b *store.SecurityBrief) *insights.Run
 }
 
 // ReportBranding carries server URL and logo paths for email templates.
@@ -106,7 +116,7 @@ func scopePackagesToHostGroup(pkgs []map[string]interface{}, groupHostIDs map[st
 }
 
 // BuildScheduledReport produces HTML and CSV for a scheduled report.
-func BuildScheduledReport(ctx context.Context, d *database.DB, reportName string, defJSON []byte, branding ReportBranding) (subject string, html string, csvOut string, err error) {
+func BuildScheduledReport(ctx context.Context, d *database.DB, reportName string, defJSON []byte, branding ReportBranding, opts ReportOptions) (subject string, html string, csvOut string, err error) {
 	var def ReportDefinition
 	if len(defJSON) > 0 {
 		_ = json.Unmarshal(defJSON, &def)
@@ -554,6 +564,9 @@ func BuildScheduledReport(ctx context.Context, d *database.DB, reportName string
 			} else {
 				body.WriteString(`<p style="color:#64748b;font-size:14px;">No package data available.</p>`)
 			}
+
+		case "security_watchdog":
+			writeSecuritySection(ctx, &body, cw, d, groupHostIDs, top, baseURL, opts)
 
 		default:
 			fmt.Fprintf(&body, `<p style="color:#94a3b8;font-size:14px;"><em>Unknown section: %s</em></p>`, esc(sec))

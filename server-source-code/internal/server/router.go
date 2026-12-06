@@ -24,6 +24,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/middleware"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/patchstream"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/queue"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/rdpproxy"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/sshproxy"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
@@ -309,6 +310,11 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 
 	aiSvc := ai.NewService(enc)
 	aiHandler := handler.NewAIHandler(settingsStore, aiSvc, enc, redisResolver)
+	var aiBriefer handler.SecurityBriefer
+	if rdb != nil && queueClient != nil {
+		aiBriefer = queue.NewAIInsights(db, poolCache, rdb, queueClient, notifyEmit, aiSvc, log)
+	}
+	aiHandler.WithInsights(store.NewAIInsightsStore(dbProvider), securityStore, dbProvider, aiBriefer)
 	releaseNotesHandler := handler.NewReleaseNotesHandler()
 	releaseNotesAcceptanceHandler := handler.NewReleaseNotesAcceptanceHandler(releaseNotesAcceptanceStore, log)
 	marketingHandler := handler.NewMarketingHandler()
@@ -549,6 +555,11 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_settings", permissionsStore), hostctx.RequireModule("ai")).Post("/ai/test", aiHandler.TestConnection)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/ai/assist", aiHandler.Assist)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/ai/complete", aiHandler.Complete)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Get("/ai/runs", aiHandler.ListRuns)
+			r.With(middleware.RequirePermission("can_manage_settings", permissionsStore), hostctx.RequireModule("ai")).Get("/ai/usage", aiHandler.GetUsage)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Get("/security/ai-reviews", aiHandler.ListSecurityReviews)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/security/ai-reviews/{id}/dismiss", aiHandler.DismissSecurityReview)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/security/ai-brief", aiHandler.BriefNow)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/search", searchHandler.HandleGlobalSearch)
 			r.Get("/dashboard-preferences/defaults", dashboardPrefsHandler.GetDefaults)
 			r.Get("/dashboard-preferences/layout", dashboardPrefsHandler.GetLayout)

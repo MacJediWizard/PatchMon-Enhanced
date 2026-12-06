@@ -152,6 +152,7 @@ const REPORT_SECTIONS = [
 	{ id: "open_alerts", label: "Open alerts" },
 	{ id: "hosts_by_updates", label: "Hosts by outstanding updates" },
 	{ id: "top_security_packages", label: "Top outdated security packages" },
+	{ id: "security_watchdog", label: "Security watchdog" },
 ];
 
 const CHANNEL_TYPES = [

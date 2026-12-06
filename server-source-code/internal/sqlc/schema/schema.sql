@@ -130,7 +130,14 @@ CREATE TABLE IF NOT EXISTS settings (
     agent_rate_limit_max INTEGER,
     password_rate_limit_window_ms INTEGER,
     password_rate_limit_max INTEGER,
-    auth_browser_session_cookies BOOLEAN
+    auth_browser_session_cookies BOOLEAN,
+    ai_base_url TEXT,
+    ai_insights_enabled BOOLEAN NOT NULL DEFAULT false,
+    ai_triage_enabled BOOLEAN NOT NULL DEFAULT true,
+    ai_brief_enabled BOOLEAN NOT NULL DEFAULT true,
+    ai_correlation_enabled BOOLEAN NOT NULL DEFAULT true,
+    ai_review_enabled BOOLEAN NOT NULL DEFAULT true,
+    ai_daily_token_budget INTEGER NOT NULL DEFAULT 200000
 );
 
 -- host_groups
@@ -911,6 +918,40 @@ CREATE TABLE IF NOT EXISTS security_incidents (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_security_incidents_open ON security_incidents (kind, indicator) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS idx_security_incidents_last ON security_incidents (last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_host_security_events_open_last ON host_security_events (last_seen) WHERE resolved_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_security_incidents_unnamed ON security_incidents (last_seen DESC) WHERE ai_run_id IS NULL;
+
+-- One row per AI Insights call (see 000071).
+CREATE TABLE IF NOT EXISTS ai_runs (
+    id TEXT PRIMARY KEY,
+    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review')),
+    status TEXT NOT NULL CHECK (status IN ('ok', 'dropped', 'failed', 'budget', 'disabled')),
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    subject_type TEXT,
+    subject_id TEXT,
+    output JSONB,
+    error TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_subject ON ai_runs (feature, subject_type, subject_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_created ON ai_runs (created_at);
+
+-- Nightly anomaly review observations; never alerts.
+CREATE TABLE IF NOT EXISTS security_ai_reviews (
+    id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES ai_runs(id) ON DELETE CASCADE,
+    observation TEXT NOT NULL,
+    cited_ids TEXT[] NOT NULL DEFAULT '{}',
+    created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    dismissed_at TIMESTAMP(3),
+    dismissed_by TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_security_ai_reviews_open ON security_ai_reviews (created_at DESC) WHERE dismissed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_security_ai_reviews_host ON security_ai_reviews (host_id, created_at DESC);
 
 -- patch_policy_assignments
 CREATE TABLE IF NOT EXISTS patch_policy_assignments (

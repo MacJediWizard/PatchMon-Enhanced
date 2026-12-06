@@ -258,6 +258,7 @@ func (h *SettingsHandler) AIStatus(w http.ResponseWriter, r *http.Request) {
 		JSON(w, http.StatusOK, map[string]interface{}{
 			"ai_enabled":     false,
 			"ai_api_key_set": false,
+			"ai_configured":  false,
 		})
 		return
 	}
@@ -273,6 +274,7 @@ func (h *SettingsHandler) AIStatus(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, map[string]interface{}{
 		"ai_enabled":     s.AiEnabled,
 		"ai_api_key_set": apiKeySet,
+		"ai_configured":  aiReady(s, h.enc),
 	})
 }
 

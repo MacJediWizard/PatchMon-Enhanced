@@ -18,10 +18,36 @@ global.ResizeObserver = vi.fn().mockImplementation(() => ({
 
 vi.mock("../../utils/api", async (importOriginal) => ({
 	...(await importOriginal()),
-	securityAPI: { getSummary: vi.fn() },
+	securityAPI: {
+		getSummary: vi.fn(),
+		getAiReviews: vi.fn(),
+		dismissAiReview: vi.fn(),
+		briefNow: vi.fn(),
+	},
+	aiAPI: { getRuns: vi.fn() },
 }));
 
-import { securityAPI } from "../../utils/api";
+import { aiAPI, securityAPI } from "../../utils/api";
+
+function aiRun(over = {}) {
+	return {
+		id: "run-1",
+		feature: "brief",
+		status: "ok",
+		model: "test-model",
+		output: {
+			items: [{ text: "Two hosts saw failed logins.", cited_ids: [] }],
+		},
+		error: "",
+		created_at: new Date().toISOString(),
+		...over,
+	};
+}
+
+function mockAi({ reviews = [], runs = [] } = {}) {
+	securityAPI.getAiReviews.mockResolvedValue({ data: { reviews } });
+	aiAPI.getRuns.mockResolvedValue({ data: { runs } });
+}
 
 const now = new Date().toISOString();
 
@@ -108,6 +134,7 @@ describe("SecurityInsights", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		securityAPI.getSummary.mockResolvedValue({ data: summary() });
+		mockAi();
 	});
 
 	it("shows totals, statuses and hosts without rounding anything up", async () => {
@@ -284,6 +311,143 @@ describe("SecurityInsights", () => {
 			await screen.findByText(/Failed to load security summary/),
 		).toBeInTheDocument();
 		expect(screen.getByText("Try again")).toBeInTheDocument();
+	});
+});
+
+describe("SecurityInsights AI notes", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		securityAPI.getSummary.mockResolvedValue({ data: summary() });
+	});
+
+	it("shows AI observations, past summaries and the AI warning", async () => {
+		mockAi({
+			reviews: [
+				{
+					id: "rv-1",
+					host_id: "h-high",
+					host_name: "web-1",
+					observation: "Logins at 3am on web-1.",
+					created_at: now,
+				},
+			],
+			runs: [aiRun()],
+		});
+		renderWith(<SecurityInsights canManage />);
+		expect(
+			await screen.findByText("Logins at 3am on web-1."),
+		).toBeInTheDocument();
+		expect(
+			await screen.findByText("Two hosts saw failed logins."),
+		).toBeInTheDocument();
+		expect(
+			screen.getAllByText(/Written by AI. It can be wrong/).length,
+		).toBeGreaterThan(0);
+		expect(aiAPI.getRuns).toHaveBeenCalledWith({ feature: "brief", limit: 5 });
+	});
+
+	it("dismisses an observation only for people who can manage hosts", async () => {
+		const review = {
+			id: "rv-1",
+			host_id: "h-high",
+			host_name: "web-1",
+			observation: "Odd logins.",
+			created_at: now,
+		};
+		mockAi({ reviews: [review] });
+		securityAPI.dismissAiReview.mockResolvedValue({ data: {} });
+		const { unmount } = renderWith(<SecurityInsights />);
+		await screen.findByText("Odd logins.");
+		expect(
+			screen.queryByLabelText("Dismiss observation about web-1"),
+		).not.toBeInTheDocument();
+		unmount();
+
+		renderWith(<SecurityInsights canManage />);
+		fireEvent.click(
+			await screen.findByLabelText("Dismiss observation about web-1"),
+		);
+		await waitFor(() =>
+			expect(securityAPI.dismissAiReview).toHaveBeenCalledWith("rv-1"),
+		);
+	});
+
+	it("writes a summary now for the chosen period and shows why it cannot", async () => {
+		mockAi();
+		securityAPI.briefNow.mockResolvedValueOnce({
+			data: { run: aiRun({ id: "run-new" }), hours: 72 },
+		});
+		renderWith(<SecurityInsights />);
+		expect(await screen.findByText(/No summaries yet/)).toBeInTheDocument();
+		fireEvent.change(screen.getByLabelText("Period"), {
+			target: { value: "72" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: /Write summary now/ }));
+		expect(
+			await screen.findByText("Two hosts saw failed logins."),
+		).toBeInTheDocument();
+		expect(securityAPI.briefNow).toHaveBeenCalledWith(72);
+
+		securityAPI.briefNow.mockRejectedValueOnce(
+			Object.assign(new Error("409"), {
+				response: {
+					status: 409,
+					data: { error: "The AI security summary is turned off" },
+				},
+			}),
+		);
+		fireEvent.click(screen.getByRole("button", { name: /Write summary now/ }));
+		expect(
+			await screen.findByText(/The AI security summary is turned off/),
+		).toBeInTheDocument();
+	});
+
+	it("hides the AI card when AI is not available", async () => {
+		const forbidden = Object.assign(new Error("403"), {
+			response: { status: 403, data: { error: "Module disabled" } },
+		});
+		securityAPI.getAiReviews.mockRejectedValue(forbidden);
+		aiAPI.getRuns.mockRejectedValue(forbidden);
+		renderWith(<SecurityInsights />);
+		await screen.findByText("3 of 5");
+		await waitFor(() =>
+			expect(screen.queryByText("AI notes")).not.toBeInTheDocument(),
+		);
+		expect(screen.queryByText(/Module disabled/)).not.toBeInTheDocument();
+	});
+
+	it("shows the AI name and summary of an incident with the original below", async () => {
+		mockAi();
+		securityAPI.getSummary.mockResolvedValue({
+			data: summary({
+				incidents: [
+					{
+						id: "inc-1",
+						kind: "tmp_program",
+						indicator: "abc123",
+						host_ids: ["h-high", "h-stale"],
+						host_names: ["web-1", "db-1"],
+						event_count: 2,
+						first_seen: now,
+						last_seen: now,
+						status: "open",
+						resolved_at: null,
+						ai_title: "Same dropper on two web hosts",
+						ai_summary: "A script ran from /tmp on both.",
+					},
+				],
+			}),
+		});
+		renderWith(<SecurityInsights />);
+		expect(
+			await screen.findByText("Same dropper on two web hosts"),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText("A script ran from /tmp on both."),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText("The same program ran from a temp folder on 2 hosts"),
+		).toBeInTheDocument();
 	});
 });
 

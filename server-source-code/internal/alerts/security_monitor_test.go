@@ -96,6 +96,7 @@ type monitorEnv struct {
 	log   *slog.Logger
 	host  string
 	start time.Time
+	tr    Triager
 }
 
 func newMonitorEnv(t *testing.T) *monitorEnv {
@@ -143,7 +144,7 @@ func (e *monitorEnv) run(offset time.Duration) []notifications.NotificationDeliv
 			e.mr.Del(k)
 		}
 	}
-	if _, err := processSecurityMonitor(e.ctx, e.d, "", e.emit, e.log, e.start.Add(offset)); err != nil {
+	if _, err := processSecurityMonitor(e.ctx, e.d, "", e.emit, e.log, e.tr, e.start.Add(offset)); err != nil {
 		e.t.Fatal(err)
 	}
 	tasks, err := e.insp.ListPendingTasks(notifications.QueueNotifications)
@@ -509,5 +510,110 @@ func TestSecurityMonitor_IncidentReachesRoutesFilteredByHost(t *testing.T) {
 	}
 	if sent["only-db2"] != 1 || sent["only-mail"] != 0 {
 		t.Fatalf("resolved deliveries by destination: %v", sent)
+	}
+}
+
+// fakeTriager holds every alert offered to it; its Sweep sends them all when
+// release is set, the way the real one sends alerts that waited too long.
+type fakeTriager struct {
+	held    map[string]HeldAlert
+	release bool
+	refuse  bool
+}
+
+func (f *fakeTriager) Hold(_ context.Context, _ *database.DB, _ string, h HeldAlert) bool {
+	if f.refuse {
+		return false
+	}
+	f.held[h.AlertType+"|"+h.Event.ReferenceID] = h
+	return true
+}
+
+func (f *fakeTriager) Cancel(_ context.Context, _ string, alertType string, refs []string) {
+	for _, r := range refs {
+		delete(f.held, alertType+"|"+r)
+	}
+}
+
+func (f *fakeTriager) Sweep(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, _ *slog.Logger) {
+	if !f.release {
+		return
+	}
+	for k, h := range f.held {
+		delete(f.held, k)
+		SendHeldAlert(ctx, d, tenantHost, emit, h)
+	}
+}
+
+func TestSecurityMonitor_TriageHoldsThenSendsOnce(t *testing.T) {
+	e := newMonitorEnv(t)
+	tr := &fakeTriager{held: map[string]HeldAlert{}}
+	e.tr = tr
+	key := "brute_force:" + e.host + ":203.0.113.9"
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'brute_force', 'warning', $2, '{"ip":"203.0.113.9","failures":12}')`, e.host, key)
+
+	if got := e.run(0); len(got) != 0 {
+		t.Fatalf("a held alert must not be sent yet: %v", eventTypes(got))
+	}
+	h, ok := tr.held["security_brute_force|"+key]
+	if !ok || h.HostID != e.host || h.EventID != "ev1" || h.Event.Metadata["event_id"] != "ev1" {
+		t.Fatalf("held alert = %+v", tr.held)
+	}
+	if got := e.run(time.Minute); len(got) != 0 {
+		t.Fatalf("a held condition must not be raised again while it waits: %v", eventTypes(got))
+	}
+	tr.release = true
+	got := e.run(2 * time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_brute_force" || got[0].ReferenceID != key {
+		t.Fatalf("the sweep must send the held alert once, got %v", eventTypes(got))
+	}
+	if n := e.activeAlerts("security_brute_force"); n != 1 {
+		t.Fatalf("want one active alert, got %d", n)
+	}
+	if got := e.run(3 * time.Minute); len(got) != 0 {
+		t.Fatalf("nothing more to send: %v", eventTypes(got))
+	}
+}
+
+func TestSecurityMonitor_TriageCancelledWhenConditionClears(t *testing.T) {
+	e := newMonitorEnv(t)
+	tr := &fakeTriager{held: map[string]HeldAlert{}}
+	e.tr = tr
+	key := "brute_force:" + e.host + ":203.0.113.9"
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'brute_force', 'warning', $2, '{"ip":"203.0.113.9","failures":12}')`, e.host, key)
+	e.run(0)
+	if len(tr.held) != 1 {
+		t.Fatalf("want one held alert, got %d", len(tr.held))
+	}
+	e.sql(`UPDATE host_security_events SET resolved_at = now() WHERE id = 'ev1'`)
+	if got := e.run(time.Minute); len(got) != 0 {
+		t.Fatalf("a cleared condition with no alert sends nothing: %v", eventTypes(got))
+	}
+	if len(tr.held) != 0 {
+		t.Fatal("the held alert must be dropped once its condition clears")
+	}
+}
+
+func TestSecurityMonitor_TriageRefusedSendsAtOnce(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.tr = &fakeTriager{held: map[string]HeldAlert{}, refuse: true}
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'brute_force', 'warning', $2, '{"ip":"203.0.113.9","failures":12}')`, e.host, "brute_force:"+e.host+":203.0.113.9")
+	if got := e.run(0); len(got) != 1 {
+		t.Fatalf("an alert the triager does not hold goes out at once, got %v", eventTypes(got))
+	}
+}
+
+func TestSendHeldAlert_SkipsWhenTypeDisabled(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.sql(`UPDATE alert_config SET is_enabled = false WHERE alert_type = 'security_brute_force'`)
+	h := HeldAlert{AlertType: "security_brute_force", HostID: e.host, Event: notifications.Event{
+		Type: "security_brute_force", Severity: "warning", Title: "t", Message: "m",
+		ReferenceType: SecurityReferenceType, ReferenceID: "brute_force:x",
+	}}
+	if SendHeldAlert(e.ctx, e.d, "", e.emit, h) {
+		t.Fatal("a held alert whose type was turned off must not be sent")
 	}
 }

@@ -71,6 +71,8 @@ type SecurityIncident struct {
 	LastSeen   time.Time  `json:"last_seen"`
 	Status     string     `json:"status"` // open or resolved
 	ResolvedAt *time.Time `json:"resolved_at"`
+	AITitle    *string    `json:"ai_title"`   // AI-written name; nil until named
+	AISummary  *string    `json:"ai_summary"` // AI-written summary; may be wrong
 }
 
 // FleetAttacker is an address that failed logins on several hosts.
@@ -231,7 +233,7 @@ func (s *SecurityStore) FleetSummary(ctx context.Context, days int, now time.Tim
 		out.Incidents = append(out.Incidents, SecurityIncident{
 			ID: i.ID, Kind: i.Kind, Indicator: i.Indicator, HostIDs: i.HostIds, HostNames: i.HostNames,
 			EventCount: len(i.EventIds), FirstSeen: i.FirstSeen.Time, LastSeen: i.LastSeen.Time,
-			Status: i.Status, ResolvedAt: pgTimePtr(i.ResolvedAt),
+			Status: i.Status, ResolvedAt: pgTimePtr(i.ResolvedAt), AITitle: i.AiTitle, AISummary: i.AiSummary,
 		})
 	}
 

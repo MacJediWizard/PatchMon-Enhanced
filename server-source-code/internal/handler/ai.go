@@ -2,13 +2,16 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/ai"
 	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/middleware"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/util"
 )
@@ -24,6 +27,12 @@ type AIHandler struct {
 	aiSvc    *ai.Service
 	enc      *util.Encryption
 	rdb      *hostctx.RedisResolver
+
+	// AI Insights; nil until WithInsights.
+	insights *store.AIInsightsStore
+	security *store.SecurityStore
+	dbs      database.DBProvider
+	briefer  SecurityBriefer
 }
 
 // NewAIHandler creates a new AI handler.
@@ -59,6 +68,41 @@ func (h *AIHandler) GetProviders(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, map[string]interface{}{"providers": providers})
 }
 
+// AI Insights daily token budget limits.
+const (
+	minAIDailyTokenBudget = 10_000
+	maxAIDailyTokenBudget = 50_000_000
+)
+
+// aiReady reports whether the provider can be called: the settings hold what
+// it needs and any saved key can be decrypted.
+func aiReady(s *models.Settings, enc *util.Encryption) bool {
+	if !ai.Configured(s) {
+		return false
+	}
+	if s.AiAPIKey == nil || *s.AiAPIKey == "" {
+		return true
+	}
+	if enc == nil {
+		return false
+	}
+	_, err := enc.Decrypt(*s.AiAPIKey)
+	return err == nil
+}
+
+// aiInsightsSettings is the AI Insights part of the settings reply.
+func aiInsightsSettings(s *models.Settings) map[string]interface{} {
+	return map[string]interface{}{
+		"ai_base_url":            s.AiBaseURL,
+		"ai_insights_enabled":    s.AiInsightsEnabled,
+		"ai_triage_enabled":      s.AiTriageEnabled,
+		"ai_brief_enabled":       s.AiBriefEnabled,
+		"ai_correlation_enabled": s.AiCorrelationEnabled,
+		"ai_review_enabled":      s.AiReviewEnabled,
+		"ai_daily_token_budget":  s.AiDailyTokenBudget,
+	}
+}
+
 // GetSettings returns AI settings (admin only).
 func (h *AIHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	s, err := h.settings.GetFirst(r.Context())
@@ -69,6 +113,7 @@ func (h *AIHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 			"ai_model":           nil,
 			"ai_api_key_set":     false,
 			"ai_api_key_invalid": false,
+			"ai_configured":      false,
 		})
 		return
 	}
@@ -90,13 +135,14 @@ func (h *AIHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		aiModel = &resolved
 	}
 
-	JSON(w, http.StatusOK, map[string]interface{}{
-		"ai_enabled":         s.AiEnabled,
-		"ai_provider":        s.AiProvider,
-		"ai_model":           aiModel,
-		"ai_api_key_set":     apiKeyValid,
-		"ai_api_key_invalid": apiKeyInvalid,
-	})
+	out := aiInsightsSettings(s)
+	out["ai_enabled"] = s.AiEnabled
+	out["ai_provider"] = s.AiProvider
+	out["ai_model"] = aiModel
+	out["ai_api_key_set"] = apiKeyValid
+	out["ai_api_key_invalid"] = apiKeyInvalid
+	out["ai_configured"] = aiReady(s, h.enc)
+	JSON(w, http.StatusOK, out)
 }
 
 // UpdateSettingsRequest is the body for PUT /ai/settings.
@@ -105,10 +151,20 @@ type UpdateSettingsRequest struct {
 	AiProvider *string `json:"ai_provider"`
 	AiModel    *string `json:"ai_model"`
 	AiAPIKey   *string `json:"ai_api_key"`
+	// AiAPIKeyClear removes the saved key, for a self-hosted server that
+	// needs none.
+	AiAPIKeyClear        *bool   `json:"ai_api_key_clear"`
+	AiBaseURL            *string `json:"ai_base_url"`
+	AiInsightsEnabled    *bool   `json:"ai_insights_enabled"`
+	AiTriageEnabled      *bool   `json:"ai_triage_enabled"`
+	AiBriefEnabled       *bool   `json:"ai_brief_enabled"`
+	AiCorrelationEnabled *bool   `json:"ai_correlation_enabled"`
+	AiReviewEnabled      *bool   `json:"ai_review_enabled"`
+	AiDailyTokenBudget   *int    `json:"ai_daily_token_budget"`
 }
 
 var allowedProviders = map[string]bool{
-	"openrouter": true, "anthropic": true, "openai": true, "gemini": true,
+	"openrouter": true, "anthropic": true, "openai": true, "gemini": true, ai.OpenAICompatible: true,
 }
 
 // UpdateSettings updates AI settings (admin only).
@@ -128,8 +184,49 @@ func (h *AIHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if req.AiEnabled != nil {
 		s.AiEnabled = *req.AiEnabled
 	}
-	if req.AiProvider != nil && allowedProviders[*req.AiProvider] {
+	if req.AiProvider != nil {
+		if !allowedProviders[*req.AiProvider] {
+			Error(w, http.StatusBadRequest, "Unknown AI provider")
+			return
+		}
 		s.AiProvider = *req.AiProvider
+	}
+	if req.AiBaseURL != nil {
+		if strings.TrimSpace(*req.AiBaseURL) == "" {
+			s.AiBaseURL = nil
+		} else {
+			u, err := h.aiSvc.NormalizeBaseURL(*req.AiBaseURL)
+			if err != nil {
+				Error(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			s.AiBaseURL = &u
+		}
+	}
+	if req.AiDailyTokenBudget != nil {
+		b := *req.AiDailyTokenBudget
+		if b < minAIDailyTokenBudget || b > maxAIDailyTokenBudget {
+			Error(w, http.StatusBadRequest, fmt.Sprintf("Daily token budget must be between %d and %d", minAIDailyTokenBudget, maxAIDailyTokenBudget))
+			return
+		}
+		s.AiDailyTokenBudget = b
+	}
+	for _, f := range []struct {
+		in  *bool
+		out *bool
+	}{
+		{req.AiInsightsEnabled, &s.AiInsightsEnabled},
+		{req.AiTriageEnabled, &s.AiTriageEnabled},
+		{req.AiBriefEnabled, &s.AiBriefEnabled},
+		{req.AiCorrelationEnabled, &s.AiCorrelationEnabled},
+		{req.AiReviewEnabled, &s.AiReviewEnabled},
+	} {
+		if f.in != nil {
+			*f.out = *f.in
+		}
+	}
+	if req.AiAPIKeyClear != nil && *req.AiAPIKeyClear {
+		s.AiAPIKey = nil
 	}
 	if req.AiModel != nil {
 		s.AiModel = req.AiModel
@@ -150,19 +247,24 @@ func (h *AIHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.settings.Update(r.Context(), s); err != nil {
+	if s.AiProvider == ai.OpenAICompatible && s.AiBaseURL == nil && (s.AiEnabled || s.AiInsightsEnabled) {
+		Error(w, http.StatusBadRequest, "A self-hosted provider needs its server address")
+		return
+	}
+
+	if err := h.settings.UpdateAI(r.Context(), s); err != nil {
 		Error(w, http.StatusInternalServerError, "Failed to update settings")
 		return
 	}
 
-	apiKeySet := s.AiAPIKey != nil && *s.AiAPIKey != ""
-	JSON(w, http.StatusOK, map[string]interface{}{
-		"message":        "AI settings updated successfully",
-		"ai_enabled":     s.AiEnabled,
-		"ai_provider":    s.AiProvider,
-		"ai_model":       s.AiModel,
-		"ai_api_key_set": apiKeySet,
-	})
+	out := aiInsightsSettings(s)
+	out["message"] = "AI settings updated successfully"
+	out["ai_enabled"] = s.AiEnabled
+	out["ai_provider"] = s.AiProvider
+	out["ai_model"] = s.AiModel
+	out["ai_api_key_set"] = s.AiAPIKey != nil && *s.AiAPIKey != ""
+	out["ai_configured"] = aiReady(s, h.enc)
+	JSON(w, http.StatusOK, out)
 }
 
 // GetDebug returns encryption debug info (admin only).
@@ -214,8 +316,8 @@ func (h *AIHandler) TestConnection(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusInternalServerError, "Failed to load settings")
 		return
 	}
-	if s.AiAPIKey == nil || *s.AiAPIKey == "" {
-		Error(w, http.StatusBadRequest, "AI API key not configured")
+	if !ai.Configured(s) {
+		Error(w, http.StatusBadRequest, "AI provider is not configured")
 		return
 	}
 
@@ -260,8 +362,8 @@ func (h *AIHandler) Assist(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusBadRequest, "AI assistant is not enabled")
 		return
 	}
-	if s.AiAPIKey == nil || *s.AiAPIKey == "" {
-		Error(w, http.StatusBadRequest, "AI API key not configured")
+	if !ai.Configured(s) {
+		Error(w, http.StatusBadRequest, "AI provider is not configured")
 		return
 	}
 
@@ -332,8 +434,8 @@ func (h *AIHandler) Complete(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusBadRequest, "AI assistant is not enabled")
 		return
 	}
-	if s.AiAPIKey == nil || *s.AiAPIKey == "" {
-		Error(w, http.StatusBadRequest, "AI API key not configured")
+	if !ai.Configured(s) {
+		Error(w, http.StatusBadRequest, "AI provider is not configured")
 		return
 	}
 

@@ -10,16 +10,19 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/PatchMon/PatchMon/server-source-code/internal/ai/insights"
 	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/mailer"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtime"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/util"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
@@ -136,11 +139,12 @@ type ScheduledReportRunHandler struct {
 	qc        *asynq.Client
 	enc       *util.Encryption
 	log       *slog.Logger
+	ai        *AIInsights // nil: reports carry no AI brief
 }
 
 // NewScheduledReportRunHandler creates the handler.
-func NewScheduledReportRunHandler(defaultDB *database.DB, poolCache *hostctx.PoolCache, qc *asynq.Client, enc *util.Encryption, log *slog.Logger) *ScheduledReportRunHandler {
-	return &ScheduledReportRunHandler{defaultDB: defaultDB, poolCache: poolCache, qc: qc, enc: enc, log: log}
+func NewScheduledReportRunHandler(defaultDB *database.DB, poolCache *hostctx.PoolCache, qc *asynq.Client, enc *util.Encryption, log *slog.Logger, aiInsights *AIInsights) *ScheduledReportRunHandler {
+	return &ScheduledReportRunHandler{defaultDB: defaultDB, poolCache: poolCache, qc: qc, enc: enc, log: log, ai: aiInsights}
 }
 
 func (h *ScheduledReportRunHandler) resolveDB(ctx context.Context, payload []byte) (context.Context, *database.DB, error) {
@@ -182,7 +186,14 @@ func (h *ScheduledReportRunHandler) ProcessTask(ctx context.Context, t *asynq.Ta
 		}
 	}
 
-	subject, htmlBody, csvBody, err := notifications.BuildScheduledReport(ctx, d, rep.Name, rep.Definition, branding)
+	now := time.Now()
+	opts := notifications.ReportOptions{Hours: reportPeriodHours(rep.LastRunAt.Time, rep.LastRunAt.Valid, now), Now: now}
+	if h.ai.ready() {
+		opts.SecurityBrief = func(ctx context.Context, b *store.SecurityBrief) *insights.Run {
+			return h.ai.Brief(ctx, d, p.Host, b, insights.SubjectReport, rep.ID)
+		}
+	}
+	subject, htmlBody, csvBody, err := notifications.BuildScheduledReport(ctx, d, rep.Name, rep.Definition, branding, opts)
 	if err != nil {
 		h.insertRun(ctx, d, p.ReportID, "failed", err.Error(), "")
 		return err
@@ -226,7 +237,7 @@ func (h *ScheduledReportRunHandler) ProcessTask(ctx context.Context, t *asynq.Ta
 		}
 	}
 
-	now := time.Now()
+	now = time.Now()
 	tz := rep.Timezone
 	if tz == "" {
 		tz = "UTC"
@@ -460,4 +471,13 @@ func sendScheduledNtfy(ctx context.Context, plain, subject, html, csv string) er
 		return fmt.Errorf("ntfy status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// reportPeriodHours is the time since the report last ran, so each report
+// covers what happened since the one before. A first run covers a day.
+func reportPeriodHours(lastRun time.Time, ran bool, now time.Time) int {
+	if !ran || !lastRun.Before(now) {
+		return store.BriefDefaultHours
+	}
+	return store.ClampBriefHours(int(math.Ceil(now.Sub(lastRun).Hours())))
 }

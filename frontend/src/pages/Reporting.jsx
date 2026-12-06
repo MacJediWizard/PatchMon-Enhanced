@@ -106,7 +106,7 @@ const readStoredPageSize = () => {
 };
 
 const Reporting = () => {
-	const { user: _user, hasModule, canViewHosts } = useAuth();
+	const { user: _user, hasModule, canViewHosts, canManageHosts } = useAuth();
 	const alertLifecycleLocked = !hasModule("alerts_advanced");
 	const queryClient = useQueryClient();
 	const toast = useToast();
@@ -1429,7 +1429,9 @@ const Reporting = () => {
 			{activeTab === "log" && <NotificationPanel panel="log" />}
 
 			{/* Insights Tab: security watchdog across all hosts */}
-			{activeTab === "insights" && canViewHosts() && <SecurityInsights />}
+			{activeTab === "insights" && canViewHosts() && (
+				<SecurityInsights canManage={canManageHosts()} />
+			)}
 
 			{/* Alert Details Modal */}
 			{showAlertModal && selectedAlert && (

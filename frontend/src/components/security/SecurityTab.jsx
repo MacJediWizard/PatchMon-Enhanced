@@ -17,6 +17,7 @@ import {
 	formatError,
 	formatRelativeTime,
 } from "../../utils/api";
+import { HostAiHistory } from "./AiInsights";
 import { AUDIT_RULES, AUDIT_RULES_PATH } from "./auditRules";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
@@ -784,6 +785,7 @@ export default function SecurityTab({ hostId, canManage }) {
 						onAccept={(id) => acceptMutation.mutate(id)}
 						onResolve={(id) => resolveMutation.mutate(id)}
 					/>
+					<HostAiHistory hostId={hostId} />
 					<BaselineCard
 						keys={overview.baseline_keys ?? []}
 						canManage={canManage}

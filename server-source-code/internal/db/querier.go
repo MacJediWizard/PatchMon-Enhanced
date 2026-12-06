@@ -219,6 +219,7 @@ type Querier interface {
 	DeleteNetwork(ctx context.Context, id string) error
 	DeleteNotificationDestination(ctx context.Context, id string) error
 	DeleteNotificationRoute(ctx context.Context, id string) error
+	DeleteOldAIRuns(ctx context.Context, before pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityAttackIPs(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
 	// Batched: reports are the largest security table (one row per host every
@@ -263,6 +264,7 @@ type Querier interface {
 	DisableTfa(ctx context.Context, id string) error
 	DisallowAutoPatchHost(ctx context.Context, hostID string) (int64, error)
 	DismissHostIdentityConflict(ctx context.Context, id string) (int64, error)
+	DismissSecurityAIReview(ctx context.Context, arg DismissSecurityAIReviewParams) (int64, error)
 	ExistsByUsernameOrEmail(ctx context.Context, arg ExistsByUsernameOrEmailParams) (bool, error)
 	ExistsPatchPolicyExclusion(ctx context.Context, arg ExistsPatchPolicyExclusionParams) (bool, error)
 	FindSessionByUserAndDevice(ctx context.Context, arg FindSessionByUserAndDeviceParams) (UserSession, error)
@@ -502,6 +504,7 @@ type Querier interface {
 	HostHasJobHistory(ctx context.Context, arg HostHasJobHistoryParams) (bool, error)
 	HostInHostGroup(ctx context.Context, arg HostInHostGroupParams) (bool, error)
 	IncrementAutoEnrollmentHostsCreated(ctx context.Context, id string) error
+	InsertAIRun(ctx context.Context, arg InsertAIRunParams) error
 	InsertAlertHistory(ctx context.Context, arg InsertAlertHistoryParams) (AlertHistory, error)
 	InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) error
 	InsertDashboardPreference(ctx context.Context, arg InsertDashboardPreferenceParams) error
@@ -517,6 +520,7 @@ type Querier interface {
 	InsertPatchRunItems(ctx context.Context, arg InsertPatchRunItemsParams) error
 	InsertReleaseNotesAcceptance(ctx context.Context, arg InsertReleaseNotesAcceptanceParams) (string, error)
 	InsertScheduledReportRun(ctx context.Context, arg InsertScheduledReportRunParams) (ScheduledReportRun, error)
+	InsertSecurityAIReview(ctx context.Context, arg InsertSecurityAIReviewParams) error
 	InsertSystemStatistics(ctx context.Context, arg InsertSystemStatisticsParams) error
 	// Persists a single agent activity row for the per-host Agent Activity feed.
 	// report_type discriminates 'full' / 'partial' / 'ping' / 'docker' / 'compliance'.
@@ -526,6 +530,8 @@ type Querier interface {
 	// shipped on the wire; nullable for older agents.
 	InsertUpdateHistory(ctx context.Context, arg InsertUpdateHistoryParams) error
 	IsAutoPatchHostAllowed(ctx context.Context, hostID string) (bool, error)
+	// Newest first. Each filter is skipped when NULL.
+	ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]AiRun, error)
 	ListActiveAlertsByType(ctx context.Context, type_ string) ([]ListActiveAlertsByTypeRow, error)
 	ListActiveComplianceScans(ctx context.Context) ([]ListActiveComplianceScansRow, error)
 	ListActivePatchRuns(ctx context.Context) ([]ListActivePatchRunsRow, error)
@@ -565,6 +571,8 @@ type Querier interface {
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
 	ListHostIDsWithPendingAutoPatchRuns(ctx context.Context) ([]string, error)
+	// Every host name and friendly name, so AI prompts can replace them.
+	ListHostNamesForAliasing(ctx context.Context) ([]ListHostNamesForAliasingRow, error)
 	ListHostOptions(ctx context.Context, arg ListHostOptionsParams) ([]ListHostOptionsRow, error)
 	ListHostSecurityBaselineKeys(ctx context.Context, hostID string) ([]HostSecurityBaselineKey, error)
 	ListHostSecurityBaselines(ctx context.Context, hostID string) ([]HostSecurityBaseline, error)
@@ -582,6 +590,8 @@ type Querier interface {
 	ListHostsPaginated(ctx context.Context, arg ListHostsPaginatedParams) ([]ListHostsPaginatedRow, error)
 	ListImages(ctx context.Context, arg ListImagesParams) ([]DockerImage, error)
 	ListJobHistoryByApiID(ctx context.Context, arg ListJobHistoryByApiIDParams) ([]JobHistory, error)
+	// Learned hosts that reported since the given time, with their latest report.
+	ListLearnedSecurityHostsForReview(ctx context.Context, since pgtype.Timestamp) ([]ListLearnedSecurityHostsForReviewRow, error)
 	ListNeedingUpdates(ctx context.Context) ([]ListNeedingUpdatesRow, error)
 	ListNetworks(ctx context.Context, arg ListNetworksParams) ([]DockerNetwork, error)
 	ListNotificationDeliveryLog(ctx context.Context, arg ListNotificationDeliveryLogParams) ([]NotificationDeliveryLog, error)
@@ -625,6 +635,8 @@ type Querier interface {
 	ListRoles(ctx context.Context) ([]RolePermission, error)
 	ListScheduledReports(ctx context.Context) ([]ScheduledReport, error)
 	ListScheduledReportsDue(ctx context.Context, nextRunAt pgtype.Timestamp) ([]ScheduledReport, error)
+	// Open observations newest first; dismissed ones too when asked.
+	ListSecurityAIReviews(ctx context.Context, arg ListSecurityAIReviewsParams) ([]ListSecurityAIReviewsRow, error)
 	// Open incidents, then those resolved since the given time, newest first.
 	// host_names line up with host_ids; a deleted host shows its id.
 	ListSecurityIncidents(ctx context.Context, arg ListSecurityIncidentsParams) ([]ListSecurityIncidentsRow, error)
@@ -633,6 +645,8 @@ type Querier interface {
 	ListStalledComplianceScansWithDetails(ctx context.Context, startedAt pgtype.Timestamp) ([]ListStalledComplianceScansWithDetailsRow, error)
 	ListSystemStatisticsByDateRange(ctx context.Context, arg ListSystemStatisticsByDateRangeParams) ([]SystemStatistic, error)
 	ListTrustedDevicesForUser(ctx context.Context, userID string) ([]UserTrustedDevice, error)
+	// Open incidents the AI has not tried to name yet.
+	ListUnnamedSecurityIncidents(ctx context.Context, rowLimit int32) ([]ListUnnamedSecurityIncidentsRow, error)
 	ListUpdateHistoryByDateRange(ctx context.Context, arg ListUpdateHistoryByDateRangeParams) ([]ListUpdateHistoryByDateRangeRow, error)
 	ListUserApiTokens(ctx context.Context, userID string) ([]ListUserApiTokensRow, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error)
@@ -688,9 +702,14 @@ type Querier interface {
 	SetNewsletterSubscribed(ctx context.Context, id string) error
 	SetPatchRunPolicySnapshot(ctx context.Context, arg SetPatchRunPolicySnapshotParams) error
 	SetPatchRunRebootRequired(ctx context.Context, arg SetPatchRunRebootRequiredParams) error
+	// Records the naming run. Title and summary stay NULL when the run gave no
+	// usable answer, so the incident is not sent again.
+	SetSecurityIncidentAI(ctx context.Context, arg SetSecurityIncidentAIParams) (int64, error)
 	SetTemporaryPassword(ctx context.Context, arg SetTemporaryPasswordParams) error
 	SetupCompleted(ctx context.Context) (*bool, error)
 	SkipScheduledPatchRun(ctx context.Context, arg SkipScheduledPatchRunParams) (int64, error)
+	// Runs and tokens per feature and status since a time, for the usage card.
+	SummarizeAIRunsSince(ctx context.Context, since pgtype.Timestamp) ([]SummarizeAIRunsSinceRow, error)
 	ToggleHostRepository(ctx context.Context, arg ToggleHostRepositoryParams) error
 	// Learns a key (source=learned) or refreshes last_seen; never downgrades
 	// an accepted or pinned key.
@@ -699,6 +718,9 @@ type Querier interface {
 	// indicator, without opening a new one.
 	TouchOpenSecurityIncident(ctx context.Context, arg TouchOpenSecurityIncidentParams) (int64, error)
 	TouchTrustedDeviceLastUsed(ctx context.Context, arg TouchTrustedDeviceLastUsedParams) error
+	// Writes only the AI columns, so saving AI settings cannot touch any other
+	// setting.
+	UpdateAISettings(ctx context.Context, arg UpdateAISettingsParams) error
 	UpdateAlert(ctx context.Context, id string) error
 	UpdateAlertAssignment(ctx context.Context, arg UpdateAlertAssignmentParams) error
 	UpdateAlertResolved(ctx context.Context, arg UpdateAlertResolvedParams) error

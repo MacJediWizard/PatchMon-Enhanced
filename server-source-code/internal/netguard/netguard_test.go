@@ -86,3 +86,50 @@ func TestGuardedClientConfigured(t *testing.T) {
 		t.Fatal("CheckRedirect is nil")
 	}
 }
+
+func TestValidateOutboundURLWithAllowLoopback(t *testing.T) {
+	o := Options{AllowLoopback: true}
+	tests := []struct {
+		raw     string
+		wantErr bool
+	}{
+		{"http://127.0.0.1:11434/v1", false},
+		{"http://127.5.6.7/v1", false},
+		{"http://[::1]:8080/v1", false},
+		{"http://[::ffff:127.0.0.1]/v1", false},
+		{"http://localhost:11434/v1", false},
+		// Still blocked with loopback allowed.
+		{"http://169.254.169.254/latest/meta-data/", true},
+		{"http://[fe80::1]/x", true},
+		{"http://[fd00:ec2::254]/x", true},
+		{"http://0.0.0.0/x", true},
+		{"http://[::]/x", true},
+		{"http://metadata.google.internal/x", true},
+	}
+	for _, tt := range tests {
+		err := ValidateOutboundURLWith(tt.raw, o)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("%s: err = %v, wantErr %v", tt.raw, err, tt.wantErr)
+		}
+	}
+	// The zero options keep loopback blocked.
+	if err := ValidateOutboundURLWith("http://127.0.0.1/v1", Options{}); err == nil {
+		t.Error("zero options allowed loopback")
+	}
+}
+
+func TestGuardedClientWithAllowLoopbackDials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	resp, err := GuardedClientWith(5*time.Second, Options{AllowLoopback: true}).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("loopback-allowed client refused a loopback server: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+}
