@@ -4,6 +4,7 @@ package security
 
 import (
 	"context"
+	"errors"
 
 	"patchmon-agent/pkg/models"
 )
@@ -19,3 +20,8 @@ func (otherHost) Collect(context.Context, string, Env) Result {
 }
 
 func (otherHost) System() *models.SecuritySystem { return nil }
+
+// InstallAuditRules is only available on Linux.
+func InstallAuditRules(context.Context) error {
+	return errors.New("audit rules can only be installed on Linux")
+}

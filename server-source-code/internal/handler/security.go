@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/PatchMon/PatchMon/server-source-code/internal/auditrules"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/util"
 	"github.com/go-chi/chi/v5"
@@ -16,9 +17,11 @@ import (
 
 // SecurityHandler serves the host security watchdog endpoints.
 type SecurityHandler struct {
-	security *store.SecurityStore
-	hosts    *store.HostsStore
-	reports  *store.ReportStore
+	security   *store.SecurityStore
+	hosts      *store.HostsStore
+	reports    *store.ReportStore
+	auditRules *auditrules.Service
+	audit      *store.AuditLogsStore
 }
 
 // NewSecurityHandler creates a SecurityHandler. reports is optional; when set,

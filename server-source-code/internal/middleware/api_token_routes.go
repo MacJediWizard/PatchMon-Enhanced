@@ -13,6 +13,7 @@ import (
 //   - /hosts/create and /hosts/{hostId}/regenerate-credentials return agent credentials
 //   - /hosts/{hostId}/connection decides where a later SSH or RDP login is sent
 //   - /hosts/{hostId}/reboot and /hosts/bulk/reboot take hosts down, so a person must ask
+//   - /hosts/{hostId}/security/audit-rules/install changes a host's auditd setup as root
 //   - /search returns other users' names and email addresses
 //   - /ai/* spends money with, and sends data to, an outside provider
 var apiTokenRoutes = routeSet(

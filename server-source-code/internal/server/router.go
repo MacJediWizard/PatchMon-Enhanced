@@ -12,6 +12,7 @@ import (
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/agentregistry"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/ai"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/auditrules"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/auth/oidc"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/clientip"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/config"
@@ -211,6 +212,11 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	complianceHandler := handler.NewComplianceHandler(complianceStore, hostsStore, registry, queueClient, queueInspector, integrationStatusStore, cfg.SSGContentDir, notifyEmit, reportStore).WithJobHistory(store.NewJobHistoryStore(dbProvider))
 	securityStore := store.NewSecurityStore(dbProvider)
 	securityHandler := handler.NewSecurityHandler(securityStore, hostsStore, reportStore)
+	var auditRulesService *auditrules.Service
+	if integrationStatusStore != nil {
+		auditRulesService = auditrules.New(securityStore, registry, integrationStatusStore)
+		securityHandler.WithAuditRules(auditRulesService, auditLogsStore)
+	}
 	integrationsHandler.WithSecurity(securityStore)
 	autoEnrollmentStore := store.NewAutoEnrollmentStore(dbProvider)
 	autoEnrollmentHandler := handler.NewAutoEnrollmentHandler(autoEnrollmentStore, hostGroupsStore, hostsStore, settingsStore, registry, log, cfg)
@@ -251,6 +257,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	}
 	if rebootService != nil {
 		agentOpts = append(agentOpts, handler.WithOnRebootResult(rebootService.HandleAgentResult))
+	}
+	if auditRulesService != nil {
+		agentOpts = append(agentOpts, handler.WithOnAuditRulesResult(auditRulesService.HandleAgentResult))
 	}
 	if rdpHandler != nil {
 		agentOpts = append(agentOpts,
@@ -574,6 +583,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/integrations/{integrationName}/toggle", hostsHandler.ToggleIntegration)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security", securityHandler.GetSettings)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/security", securityHandler.UpdateSettings)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/audit-rules/install", securityHandler.InstallAuditRules)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}", hostsHandler.GetByID)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/create", hostsHandler.Create)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/groups", hostsHandler.UpdateGroups)
