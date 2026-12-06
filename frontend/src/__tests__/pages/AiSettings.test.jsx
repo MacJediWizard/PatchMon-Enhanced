@@ -1,0 +1,253 @@
+/**
+ * Settings > AI: provider setup (including a self-hosted server), the AI
+ * notes on security switches, the daily token limit and today's use.
+ */
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import AiSettings from "../../pages/settings/AiSettings";
+import { aiAPI } from "../../utils/api";
+
+vi.mock("../../utils/api", async (importOriginal) => ({
+	...(await importOriginal()),
+	aiAPI: {
+		getSettings: vi.fn(),
+		getProviders: vi.fn(),
+		updateSettings: vi.fn(),
+		testConnection: vi.fn(),
+		getUsage: vi.fn(),
+	},
+}));
+
+const PROVIDERS = [
+	{
+		id: "openrouter",
+		name: "OpenRouter",
+		defaultModel: "router/default",
+		models: [{ id: "router/default", name: "Router Default" }],
+	},
+	{
+		id: "openai_compatible",
+		name: "Self-hosted (OpenAI-compatible)",
+		models: [],
+		customModel: true,
+		keyOptional: true,
+		needsBaseURL: true,
+	},
+];
+
+function settings(over = {}) {
+	return {
+		ai_enabled: true,
+		ai_provider: "openrouter",
+		ai_model: "router/default",
+		ai_api_key_set: true,
+		ai_api_key_invalid: false,
+		ai_configured: true,
+		ai_base_url: "",
+		ai_insights_enabled: false,
+		ai_triage_enabled: true,
+		ai_brief_enabled: true,
+		ai_correlation_enabled: true,
+		ai_review_enabled: true,
+		ai_daily_token_budget: 200000,
+		...over,
+	};
+}
+
+function renderPage() {
+	const queryClient = new QueryClient({
+		defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+	});
+	return render(
+		<QueryClientProvider client={queryClient}>
+			<AiSettings />
+		</QueryClientProvider>,
+	);
+}
+
+describe("AiSettings", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		aiAPI.getSettings.mockResolvedValue({ data: settings() });
+		aiAPI.getProviders.mockResolvedValue({ data: { providers: PROVIDERS } });
+		aiAPI.updateSettings.mockResolvedValue({ data: { success: true } });
+		aiAPI.getUsage.mockResolvedValue({
+			data: {
+				daily_token_budget: 200000,
+				last_24h: [
+					{
+						feature: "triage",
+						status: "ok",
+						runs: 3,
+						prompt_tokens: 900,
+						completion_tokens: 100,
+					},
+				],
+				budget: [
+					{ feature: "triage", used: 1000, limit: 80000 },
+					{ feature: "correlation", used: 0, limit: 40000 },
+					{ feature: "review", used: 0, limit: 50000 },
+					{ feature: "brief", used: 0, limit: 30000 },
+				],
+			},
+		});
+	});
+
+	it("switching to a self-hosted server asks for its address before saving", async () => {
+		renderPage();
+		const provider = await screen.findByLabelText("Provider");
+		await screen.findByRole("option", { name: "OpenRouter" });
+		fireEvent.change(provider, { target: { value: "openai_compatible" } });
+		// Nothing is saved yet: the server would reject it without an address.
+		expect(aiAPI.updateSettings).not.toHaveBeenCalled();
+		expect(screen.getByText("API Key (optional)")).toBeInTheDocument();
+
+		const save = () =>
+			screen
+				.getAllByRole("button", { name: "Save" })
+				.find((b) => b.closest("div.space-y-3"));
+		expect(save()).toBeDisabled();
+		fireEvent.change(screen.getByLabelText("Server address"), {
+			target: { value: " http://10.0.0.5:11434/v1 " },
+		});
+		fireEvent.change(screen.getByLabelText("Model name"), {
+			target: { value: "llama3.1:8b" },
+		});
+		fireEvent.click(save());
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_provider: "openai_compatible",
+				ai_base_url: "http://10.0.0.5:11434/v1",
+				ai_model: "llama3.1:8b",
+			}),
+		);
+	});
+
+	it("switching to a hosted provider saves it with its default model", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({
+				ai_provider: "openai_compatible",
+				ai_base_url: "http://10.0.0.5:11434/v1",
+				ai_model: "llama3.1:8b",
+			}),
+		});
+		renderPage();
+		await screen.findByLabelText("Server address");
+		fireEvent.change(screen.getByLabelText("Provider"), {
+			target: { value: "openrouter" },
+		});
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_provider: "openrouter",
+				ai_model: "router/default",
+			}),
+		);
+	});
+
+	it("removes a saved key for a self-hosted server", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({
+				ai_provider: "openai_compatible",
+				ai_base_url: "http://10.0.0.5:11434/v1",
+			}),
+		});
+		renderPage();
+		fireEvent.click(await screen.findByRole("button", { name: /Remove/ }));
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_api_key_clear: true,
+			}),
+		);
+	});
+
+	it("shows why a save failed", async () => {
+		aiAPI.updateSettings.mockRejectedValue(
+			Object.assign(new Error("400"), {
+				response: {
+					status: 400,
+					data: { error: "A self-hosted provider needs its server address" },
+				},
+			}),
+		);
+		renderPage();
+		fireEvent.click(await screen.findByRole("switch", { name: "Turn on AI" }));
+		expect(
+			await screen.findByText(
+				/A self-hosted provider needs its server address/,
+			),
+		).toBeInTheDocument();
+	});
+
+	it("feature switches wait for the AI notes switch", async () => {
+		renderPage();
+		const triage = await screen.findByRole("switch", {
+			name: "Check security alerts",
+		});
+		expect(triage).toBeDisabled();
+		fireEvent.click(
+			screen.getByRole("switch", { name: "AI notes on security" }),
+		);
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_insights_enabled: true,
+			}),
+		);
+	});
+
+	it("turns one AI note off", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({ ai_insights_enabled: true }),
+		});
+		renderPage();
+		fireEvent.click(
+			await screen.findByRole("switch", { name: "Daily look at each host" }),
+		);
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_review_enabled: false,
+			}),
+		);
+	});
+
+	it("checks the daily token limit before saving it", async () => {
+		renderPage();
+		const input = await screen.findByLabelText("Daily token limit");
+		expect(input).toHaveValue(200000);
+		const save = () =>
+			screen
+				.getAllByRole("button", { name: "Save" })
+				.find((b) => b.parentElement.contains(input));
+		expect(save()).toBeDisabled();
+		fireEvent.change(input, { target: { value: "5000" } });
+		expect(save()).toBeDisabled();
+		fireEvent.change(input, { target: { value: "500000" } });
+		fireEvent.click(save());
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_daily_token_budget: 500000,
+			}),
+		);
+	});
+
+	it("shows today's use per note and the last 24 hours", async () => {
+		renderPage();
+		expect(
+			await screen.findByText("1,000 of 80,000 tokens"),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(/Alert checks 3 ok \(1,000 tokens\)/),
+		).toBeInTheDocument();
+	});
+
+	it("warns when AI notes are on but AI itself is off", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({ ai_insights_enabled: true, ai_enabled: false }),
+		});
+		renderPage();
+		expect(
+			await screen.findByText(/Also switch on "Turn on AI" above/),
+		).toBeInTheDocument();
+	});
+});

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/agentregistry"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/ai"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/alerts"
 	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
@@ -82,6 +83,7 @@ func NewServer(opts asynq.RedisClientOpt, registry *agentregistry.Registry, db *
 			QueueSSGUpdateCheck:              1,
 			QueueUpdateThresholdMonitor:      1,
 			QueueSecurityMonitor:             1,
+			QueueAI:                          1,
 			QueueCompliance:                  2,
 			QueuePatching:                    2,
 			notifications.QueueNotifications: 2,
@@ -125,6 +127,7 @@ func Mux(opts MuxOpts) *asynq.ServeMux {
 	mux := asynq.NewServeMux()
 	registry, db, log := opts.Registry, opts.DB, opts.Log
 	wrap := func(typ string, h asynq.Handler) asynq.Handler { return loggingHandler(typ, h, log) }
+	aiInsights := NewAIInsights(db, opts.PoolCache, redisCmdable(opts.RDB), opts.QueueClient, opts.Emit, ai.NewService(opts.Enc), log)
 	mux.Handle(TypeReportNow, wrap(TypeReportNow, NewReportNowHandler(registry, db, opts.PoolCache, log)))
 	mux.Handle(TypeRefreshIntegrationStatus, wrap(TypeRefreshIntegrationStatus, NewRefreshIntegrationStatusHandler(registry, db, opts.PoolCache, log)))
 	mux.Handle(TypeDockerInventoryRefresh, wrap(TypeDockerInventoryRefresh, NewDockerInventoryRefreshHandler(registry, db, opts.PoolCache, log)))
@@ -132,10 +135,13 @@ func Mux(opts MuxOpts) *asynq.ServeMux {
 	dbResolver := &hostctx.DBResolver{Default: db}
 	mux.Handle(TypeHostStatusMonitor, wrap(TypeHostStatusMonitor, NewHostStatusMonitorHandler(db, opts.PoolCache, registry, opts.Emit, log)))
 	mux.Handle(TypeUpdateThresholdMonitor, wrap(TypeUpdateThresholdMonitor, NewUpdateThresholdMonitorHandler(db, opts.PoolCache, opts.Emit, log)))
-	mux.Handle(TypeSecurityMonitor, wrap(TypeSecurityMonitor, NewSecurityMonitorHandler(db, opts.PoolCache, opts.Emit, log)))
+	mux.Handle(TypeSecurityMonitor, wrap(TypeSecurityMonitor, NewSecurityMonitorHandler(db, opts.PoolCache, opts.Emit, log, aiInsights)))
+	mux.Handle(TypeAITriage, wrap(TypeAITriage, &AITriageHandler{ai: aiInsights}))
+	mux.Handle(TypeAICorrelate, wrap(TypeAICorrelate, &AICorrelateHandler{ai: aiInsights}))
+	mux.Handle(TypeAIReview, wrap(TypeAIReview, &AIReviewHandler{ai: aiInsights}))
 	mux.Handle(notifications.TypeNotificationDeliver, wrap(notifications.TypeNotificationDeliver, NewNotificationDeliverHandler(db, opts.PoolCache, opts.Enc, opts.RDB, log)))
 	mux.Handle(TypeScheduledReportsDispatch, wrap(TypeScheduledReportsDispatch, NewScheduledReportsDispatchHandler(db, opts.PoolCache, opts.QueueClient, log)))
-	mux.Handle(TypeScheduledReportRun, wrap(TypeScheduledReportRun, NewScheduledReportRunHandler(db, opts.PoolCache, opts.QueueClient, opts.Enc, log)))
+	mux.Handle(TypeScheduledReportRun, wrap(TypeScheduledReportRun, NewScheduledReportRunHandler(db, opts.PoolCache, opts.QueueClient, opts.Enc, log, aiInsights)))
 	mux.Handle(TypeAlertCleanup, wrap(TypeAlertCleanup, NewAlertCleanupHandler(db, opts.PoolCache, store.NewAlertConfigStore(dbResolver), log)))
 	mux.Handle(TypeSessionCleanup, wrap(TypeSessionCleanup, NewSessionCleanupHandler(db, opts.PoolCache, log)))
 	mux.Handle(TypeOrphanedRepoCleanup, wrap(TypeOrphanedRepoCleanup, NewOrphanedRepoCleanupHandler(db, opts.PoolCache, log)))
@@ -326,6 +332,18 @@ func NewScheduler(opts asynq.RedisClientOpt, db *database.DB, log *slog.Logger) 
 		return nil, err
 	}
 
+	// AI review of learned hosts, after the night's reports are in. It does
+	// nothing unless AI Insights and its review switch are on.
+	aiReviewTask := asynq.NewTask(TypeAIReview, nil)
+	if _, err := scheduler.Register("30 2 * * *", aiReviewTask,
+		asynq.Queue(QueueAI),
+		asynq.MaxRetry(0),
+		asynq.Timeout(aiReviewTimeout),
+		asynq.Unique(aiReviewTimeout),
+		asynq.Retention(AutomationRetention)); err != nil {
+		return nil, err
+	}
+
 	metricsSendTask := asynq.NewTask(TypeMetricsSend, nil)
 	if _, err := scheduler.Register("0 6 * * *", metricsSendTask, asynq.Queue(QueueMetricsSend), asynq.Retention(AutomationRetention)); err != nil {
 		return nil, err
@@ -403,4 +421,13 @@ func RehydrateScheduledReports(qc *asynq.Client, defaultDB *database.DB, poolCac
 			rehydrateDB(d, host)
 		}
 	}
+}
+
+// redisCmdable keeps a nil client a nil interface, so AI Insights sees that
+// Redis is missing instead of calling a nil pointer.
+func redisCmdable(c *redis.Client) redis.Cmdable {
+	if c == nil {
+		return nil
+	}
+	return c
 }

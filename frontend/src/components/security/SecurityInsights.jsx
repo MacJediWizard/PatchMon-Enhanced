@@ -3,6 +3,7 @@ import { RefreshCw, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { formatError, formatRelativeTime, securityAPI } from "../../utils/api";
+import { AiWarning, SecurityAiCard } from "./AiInsights";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	describeEvent,
@@ -267,11 +268,25 @@ function IncidentList({ incidents }) {
 						</Badge>
 						<div className="min-w-0 flex-1">
 							<p className="text-sm font-medium text-secondary-900 dark:text-white">
-								{t.title}
+								{inc.ai_title || t.title}
 							</p>
+							{inc.ai_title && (
+								<p className="text-xs text-secondary-500 dark:text-secondary-300">
+									{t.title}
+								</p>
+							)}
 							<p className="text-sm text-secondary-600 dark:text-secondary-300">
 								{t.detail}
 							</p>
+							{inc.ai_summary && (
+								<div className="mt-1 rounded border border-secondary-200 p-2 dark:border-secondary-600">
+									<p className="text-sm text-secondary-700 dark:text-secondary-200">
+										{inc.ai_summary}
+									</p>
+									<AiWarning />
+								</div>
+							)}
+							{inc.ai_title && !inc.ai_summary && <AiWarning />}
 							<p className="text-sm text-secondary-600 dark:text-secondary-300">
 								Hosts: <HostLinks ids={inc.host_ids} names={inc.host_names} />
 							</p>
@@ -320,7 +335,7 @@ function AttackerList({ attackers }) {
 
 // SecurityInsights is the Reporting > Insights tab: the security watchdog
 // across every host where it is turned on.
-export default function SecurityInsights() {
+export default function SecurityInsights({ canManage = false }) {
 	const [days, setDays] = useState(30);
 	const { data, isLoading, error, refetch, isFetching } = useQuery({
 		queryKey: securitySummaryKey(days),
@@ -473,6 +488,8 @@ export default function SecurityInsights() {
 				</p>
 				<IncidentList incidents={data.incidents ?? []} />
 			</Card>
+
+			<SecurityAiCard canManage={canManage} />
 
 			<Card title="Addresses attacking several hosts">
 				<p className="mb-2 text-xs text-secondary-500 dark:text-secondary-300">

@@ -366,10 +366,64 @@ type dueSecurityCheck struct {
 // alerts, sends reminders, and resolves alerts whose condition has cleared.
 // Each alert type runs on its own check interval.
 func ProcessSecurityMonitor(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger) (int, error) {
-	return processSecurityMonitor(ctx, d, tenantHost, emit, log, time.Now())
+	return processSecurityMonitor(ctx, d, tenantHost, emit, log, nil, time.Now())
 }
 
-func processSecurityMonitor(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger, now time.Time) (int, error) {
+// ProcessSecurityMonitorWithTriage is ProcessSecurityMonitor with AI triage:
+// a new single-host alert may be held back briefly so the AI can explain it
+// before it is sent. A nil Triager sends everything at once.
+func ProcessSecurityMonitorWithTriage(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger, tr Triager) (int, error) {
+	return processSecurityMonitor(ctx, d, tenantHost, emit, log, tr, time.Now())
+}
+
+// HeldAlert is a new security alert kept back for AI triage. Event is
+// exactly what would have been sent.
+type HeldAlert struct {
+	AlertType string
+	HostID    string
+	EventID   string // the watchdog event behind the alert; empty for state checks
+	Event     notifications.Event
+	HeldAt    time.Time
+}
+
+// Triager holds new alerts back for AI triage. Every alert it accepts in
+// Hold must later be sent with SendHeldAlert, by the triage worker or by
+// Sweep, unless its condition clears first (Cancel): the condition is
+// already marked as notified, so nothing else will send it.
+type Triager interface {
+	// Hold keeps the alert back. False means it was not held and must be
+	// sent now.
+	Hold(ctx context.Context, d *database.DB, tenantHost string, h HeldAlert) bool
+	// Cancel drops held alerts whose condition has cleared.
+	Cancel(ctx context.Context, tenantHost, alertType string, refs []string)
+	// Sweep sends held alerts that have waited too long for the AI.
+	Sweep(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger)
+}
+
+// SendHeldAlert sends a held alert, unless alerts or its alert type were
+// turned off while it waited. When sending fails the condition is
+// forgotten, so the next monitor run raises it again.
+func SendHeldAlert(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, h HeldAlert) bool {
+	if emit == nil || d == nil {
+		return false
+	}
+	if enabled, err := IsAlertsEnabled(ctx, d); err != nil || !enabled {
+		return false
+	}
+	if cfg, err := GetConfigForType(ctx, d, h.AlertType); err != nil || !cfg.IsEnabled {
+		return false
+	}
+	if emit.EmitEventChecked(ctx, d, tenantHost, h.Event) {
+		return true
+	}
+	emit.ForgetConditions(ctx, tenantHost, h.AlertType, []string{h.Event.ReferenceID})
+	return false
+}
+
+func processSecurityMonitor(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger, tr Triager, now time.Time) (int, error) {
+	if tr != nil {
+		tr.Sweep(ctx, d, tenantHost, emit, log)
+	}
 	enabled, err := IsAlertsEnabled(ctx, d)
 	if err != nil || !enabled {
 		if err == nil {
@@ -411,7 +465,7 @@ func processSecurityMonitor(ctx context.Context, d *database.DB, tenantHost stri
 
 	created := 0
 	for _, chk := range due {
-		n, retry, err := evaluateSecurityCheck(ctx, d, tenantHost, emit, chk, data, now)
+		n, retry, err := evaluateSecurityCheck(ctx, d, tenantHost, emit, tr, chk, data, now)
 		if err != nil {
 			log.Warn("security_monitor: evaluation failed", "alert_type", chk.alertType, "error", err)
 		}
@@ -487,7 +541,7 @@ func decideSecurity(hasAlert, silenced, entered, reminderDue bool) securityDecis
 	}
 }
 
-func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, chk dueSecurityCheck, data securityData, now time.Time) (int, bool, error) {
+func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, tr Triager, chk dueSecurityCheck, data securityData, now time.Time) (int, bool, error) {
 	active, err := activeAlertsByCondition(ctx, d, chk.alertType)
 	if err != nil {
 		return 0, false, err
@@ -524,6 +578,9 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 			recovered[ref] = now
 		}
 		emit.CancelPending(ctx, tenantHost, chk.alertType, recovered)
+		if tr != nil {
+			tr.Cancel(ctx, tenantHost, chk.alertType, synced.Left)
+		}
 	}
 
 	alertsStore := store.NewAlertsStore(d)
@@ -554,10 +611,21 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 		if severity == "" {
 			severity = DefaultSeverity(chk.cfg.DefaultSeverity, chk.defaultSeverity)
 		}
-		ok := emit.EmitEventChecked(ctx, d, tenantHost, notifications.Event{
+		ev := notifications.Event{
 			Type: chk.alertType, Severity: severity, Title: title, Message: c.message,
 			ReferenceType: SecurityReferenceType, ReferenceID: c.ref, Metadata: meta,
-		})
+		}
+		// A new alert about one host may wait for AI triage; the triager
+		// sends it. Reminders and alerts across hosts go out at once.
+		if tr != nil && !decision.reminder && c.hostID != "" {
+			eventID, _ := c.meta["event_id"].(string)
+			if tr.Hold(ctx, d, tenantHost, HeldAlert{
+				AlertType: chk.alertType, HostID: c.hostID, EventID: eventID, Event: ev, HeldAt: now,
+			}) {
+				continue
+			}
+		}
+		ok := emit.EmitEventChecked(ctx, d, tenantHost, ev)
 		if !ok {
 			if decision.reminder {
 				undeliveredReminders = append(undeliveredReminders, c.ref)

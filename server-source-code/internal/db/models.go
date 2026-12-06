@@ -8,6 +8,22 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AiRun struct {
+	ID               string           `json:"id"`
+	Feature          string           `json:"feature"`
+	Status           string           `json:"status"`
+	Provider         string           `json:"provider"`
+	Model            string           `json:"model"`
+	PromptTokens     int32            `json:"prompt_tokens"`
+	CompletionTokens int32            `json:"completion_tokens"`
+	SubjectType      *string          `json:"subject_type"`
+	SubjectID        *string          `json:"subject_id"`
+	Output           []byte           `json:"output"`
+	Error            *string          `json:"error"`
+	DurationMs       int32            `json:"duration_ms"`
+	CreatedAt        pgtype.Timestamp `json:"created_at"`
+}
+
 type Alert struct {
 	ID               string           `json:"id"`
 	Type             string           `json:"type"`
@@ -739,6 +755,17 @@ type ScheduledReportRun struct {
 	CreatedAt         pgtype.Timestamp `json:"created_at"`
 }
 
+type SecurityAiReview struct {
+	ID          string           `json:"id"`
+	HostID      string           `json:"host_id"`
+	RunID       string           `json:"run_id"`
+	Observation string           `json:"observation"`
+	CitedIds    []string         `json:"cited_ids"`
+	CreatedAt   pgtype.Timestamp `json:"created_at"`
+	DismissedAt pgtype.Timestamp `json:"dismissed_at"`
+	DismissedBy *string          `json:"dismissed_by"`
+}
+
 type SecurityIncident struct {
 	ID         string           `json:"id"`
 	Kind       string           `json:"kind"`
@@ -856,6 +883,13 @@ type Setting struct {
 	PasswordRateLimitWindowMs       *int32           `json:"password_rate_limit_window_ms"`
 	PasswordRateLimitMax            *int32           `json:"password_rate_limit_max"`
 	AuthBrowserSessionCookies       *bool            `json:"auth_browser_session_cookies"`
+	AiBaseUrl                       *string          `json:"ai_base_url"`
+	AiInsightsEnabled               bool             `json:"ai_insights_enabled"`
+	AiTriageEnabled                 bool             `json:"ai_triage_enabled"`
+	AiBriefEnabled                  bool             `json:"ai_brief_enabled"`
+	AiCorrelationEnabled            bool             `json:"ai_correlation_enabled"`
+	AiReviewEnabled                 bool             `json:"ai_review_enabled"`
+	AiDailyTokenBudget              int32            `json:"ai_daily_token_budget"`
 }
 
 type SystemStatistic struct {

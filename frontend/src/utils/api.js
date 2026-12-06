@@ -173,6 +173,10 @@ export const dashboardAPI = {
 // Security watchdog across every host (Reporting > Insights, dashboard card).
 export const securityAPI = {
 	getSummary: (days = 30) => api.get("/security/summary", { params: { days } }),
+	// AI Insights: nightly AI observations and the on-demand AI brief.
+	getAiReviews: (params = {}) => api.get("/security/ai-reviews", { params }),
+	dismissAiReview: (id) => api.post(`/security/ai-reviews/${id}/dismiss`),
+	briefNow: (hours = 24) => api.post("/security/ai-brief", { hours }),
 };
 
 // Admin Hosts API (for management interface)
@@ -764,6 +768,9 @@ export const aiAPI = {
 	testConnection: () => api.post("/ai/test"),
 	assist: (data) => api.post("/ai/assist", data),
 	complete: (data) => api.post("/ai/complete", data),
+	// AI Insights history; params: feature, subject_type, subject_id, status, limit.
+	getRuns: (params = {}) => api.get("/ai/runs", { params }),
+	getUsage: () => api.get("/ai/usage"), // Admin only
 };
 
 // Discord OAuth API

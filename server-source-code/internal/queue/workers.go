@@ -269,11 +269,12 @@ type SecurityMonitorHandler struct {
 	poolCache *hostctx.PoolCache
 	emit      *notifications.Emitter
 	log       *slog.Logger
+	ai        *AIInsights // nil: no AI triage or incident naming
 }
 
 // NewSecurityMonitorHandler creates a security monitor handler.
-func NewSecurityMonitorHandler(defaultDB *database.DB, poolCache *hostctx.PoolCache, emit *notifications.Emitter, log *slog.Logger) *SecurityMonitorHandler {
-	return &SecurityMonitorHandler{defaultDB: defaultDB, poolCache: poolCache, emit: emit, log: log}
+func NewSecurityMonitorHandler(defaultDB *database.DB, poolCache *hostctx.PoolCache, emit *notifications.Emitter, log *slog.Logger, aiInsights *AIInsights) *SecurityMonitorHandler {
+	return &SecurityMonitorHandler{defaultDB: defaultDB, poolCache: poolCache, emit: emit, log: log, ai: aiInsights}
 }
 
 // ProcessTask implements asynq.Handler. A failure in one context is logged
@@ -288,7 +289,13 @@ func (h *SecurityMonitorHandler) ProcessTask(ctx context.Context, _ *asynq.Task)
 		} else if res.Opened+res.Resolved > 0 {
 			h.log.Info("security incidents updated", "tenant_host", tenantHost, "opened", res.Opened, "updated", res.Updated, "resolved", res.Resolved)
 		}
-		n, err := alerts.ProcessSecurityMonitor(ctx, d, tenantHost, h.emit, h.log)
+		h.ai.QueueCorrelate(ctx, d, tenantHost)
+		// A nil *AIInsights must not become a non-nil Triager.
+		var tr alerts.Triager
+		if h.ai.ready() {
+			tr = h.ai
+		}
+		n, err := alerts.ProcessSecurityMonitorWithTriage(ctx, d, tenantHost, h.emit, h.log, tr)
 		if err != nil {
 			h.log.Warn("security monitor failed", "tenant_host", tenantHost, "error", err)
 			return
@@ -808,6 +815,8 @@ const (
 	// Addresses that failed logins (raw IPs) and closed incidents.
 	securityAttackIPRetention = 30 * 24 * time.Hour
 	securityIncidentRetention = 30 * 24 * time.Hour
+	// AI Insights runs (and the review observations that cascade with them).
+	aiRunRetention = 90 * 24 * time.Hour
 )
 
 func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (int64, error) {
@@ -842,6 +851,9 @@ func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (in
 		},
 		func() (int64, error) {
 			return d.Queries.DeleteOldResolvedSecurityIncidents(ctx, pgtime.From(now.Add(-securityIncidentRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteOldAIRuns(ctx, pgtime.From(now.Add(-aiRunRetention)))
 		},
 	} {
 		n, err := del()

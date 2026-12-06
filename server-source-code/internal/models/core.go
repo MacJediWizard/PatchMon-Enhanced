@@ -151,6 +151,13 @@ type Settings struct {
 	AiProvider                      string     `db:"ai_provider"`
 	AiModel                         *string    `db:"ai_model"`
 	AiAPIKey                        *string    `db:"ai_api_key"`
+	AiBaseURL                       *string    `db:"ai_base_url"`
+	AiInsightsEnabled               bool       `db:"ai_insights_enabled"`
+	AiTriageEnabled                 bool       `db:"ai_triage_enabled"`
+	AiBriefEnabled                  bool       `db:"ai_brief_enabled"`
+	AiCorrelationEnabled            bool       `db:"ai_correlation_enabled"`
+	AiReviewEnabled                 bool       `db:"ai_review_enabled"`
+	AiDailyTokenBudget              int        `db:"ai_daily_token_budget"`
 	AlertsEnabled                   bool       `db:"alerts_enabled"`
 	DiscordOAuthEnabled             bool       `db:"discord_oauth_enabled"`
 	DiscordClientID                 *string    `db:"discord_client_id"`

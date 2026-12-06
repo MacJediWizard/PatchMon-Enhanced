@@ -27,9 +27,10 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		changeSecurityBaseline: vi.fn(),
 		installAuditRules: vi.fn(),
 	},
+	aiAPI: { getRuns: vi.fn() },
 }));
 
-import { adminHostsAPI } from "../../utils/api";
+import { adminHostsAPI, aiAPI } from "../../utils/api";
 
 const now = new Date().toISOString();
 const RECOMMENDED = ["auth", "listeners", "configs", "processes"];
@@ -169,6 +170,7 @@ describe("SecurityTab", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: overview() });
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
 		for (const fn of [
 			"updateSecuritySettings",
 			"acceptSecurityEvent",
@@ -400,5 +402,62 @@ describe("audit rules copy", () => {
 		);
 		expect(rules).toBeDefined();
 		expect(AUDIT_RULES).toBe(rules);
+	});
+});
+
+describe("SecurityTab AI notes", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: overview() });
+	});
+
+	it("is hidden when the AI has said nothing about this host", async () => {
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		renderTab();
+		await screen.findByText("Elevated");
+		await waitFor(() => expect(aiAPI.getRuns).toHaveBeenCalled());
+		expect(
+			screen.queryByText("AI notes for this host"),
+		).not.toBeInTheDocument();
+	});
+
+	it("lists alert checks and daily looks for this host, including failures", async () => {
+		aiAPI.getRuns.mockResolvedValue({
+			data: {
+				runs: [
+					{
+						id: "r1",
+						feature: "triage",
+						status: "ok",
+						model: "m",
+						output: { items: [{ text: "Probably a scanner.", cited_ids: [] }] },
+						created_at: now,
+					},
+					{
+						id: "r2",
+						feature: "review",
+						status: "error",
+						error: "budget used up",
+						output: null,
+						created_at: now,
+					},
+				],
+			},
+		});
+		renderTab();
+		expect(
+			await screen.findByText("AI notes for this host"),
+		).toBeInTheDocument();
+		expect(aiAPI.getRuns).toHaveBeenCalledWith({
+			subject_type: "host",
+			subject_id: "host-1",
+			limit: 10,
+		});
+		expect(screen.getByText("Alert check")).toBeInTheDocument();
+		expect(screen.getByText("Probably a scanner.")).toBeInTheDocument();
+		expect(screen.getByText("Daily look")).toBeInTheDocument();
+		expect(
+			screen.getByText("The AI could not answer this time: budget used up"),
+		).toBeInTheDocument();
 	});
 });
