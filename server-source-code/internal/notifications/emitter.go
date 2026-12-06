@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,19 +166,25 @@ func (e *Emitter) emit(ctx context.Context, d *database.DB, tenantHost string, e
 			continue
 		}
 		// Host group filtering: if route specifies host_group_ids, the event's host must be in at least one.
+		// An event about several hosts (host_ids) matches when any of them does.
 		if hgIDs := parseJSONStringArray(row.HostGroupIds); len(hgIDs) > 0 {
-			hostID := metadataString(ev.Metadata, "host_id")
-			if hostID == "" {
+			hostIDs := MetadataHostIDs(ev.Metadata)
+			if len(hostIDs) == 0 {
 				continue
 			}
 			inAny := false
-			for _, gid := range hgIDs {
-				ok, err := d.Queries.HostInHostGroup(ctx, db.HostInHostGroupParams{
-					HostID:      hostID,
-					HostGroupID: gid,
-				})
-				if err == nil && ok {
-					inAny = true
+			for _, hostID := range hostIDs {
+				for _, gid := range hgIDs {
+					ok, err := d.Queries.HostInHostGroup(ctx, db.HostInHostGroupParams{
+						HostID:      hostID,
+						HostGroupID: gid,
+					})
+					if err == nil && ok {
+						inAny = true
+						break
+					}
+				}
+				if inAny {
 					break
 				}
 			}
@@ -187,18 +194,8 @@ func (e *Emitter) emit(ctx context.Context, d *database.DB, tenantHost string, e
 		}
 		// Individual host filtering: if route specifies host_ids, the event's host must be in the list.
 		if hIDs := parseJSONStringArray(row.HostIds); len(hIDs) > 0 {
-			hostID := metadataString(ev.Metadata, "host_id")
-			if hostID == "" {
-				continue
-			}
-			found := false
-			for _, hid := range hIDs {
-				if hid == hostID {
-					found = true
-					break
-				}
-			}
-			if !found {
+			hostIDs := MetadataHostIDs(ev.Metadata)
+			if !slices.ContainsFunc(hostIDs, func(id string) bool { return slices.Contains(hIDs, id) }) {
 				continue
 			}
 		}
@@ -327,9 +324,13 @@ func (e *Emitter) injectAppLink(ctx context.Context, d *database.DB, ev Event) m
 	case "host":
 		link = baseURL + "/hosts/" + ev.ReferenceID
 	case "alert", "host_security":
-		// Link to the host page if host_id is available, otherwise dashboard.
+		// Link to the host page if host_id is available. A security event
+		// about several hosts links to Reporting > Insights, anything else
+		// to the dashboard.
 		if hostID := metadataString(meta, "host_id"); hostID != "" {
 			link = baseURL + "/hosts/" + hostID
+		} else if ev.ReferenceType == "host_security" {
+			link = baseURL + "/reporting?tab=insights"
 		} else {
 			link = baseURL + "/"
 		}
@@ -355,6 +356,31 @@ func parseJSONStringArray(b []byte) []string {
 		return nil
 	}
 	return arr
+}
+
+// MetadataHostIDs returns the hosts an event or alert is about: host_id, or
+// for an event about several hosts the host_ids list (a []string before the
+// metadata is stored, a []interface{} after a JSON round trip).
+func MetadataHostIDs(m map[string]interface{}) []string {
+	if id := metadataString(m, "host_id"); id != "" {
+		return []string{id}
+	}
+	var out []string
+	switch v := m["host_ids"].(type) {
+	case []string:
+		for _, id := range v {
+			if id != "" {
+				out = append(out, id)
+			}
+		}
+	case []interface{}:
+		for _, x := range v {
+			if id, ok := x.(string); ok && id != "" {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
 }
 
 func metadataString(m map[string]interface{}, key string) string {

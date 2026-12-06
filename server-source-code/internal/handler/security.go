@@ -131,9 +131,12 @@ func (h *SecurityHandler) UpdateSettings(w http.ResponseWriter, r *http.Request)
 		Error(w, http.StatusNotFound, "Host not found")
 		return
 	}
+	meta := map[string]any{"host_id": hostID, "host_name": existing.FriendlyName, "enabled": req.Enabled, "collectors": req.Collectors}
 	if err := h.security.UpdateSettings(r.Context(), hostID, req); err != nil {
 		var invalid *store.SecurityValidationError
 		if errors.As(err, &invalid) {
+			meta["error"] = invalid.Msg
+			h.recordAudit(r, auditEventSecuritySettings, false, meta)
 			Error(w, http.StatusBadRequest, invalid.Msg)
 			return
 		}
@@ -141,5 +144,6 @@ func (h *SecurityHandler) UpdateSettings(w http.ResponseWriter, r *http.Request)
 		Error(w, http.StatusInternalServerError, "Failed to save security settings")
 		return
 	}
+	h.recordAudit(r, auditEventSecuritySettings, true, meta)
 	h.GetSettings(w, r)
 }

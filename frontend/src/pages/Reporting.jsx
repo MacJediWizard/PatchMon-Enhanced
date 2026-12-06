@@ -22,6 +22,7 @@ import {
 	RefreshCw,
 	Search,
 	Settings,
+	Shield,
 	Trash2,
 	X,
 	XCircle,
@@ -36,6 +37,7 @@ import {
 	DeliveryByDestination,
 	RecentAlerts,
 } from "../components/alerting/widgets";
+import SecurityInsights from "../components/security/SecurityInsights";
 import TierBadge from "../components/TierBadge";
 import UpgradeRequiredContent from "../components/UpgradeRequiredContent";
 import ModalPortal from "../components/ui/ModalPortal";
@@ -88,6 +90,7 @@ const VALID_TABS = new Set([
 	"rules",
 	"reports",
 	"log",
+	"insights",
 ]);
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
@@ -103,7 +106,7 @@ const readStoredPageSize = () => {
 };
 
 const Reporting = () => {
-	const { user: _user, hasModule } = useAuth();
+	const { user: _user, hasModule, canViewHosts } = useAuth();
 	const alertLifecycleLocked = !hasModule("alerts_advanced");
 	const queryClient = useQueryClient();
 	const toast = useToast();
@@ -179,6 +182,9 @@ const Reporting = () => {
 		{ id: "rules", name: "Event Rules", icon: GitBranch },
 		{ id: "reports", name: "Scheduled Reports", icon: Calendar },
 		{ id: "log", name: "Delivery Log", icon: BookOpen },
+		...(canViewHosts()
+			? [{ id: "insights", name: "Insights", icon: Shield }]
+			: []),
 	];
 
 	// Fetch ALL alerts (unfiltered) for the overview widgets, which aggregate
@@ -1421,6 +1427,9 @@ const Reporting = () => {
 
 			{/* Delivery Log Tab */}
 			{activeTab === "log" && <NotificationPanel panel="log" />}
+
+			{/* Insights Tab: security watchdog across all hosts */}
+			{activeTab === "insights" && canViewHosts() && <SecurityInsights />}
 
 			{/* Alert Details Modal */}
 			{showAlertModal && selectedAlert && (

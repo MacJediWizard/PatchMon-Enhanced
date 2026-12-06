@@ -24,12 +24,12 @@ UPDATE hosts SET security_enabled = $2, security_collectors = $3, updated_at = C
 -- name: InsertHostSecurityReport :exec
 INSERT INTO host_security_reports (
     id, host_id, collected_at, received_at, schema_version, salt_id,
-    coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
-) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7, $8, $9, $10, $11, $12);
+    coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics, collector_reasons
+) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13);
 
 -- name: ListHostSecurityReports :many
 SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
-       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics, collector_reasons
 FROM host_security_reports
 WHERE host_id = $1
 ORDER BY collected_at DESC
@@ -37,7 +37,7 @@ LIMIT $2;
 
 -- name: GetLatestHostSecurityReport :one
 SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
-       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics, collector_reasons
 FROM host_security_reports
 WHERE host_id = $1
 ORDER BY collected_at DESC
@@ -105,7 +105,20 @@ WHERE host_id = $1 AND kind = $2 AND key = $3;
 -- name: SetHostSecurityBaselineKeySource :exec
 INSERT INTO host_security_baseline_keys (host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id)
 VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $5)
-ON CONFLICT (host_id, kind, key) DO UPDATE SET source = EXCLUDED.source, accepted_by_user_id = EXCLUDED.accepted_by_user_id;
+ON CONFLICT (host_id, kind, key) DO UPDATE SET source = EXCLUDED.source, accepted_by_user_id = EXCLUDED.accepted_by_user_id
+-- Accepting never downgrades a pinned key.
+WHERE host_security_baseline_keys.source <> 'pinned' OR EXCLUDED.source = 'pinned';
+
+-- name: UpdateHostSecurityBaselineKeySource :execrows
+-- Pin or unpin a key that is already known; never creates one.
+UPDATE host_security_baseline_keys SET source = $4, accepted_by_user_id = $5
+WHERE host_id = $1 AND kind = $2 AND key = $3;
+
+-- name: ClearHostSecurityAcceptedHash :exec
+-- Forgets a check's accepted hash, so the agent sends that check's full data
+-- again and every member is checked against the baseline.
+UPDATE host_security_state SET accepted_hashes = accepted_hashes - sqlc.arg(collector)::TEXT
+WHERE host_id = $1;
 
 -- name: DeleteHostSecurityBaselineKey :execrows
 DELETE FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2 AND key = $3;
@@ -130,6 +143,16 @@ FROM host_security_events
 WHERE host_id = $1 AND (sqlc.arg(include_resolved)::BOOLEAN OR resolved_at IS NULL)
 ORDER BY last_seen DESC
 LIMIT $2;
+
+-- name: GetHostSecurityEvent :one
+SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
+FROM host_security_events
+WHERE id = $1 AND host_id = $2;
+
+-- name: GetOpenHostSecurityEventByKey :one
+SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
+FROM host_security_events
+WHERE host_id = $1 AND condition_key = $2 AND resolved_at IS NULL;
 
 -- name: GetHostSecurityEventsByIDs :many
 SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
@@ -161,17 +184,54 @@ FROM host_security_hourly
 WHERE host_id = $1 AND hour >= $2
 ORDER BY hour;
 
--- name: ListFleetSecurityHourly :many
-SELECT hour,
+-- name: ListFleetSecurityTrend :many
+-- Risk and activity across every host, in hour or day buckets.
+SELECT date_trunc(sqlc.arg(bucket)::TEXT, hour)::TIMESTAMP AS bucket_start,
        MAX(max_risk)::INTEGER AS max_risk,
-       (SUM(risk_sum)::DOUBLE PRECISION / NULLIF(SUM(reports), 0))::DOUBLE PRECISION AS avg_risk,
+       COALESCE(SUM(risk_sum)::DOUBLE PRECISION / NULLIF(SUM(reports), 0), 0)::DOUBLE PRECISION AS avg_risk,
        SUM(auth_failures)::INTEGER AS auth_failures,
        SUM(events)::INTEGER AS events,
        COUNT(DISTINCT host_id)::INTEGER AS hosts
 FROM host_security_hourly
-WHERE hour >= $1
-GROUP BY hour
-ORDER BY hour;
+WHERE hour >= sqlc.arg(since)::TIMESTAMP
+GROUP BY 1
+ORDER BY 1;
+
+-- name: ListFleetSecurityHosts :many
+-- Every host with the watchdog on: its state (NULL until the first report),
+-- the latest report's coverage and its open event counts.
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors,
+       s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture,
+       COALESCE(r.coverage_ok, 0)::INTEGER AS coverage_ok, COALESCE(r.coverage_total, 0)::INTEGER AS coverage_total,
+       COALESCE(e.open_events, 0)::INTEGER AS open_events,
+       COALESCE(e.critical_events, 0)::INTEGER AS critical_events
+FROM hosts h
+LEFT JOIN host_security_state s ON s.host_id = h.id
+LEFT JOIN LATERAL (
+    SELECT coverage_ok, coverage_total FROM host_security_reports
+    WHERE host_id = h.id ORDER BY collected_at DESC LIMIT 1
+) r ON true
+LEFT JOIN LATERAL (
+    SELECT COUNT(*) AS open_events, COUNT(*) FILTER (WHERE severity = 'critical') AS critical_events
+    FROM host_security_events WHERE host_id = h.id AND resolved_at IS NULL
+) e ON true
+WHERE h.security_enabled
+ORDER BY s.risk_score DESC NULLS LAST, h.friendly_name, h.id;
+
+-- name: CountHostsBySecurityEnabled :one
+SELECT COUNT(*)::INTEGER AS total,
+       COUNT(*) FILTER (WHERE security_enabled)::INTEGER AS enabled
+FROM hosts;
+
+-- name: ListFleetOpenSecurityEvents :many
+-- The newest open events across hosts whose watchdog is on, worst first.
+SELECT e.id, e.host_id, e.type, e.severity, e.evidence, e.first_seen, e.last_seen, e.count,
+       h.friendly_name, h.hostname
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled
+ORDER BY CASE e.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, e.last_seen DESC, e.id
+LIMIT $1;
 
 -- name: DeleteOldHostSecurityReports :execrows
 -- Batched: reports are the largest security table (one row per host every
@@ -232,3 +292,100 @@ LEFT JOIN LATERAL (
     WHERE host_id = s.host_id ORDER BY collected_at DESC LIMIT 1
 ) r ON true
 WHERE h.security_enabled;
+
+-- name: UpsertHostSecurityAttackIP :exec
+-- Records failed logins from one address on one host. A row last seen before
+-- restart_before starts counting again, so first_seen and failures describe
+-- the current wave of attempts, not every attempt in the last 30 days.
+INSERT INTO host_security_attack_ips (ip, host_id, first_seen, last_seen, failures)
+VALUES ($1, $2, sqlc.arg(seen)::TIMESTAMP, sqlc.arg(seen)::TIMESTAMP, sqlc.arg(failures)::BIGINT)
+ON CONFLICT (ip, host_id) DO UPDATE SET
+    first_seen = CASE WHEN host_security_attack_ips.last_seen < sqlc.arg(restart_before)::TIMESTAMP
+        THEN EXCLUDED.first_seen ELSE host_security_attack_ips.first_seen END,
+    failures = CASE WHEN host_security_attack_ips.last_seen < sqlc.arg(restart_before)::TIMESTAMP
+        THEN EXCLUDED.failures ELSE host_security_attack_ips.failures + EXCLUDED.failures END,
+    last_seen = GREATEST(host_security_attack_ips.last_seen, EXCLUDED.last_seen);
+
+-- name: ListFleetAttackerIPsAmong :many
+-- Which of the given addresses failed logins on at least min_hosts watched
+-- hosts since the given time. Counts hosts the same way as ListFleetAttackers.
+SELECT a.ip FROM host_security_attack_ips a
+JOIN hosts h ON h.id = a.host_id
+WHERE a.ip = ANY(sqlc.arg(ips)::TEXT[]) AND a.last_seen >= sqlc.arg(since)::TIMESTAMP AND h.security_enabled
+GROUP BY a.ip
+HAVING count(*) >= sqlc.arg(min_hosts)::INT
+ORDER BY a.ip;
+
+-- name: ListFleetAttackers :many
+-- Addresses that failed logins on at least min_hosts watched hosts since the
+-- given time, most hosts first. host_names line up with host_ids.
+SELECT a.ip,
+       array_agg(a.host_id ORDER BY a.host_id)::TEXT[] AS host_ids,
+       array_agg(COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id) ORDER BY a.host_id)::TEXT[] AS host_names,
+       sum(a.failures)::BIGINT AS failures,
+       min(a.first_seen)::TIMESTAMP AS first_seen,
+       max(a.last_seen)::TIMESTAMP AS last_seen
+FROM host_security_attack_ips a
+JOIN hosts h ON h.id = a.host_id
+WHERE a.last_seen >= sqlc.arg(since)::TIMESTAMP AND h.security_enabled
+GROUP BY a.ip
+HAVING count(*) >= sqlc.arg(min_hosts)::INT
+ORDER BY count(*) DESC, max(a.last_seen) DESC, a.ip
+LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: ListOpenSecurityEventsSince :many
+-- Open events seen since the given time on hosts whose watchdog is on, for
+-- grouping into incidents.
+SELECT e.id, e.host_id, e.type, e.condition_key, e.evidence, e.first_seen, e.last_seen
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled
+  AND e.last_seen >= sqlc.arg(since)::TIMESTAMP AND e.type = ANY(sqlc.arg(types)::TEXT[])
+ORDER BY e.id;
+
+-- name: UpsertSecurityIncident :one
+-- Opens an incident, or adds hosts and events to the open one with the same
+-- kind and indicator.
+INSERT INTO security_incidents (id, kind, indicator, host_ids, event_ids, first_seen, last_seen)
+VALUES ($1, $2, $3, sqlc.arg(host_ids)::TEXT[], sqlc.arg(event_ids)::TEXT[], sqlc.arg(first_seen)::TIMESTAMP, sqlc.arg(last_seen)::TIMESTAMP)
+ON CONFLICT (kind, indicator) WHERE status = 'open' DO UPDATE SET
+    host_ids = ARRAY(SELECT DISTINCT x FROM unnest(security_incidents.host_ids || EXCLUDED.host_ids) AS u(x) ORDER BY x),
+    event_ids = ARRAY(SELECT DISTINCT x FROM unnest(security_incidents.event_ids || EXCLUDED.event_ids) AS u(x) ORDER BY x),
+    first_seen = LEAST(security_incidents.first_seen, EXCLUDED.first_seen),
+    last_seen = GREATEST(security_incidents.last_seen, EXCLUDED.last_seen)
+RETURNING id, (xmax = 0)::BOOLEAN AS inserted;
+
+-- name: TouchOpenSecurityIncident :execrows
+-- Keeps an open incident alive while one of its hosts still shows the
+-- indicator, without opening a new one.
+UPDATE security_incidents SET
+    host_ids = ARRAY(SELECT DISTINCT x FROM unnest(host_ids || sqlc.arg(host_ids)::TEXT[]) AS u(x) ORDER BY x),
+    event_ids = ARRAY(SELECT DISTINCT x FROM unnest(event_ids || sqlc.arg(event_ids)::TEXT[]) AS u(x) ORDER BY x),
+    last_seen = GREATEST(last_seen, sqlc.arg(last_seen)::TIMESTAMP)
+WHERE status = 'open' AND kind = $1 AND indicator = $2;
+
+-- name: ResolveQuietSecurityIncidents :execrows
+UPDATE security_incidents SET status = 'resolved', resolved_at = sqlc.arg(now)::TIMESTAMP
+WHERE status = 'open' AND last_seen < sqlc.arg(before)::TIMESTAMP;
+
+-- name: ListSecurityIncidents :many
+-- Open incidents, then those resolved since the given time, newest first.
+-- host_names line up with host_ids; a deleted host shows its id.
+SELECT i.id, i.kind, i.indicator, i.host_ids, i.event_ids, i.first_seen, i.last_seen, i.status, i.resolved_at,
+       i.ai_title, i.ai_summary,
+       ARRAY(
+           SELECT COALESCE(NULLIF(h.friendly_name, ''), h.hostname, u.id)
+           FROM unnest(i.host_ids) WITH ORDINALITY AS u(id, n)
+           LEFT JOIN hosts h ON h.id = u.id
+           ORDER BY u.n
+       )::TEXT[] AS host_names
+FROM security_incidents i
+WHERE i.status = 'open' OR i.resolved_at >= sqlc.arg(resolved_since)::TIMESTAMP
+ORDER BY (i.status = 'open') DESC, i.last_seen DESC, i.id
+LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: DeleteOldHostSecurityAttackIPs :execrows
+DELETE FROM host_security_attack_ips WHERE last_seen < $1;
+
+-- name: DeleteOldResolvedSecurityIncidents :execrows
+DELETE FROM security_incidents WHERE status = 'resolved' AND resolved_at < $1;

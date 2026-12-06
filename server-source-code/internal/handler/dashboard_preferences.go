@@ -90,6 +90,7 @@ var defaultCardLayout = []struct {
 	{CardID: "recentAlerts", RequiredPermission: "can_view_hosts", Order: 36, Enabled: true, ColSpan: 1},
 	{CardID: "alertResponderWorkload", RequiredPermission: "can_view_hosts", Order: 37, Enabled: true, ColSpan: 1},
 	{CardID: "deliveryByDestination", RequiredPermission: "can_view_hosts", Order: 38, Enabled: true, ColSpan: 2},
+	{CardID: "securityPosture", RequiredPermission: "can_view_hosts", Order: 39, Enabled: true, ColSpan: 1},
 }
 
 // Card metadata (matches Node CARD_METADATA).
@@ -136,6 +137,7 @@ var cardMetadata = map[string]struct {
 	"recentAlerts":                   {Title: "Recent Alerts", Icon: "Bell"},
 	"alertResponderWorkload":         {Title: "Responder Workload", Icon: "Users"},
 	"deliveryByDestination":          {Title: "Delivery by Destination", Icon: "Send"},
+	"securityPosture":                {Title: "Security Watchdog", Icon: "Shield"},
 }
 
 // Get returns the user's dashboard preferences (GET /dashboard-preferences).

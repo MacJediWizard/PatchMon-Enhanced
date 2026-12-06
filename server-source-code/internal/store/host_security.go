@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
@@ -58,9 +59,11 @@ var SecurityCollectors = []string{
 }
 
 // RecommendedSecurityCollectors are the collectors that need nothing extra on
-// the host. privesc and file_access need auditd rules.
+// the host. privesc, file_access and tmp_exec read the audit log, so they
+// need auditd and the PatchMon audit rules; recommending them would turn a
+// host without auditd into a coverage gap.
 var RecommendedSecurityCollectors = []string{
-	CollectorAuth, CollectorTmpExec, CollectorListeners, CollectorConfigs, CollectorProcesses,
+	CollectorAuth, CollectorListeners, CollectorConfigs, CollectorProcesses,
 }
 
 // ErrSecurityDisabled means the host has security monitoring turned off.
@@ -309,8 +312,8 @@ func validateSecurityReport(r *SecurityReport, now time.Time) error {
 		default:
 			return invalidf("collector %s: unknown status %q", name, c.Status)
 		}
-		if len(c.Hash) > 128 || len(c.Reason) > 1024 {
-			return invalidf("collector %s: hash or reason too long", name)
+		if len(c.Hash) > 128 || len(c.Reason) > 1024 || strings.ContainsRune(c.Reason, 0) || !utf8.ValidString(c.Reason) {
+			return invalidf("collector %s: hash or reason too long or not valid text", name)
 		}
 	}
 	return nil
@@ -623,14 +626,19 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	}
 
 	coverageOK := 0
+	reasons := map[string]string{} // why a check was not ok, shown on the Security tab
 	for name := range enabled {
 		c, ok := rep.Collectors[name]
 		if !ok {
 			in.Collectors[name] = security.CollectorError
+			reasons[name] = "the agent sent no result for this check"
 			continue
 		}
 		in.Collectors[name] = c.Status
 		if c.Status != security.CollectorOK {
+			if c.Reason != "" {
+				reasons[name] = c.Reason
+			}
 			delete(accepted, name)
 			continue
 		}
@@ -831,6 +839,16 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		}
 	}
 
+	failing := map[string]int{}
+	for _, src := range in.FailureSources {
+		if src.Failures > 0 {
+			failing[src.IP] += src.Failures
+		}
+	}
+	if in.Context.FleetAttackers, err = recordAttackSources(ctx, q, hostID, failing, now); err != nil {
+		return nil, err
+	}
+
 	risk, factors := security.Score(in)
 	if slices.ContainsFunc(factors, func(f security.Factor) bool { return f.Code == security.CodePrivescAnomaly }) {
 		events = append(events, secEvent{"privesc_anomaly", "warning", "priv:" + hostID,
@@ -911,6 +929,10 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if err != nil {
 		return nil, err
 	}
+	reasonsJSON, err := json.Marshal(reasons)
+	if err != nil {
+		return nil, err
+	}
 	hashesJSON, err := json.Marshal(accepted)
 	if err != nil {
 		return nil, err
@@ -924,6 +946,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		ID: uuid.NewString(), HostID: hostID, CollectedAt: pgtime.From(rep.CollectedAt), SchemaVersion: int32(rep.Schema),
 		SaltID: saltID, CoverageOk: int32(coverageOK), CoverageTotal: int32(len(enabled)), RiskScore: &risk32,
 		Posture: posture, Factors: factorsJSON, CollectorStatus: statusJSON, Metrics: metricsJSON,
+		CollectorReasons: reasonsJSON,
 	}); err != nil {
 		return nil, err
 	}

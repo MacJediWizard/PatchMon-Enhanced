@@ -412,6 +412,14 @@ type HostRepository struct {
 	LastChecked  pgtype.Timestamp `json:"last_checked"`
 }
 
+type HostSecurityAttackIp struct {
+	Ip        string           `json:"ip"`
+	HostID    string           `json:"host_id"`
+	FirstSeen pgtype.Timestamp `json:"first_seen"`
+	LastSeen  pgtype.Timestamp `json:"last_seen"`
+	Failures  int64            `json:"failures"`
+}
+
 type HostSecurityBaseline struct {
 	HostID    string           `json:"host_id"`
 	Metric    string           `json:"metric"`
@@ -459,19 +467,20 @@ type HostSecurityHourly struct {
 }
 
 type HostSecurityReport struct {
-	ID              string           `json:"id"`
-	HostID          string           `json:"host_id"`
-	CollectedAt     pgtype.Timestamp `json:"collected_at"`
-	ReceivedAt      pgtype.Timestamp `json:"received_at"`
-	SchemaVersion   int32            `json:"schema_version"`
-	SaltID          *string          `json:"salt_id"`
-	CoverageOk      int32            `json:"coverage_ok"`
-	CoverageTotal   int32            `json:"coverage_total"`
-	RiskScore       *int32           `json:"risk_score"`
-	Posture         string           `json:"posture"`
-	Factors         []byte           `json:"factors"`
-	CollectorStatus []byte           `json:"collector_status"`
-	Metrics         []byte           `json:"metrics"`
+	ID               string           `json:"id"`
+	HostID           string           `json:"host_id"`
+	CollectedAt      pgtype.Timestamp `json:"collected_at"`
+	ReceivedAt       pgtype.Timestamp `json:"received_at"`
+	SchemaVersion    int32            `json:"schema_version"`
+	SaltID           *string          `json:"salt_id"`
+	CoverageOk       int32            `json:"coverage_ok"`
+	CoverageTotal    int32            `json:"coverage_total"`
+	RiskScore        *int32           `json:"risk_score"`
+	Posture          string           `json:"posture"`
+	Factors          []byte           `json:"factors"`
+	CollectorStatus  []byte           `json:"collector_status"`
+	Metrics          []byte           `json:"metrics"`
+	CollectorReasons []byte           `json:"collector_reasons"`
 }
 
 type HostSecuritySalt struct {
@@ -728,6 +737,22 @@ type ScheduledReportRun struct {
 	ErrorMessage      *string          `json:"error_message"`
 	SummaryHash       *string          `json:"summary_hash"`
 	CreatedAt         pgtype.Timestamp `json:"created_at"`
+}
+
+type SecurityIncident struct {
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind"`
+	Indicator  string           `json:"indicator"`
+	HostIds    []string         `json:"host_ids"`
+	EventIds   []string         `json:"event_ids"`
+	FirstSeen  pgtype.Timestamp `json:"first_seen"`
+	LastSeen   pgtype.Timestamp `json:"last_seen"`
+	Status     string           `json:"status"`
+	ResolvedAt pgtype.Timestamp `json:"resolved_at"`
+	AiTitle    *string          `json:"ai_title"`
+	AiSummary  *string          `json:"ai_summary"`
+	AiRunID    *string          `json:"ai_run_id"`
+	CreatedAt  pgtype.Timestamp `json:"created_at"`
 }
 
 type Setting struct {

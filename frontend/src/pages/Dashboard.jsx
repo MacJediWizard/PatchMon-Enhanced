@@ -80,6 +80,7 @@ import {
 	PatchRunStatusBoxes,
 	PatchRunsByType,
 } from "../components/patching/widgets";
+import SecurityPostureCard from "../components/security/SecurityPostureCard";
 import { useAuth } from "../contexts/AuthContext";
 import { useTheme } from "../contexts/ThemeContext";
 import { useToast } from "../contexts/ToastContext";
@@ -813,6 +814,9 @@ const Dashboard = () => {
 				return false;
 			}
 		}
+		if (cardId === "securityPosture" && permissions?.can_view_hosts !== true) {
+			return false;
+		}
 
 		return card.enabled;
 	};
@@ -847,6 +851,7 @@ const Dashboard = () => {
 				...COMPLIANCE_WIDGET_CARD_IDS,
 				...PATCHING_WIDGET_CARD_IDS,
 				...ALERTING_WIDGET_CARD_IDS,
+				"securityPosture",
 			].includes(cardId)
 		) {
 			return "charts";
@@ -1516,6 +1521,9 @@ const Dashboard = () => {
 
 			case "deliveryByDestination":
 				return <DeliveryByDestination />;
+
+			case "securityPosture":
+				return <SecurityPostureCard />;
 
 			case "packageTrends":
 				return (

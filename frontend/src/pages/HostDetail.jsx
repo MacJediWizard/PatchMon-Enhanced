@@ -61,6 +61,7 @@ import { PatchRunStatusBadge } from "../components/PatchRunStatusBadge";
 import PatchWizard from "../components/PatchWizard";
 import RdpViewer from "../components/RdpViewer";
 import SshTerminal from "../components/SshTerminal";
+import SecurityTab from "../components/security/SecurityTab";
 import TierBadge from "../components/TierBadge";
 import UpgradeRequiredContent from "../components/UpgradeRequiredContent";
 import ModalPortal from "../components/ui/ModalPortal";
@@ -3175,6 +3176,17 @@ const HostDetail = () => {
 								)}
 							</button>
 						)}
+						<button
+							type="button"
+							onClick={() => handleTabChange("security")}
+							className={`px-4 py-2 text-sm font-medium ${
+								activeTab === "security"
+									? "text-primary-600 dark:text-primary-400 border-b-2 border-primary-500"
+									: "text-secondary-500 dark:text-white hover:text-secondary-700 dark:hover:text-primary-400"
+							}`}
+						>
+							Security
+						</button>
 						{remoteAccessTabs.terminal && (
 							<button
 								type="button"
@@ -3959,6 +3971,9 @@ const HostDetail = () => {
 
 						{/* Agent Activity (merged Package Reports + Agent Queue) */}
 						{activeTab === "activity" && <AgentActivityTab hostId={hostId} />}
+						{activeTab === "security" && (
+							<SecurityTab hostId={hostId} canManage={canManageHosts()} />
+						)}
 
 						{/* Terminal - Always mounted and open to preserve connection, hidden when not active.
 						    Gated by the ssh_terminal module (Max tier). When the module

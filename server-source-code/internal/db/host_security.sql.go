@@ -11,6 +11,41 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const clearHostSecurityAcceptedHash = `-- name: ClearHostSecurityAcceptedHash :exec
+UPDATE host_security_state SET accepted_hashes = accepted_hashes - $2::TEXT
+WHERE host_id = $1
+`
+
+type ClearHostSecurityAcceptedHashParams struct {
+	HostID    string `json:"host_id"`
+	Collector string `json:"collector"`
+}
+
+// Forgets a check's accepted hash, so the agent sends that check's full data
+// again and every member is checked against the baseline.
+func (q *Queries) ClearHostSecurityAcceptedHash(ctx context.Context, arg ClearHostSecurityAcceptedHashParams) error {
+	_, err := q.db.Exec(ctx, clearHostSecurityAcceptedHash, arg.HostID, arg.Collector)
+	return err
+}
+
+const countHostsBySecurityEnabled = `-- name: CountHostsBySecurityEnabled :one
+SELECT COUNT(*)::INTEGER AS total,
+       COUNT(*) FILTER (WHERE security_enabled)::INTEGER AS enabled
+FROM hosts
+`
+
+type CountHostsBySecurityEnabledRow struct {
+	Total   int32 `json:"total"`
+	Enabled int32 `json:"enabled"`
+}
+
+func (q *Queries) CountHostsBySecurityEnabled(ctx context.Context) (CountHostsBySecurityEnabledRow, error) {
+	row := q.db.QueryRow(ctx, countHostsBySecurityEnabled)
+	var i CountHostsBySecurityEnabledRow
+	err := row.Scan(&i.Total, &i.Enabled)
+	return i, err
+}
+
 const deleteHostSecurityBaselineKey = `-- name: DeleteHostSecurityBaselineKey :execrows
 DELETE FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2 AND key = $3
 `
@@ -41,6 +76,18 @@ type DeleteHostSecurityBaselineKeysByKindParams struct {
 func (q *Queries) DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg DeleteHostSecurityBaselineKeysByKindParams) error {
 	_, err := q.db.Exec(ctx, deleteHostSecurityBaselineKeysByKind, arg.HostID, arg.Kind)
 	return err
+}
+
+const deleteOldHostSecurityAttackIPs = `-- name: DeleteOldHostSecurityAttackIPs :execrows
+DELETE FROM host_security_attack_ips WHERE last_seen < $1
+`
+
+func (q *Queries) DeleteOldHostSecurityAttackIPs(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldHostSecurityAttackIPs, lastSeen)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteOldHostSecurityHourly = `-- name: DeleteOldHostSecurityHourly :execrows
@@ -88,6 +135,18 @@ func (q *Queries) DeleteOldResolvedHostSecurityEvents(ctx context.Context, resol
 	return result.RowsAffected(), nil
 }
 
+const deleteOldResolvedSecurityIncidents = `-- name: DeleteOldResolvedSecurityIncidents :execrows
+DELETE FROM security_incidents WHERE status = 'resolved' AND resolved_at < $1
+`
+
+func (q *Queries) DeleteOldResolvedSecurityIncidents(ctx context.Context, resolvedAt pgtype.Timestamp) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldResolvedSecurityIncidents, resolvedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteStaleLearnedHostSecurityBaselineKeys = `-- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
 DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1
 `
@@ -98,6 +157,35 @@ func (q *Queries) DeleteStaleLearnedHostSecurityBaselineKeys(ctx context.Context
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getHostSecurityEvent = `-- name: GetHostSecurityEvent :one
+SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
+FROM host_security_events
+WHERE id = $1 AND host_id = $2
+`
+
+type GetHostSecurityEventParams struct {
+	ID     string `json:"id"`
+	HostID string `json:"host_id"`
+}
+
+func (q *Queries) GetHostSecurityEvent(ctx context.Context, arg GetHostSecurityEventParams) (HostSecurityEvent, error) {
+	row := q.db.QueryRow(ctx, getHostSecurityEvent, arg.ID, arg.HostID)
+	var i HostSecurityEvent
+	err := row.Scan(
+		&i.ID,
+		&i.HostID,
+		&i.Type,
+		&i.Severity,
+		&i.ConditionKey,
+		&i.Evidence,
+		&i.FirstSeen,
+		&i.LastSeen,
+		&i.Count,
+		&i.ResolvedAt,
+	)
+	return i, err
 }
 
 const getHostSecurityEventsByIDs = `-- name: GetHostSecurityEventsByIDs :many
@@ -221,7 +309,7 @@ func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID stri
 
 const getLatestHostSecurityReport = `-- name: GetLatestHostSecurityReport :one
 SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
-       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics, collector_reasons
 FROM host_security_reports
 WHERE host_id = $1
 ORDER BY collected_at DESC
@@ -245,6 +333,36 @@ func (q *Queries) GetLatestHostSecurityReport(ctx context.Context, hostID string
 		&i.Factors,
 		&i.CollectorStatus,
 		&i.Metrics,
+		&i.CollectorReasons,
+	)
+	return i, err
+}
+
+const getOpenHostSecurityEventByKey = `-- name: GetOpenHostSecurityEventByKey :one
+SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
+FROM host_security_events
+WHERE host_id = $1 AND condition_key = $2 AND resolved_at IS NULL
+`
+
+type GetOpenHostSecurityEventByKeyParams struct {
+	HostID       string `json:"host_id"`
+	ConditionKey string `json:"condition_key"`
+}
+
+func (q *Queries) GetOpenHostSecurityEventByKey(ctx context.Context, arg GetOpenHostSecurityEventByKeyParams) (HostSecurityEvent, error) {
+	row := q.db.QueryRow(ctx, getOpenHostSecurityEventByKey, arg.HostID, arg.ConditionKey)
+	var i HostSecurityEvent
+	err := row.Scan(
+		&i.ID,
+		&i.HostID,
+		&i.Type,
+		&i.Severity,
+		&i.ConditionKey,
+		&i.Evidence,
+		&i.FirstSeen,
+		&i.LastSeen,
+		&i.Count,
+		&i.ResolvedAt,
 	)
 	return i, err
 }
@@ -252,23 +370,24 @@ func (q *Queries) GetLatestHostSecurityReport(ctx context.Context, hostID string
 const insertHostSecurityReport = `-- name: InsertHostSecurityReport :exec
 INSERT INTO host_security_reports (
     id, host_id, collected_at, received_at, schema_version, salt_id,
-    coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
-) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics, collector_reasons
+) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 `
 
 type InsertHostSecurityReportParams struct {
-	ID              string           `json:"id"`
-	HostID          string           `json:"host_id"`
-	CollectedAt     pgtype.Timestamp `json:"collected_at"`
-	SchemaVersion   int32            `json:"schema_version"`
-	SaltID          *string          `json:"salt_id"`
-	CoverageOk      int32            `json:"coverage_ok"`
-	CoverageTotal   int32            `json:"coverage_total"`
-	RiskScore       *int32           `json:"risk_score"`
-	Posture         string           `json:"posture"`
-	Factors         []byte           `json:"factors"`
-	CollectorStatus []byte           `json:"collector_status"`
-	Metrics         []byte           `json:"metrics"`
+	ID               string           `json:"id"`
+	HostID           string           `json:"host_id"`
+	CollectedAt      pgtype.Timestamp `json:"collected_at"`
+	SchemaVersion    int32            `json:"schema_version"`
+	SaltID           *string          `json:"salt_id"`
+	CoverageOk       int32            `json:"coverage_ok"`
+	CoverageTotal    int32            `json:"coverage_total"`
+	RiskScore        *int32           `json:"risk_score"`
+	Posture          string           `json:"posture"`
+	Factors          []byte           `json:"factors"`
+	CollectorStatus  []byte           `json:"collector_status"`
+	Metrics          []byte           `json:"metrics"`
+	CollectorReasons []byte           `json:"collector_reasons"`
 }
 
 func (q *Queries) InsertHostSecurityReport(ctx context.Context, arg InsertHostSecurityReportParams) error {
@@ -285,6 +404,7 @@ func (q *Queries) InsertHostSecurityReport(ctx context.Context, arg InsertHostSe
 		arg.Factors,
 		arg.CollectorStatus,
 		arg.Metrics,
+		arg.CollectorReasons,
 	)
 	return err
 }
@@ -314,21 +434,250 @@ func (q *Queries) InsertHostSecuritySaltIfMissing(ctx context.Context, arg Inser
 	return i, err
 }
 
-const listFleetSecurityHourly = `-- name: ListFleetSecurityHourly :many
-SELECT hour,
+const listFleetAttackerIPsAmong = `-- name: ListFleetAttackerIPsAmong :many
+SELECT a.ip FROM host_security_attack_ips a
+JOIN hosts h ON h.id = a.host_id
+WHERE a.ip = ANY($1::TEXT[]) AND a.last_seen >= $2::TIMESTAMP AND h.security_enabled
+GROUP BY a.ip
+HAVING count(*) >= $3::INT
+ORDER BY a.ip
+`
+
+type ListFleetAttackerIPsAmongParams struct {
+	Ips      []string         `json:"ips"`
+	Since    pgtype.Timestamp `json:"since"`
+	MinHosts int32            `json:"min_hosts"`
+}
+
+// Which of the given addresses failed logins on at least min_hosts watched
+// hosts since the given time. Counts hosts the same way as ListFleetAttackers.
+func (q *Queries) ListFleetAttackerIPsAmong(ctx context.Context, arg ListFleetAttackerIPsAmongParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listFleetAttackerIPsAmong, arg.Ips, arg.Since, arg.MinHosts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var ip string
+		if err := rows.Scan(&ip); err != nil {
+			return nil, err
+		}
+		items = append(items, ip)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFleetAttackers = `-- name: ListFleetAttackers :many
+SELECT a.ip,
+       array_agg(a.host_id ORDER BY a.host_id)::TEXT[] AS host_ids,
+       array_agg(COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id) ORDER BY a.host_id)::TEXT[] AS host_names,
+       sum(a.failures)::BIGINT AS failures,
+       min(a.first_seen)::TIMESTAMP AS first_seen,
+       max(a.last_seen)::TIMESTAMP AS last_seen
+FROM host_security_attack_ips a
+JOIN hosts h ON h.id = a.host_id
+WHERE a.last_seen >= $1::TIMESTAMP AND h.security_enabled
+GROUP BY a.ip
+HAVING count(*) >= $2::INT
+ORDER BY count(*) DESC, max(a.last_seen) DESC, a.ip
+LIMIT $3::INT
+`
+
+type ListFleetAttackersParams struct {
+	Since    pgtype.Timestamp `json:"since"`
+	MinHosts int32            `json:"min_hosts"`
+	RowLimit int32            `json:"row_limit"`
+}
+
+type ListFleetAttackersRow struct {
+	Ip        string           `json:"ip"`
+	HostIds   []string         `json:"host_ids"`
+	HostNames []string         `json:"host_names"`
+	Failures  int64            `json:"failures"`
+	FirstSeen pgtype.Timestamp `json:"first_seen"`
+	LastSeen  pgtype.Timestamp `json:"last_seen"`
+}
+
+// Addresses that failed logins on at least min_hosts watched hosts since the
+// given time, most hosts first. host_names line up with host_ids.
+func (q *Queries) ListFleetAttackers(ctx context.Context, arg ListFleetAttackersParams) ([]ListFleetAttackersRow, error) {
+	rows, err := q.db.Query(ctx, listFleetAttackers, arg.Since, arg.MinHosts, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFleetAttackersRow
+	for rows.Next() {
+		var i ListFleetAttackersRow
+		if err := rows.Scan(
+			&i.Ip,
+			&i.HostIds,
+			&i.HostNames,
+			&i.Failures,
+			&i.FirstSeen,
+			&i.LastSeen,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFleetOpenSecurityEvents = `-- name: ListFleetOpenSecurityEvents :many
+SELECT e.id, e.host_id, e.type, e.severity, e.evidence, e.first_seen, e.last_seen, e.count,
+       h.friendly_name, h.hostname
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled
+ORDER BY CASE e.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, e.last_seen DESC, e.id
+LIMIT $1
+`
+
+type ListFleetOpenSecurityEventsRow struct {
+	ID           string           `json:"id"`
+	HostID       string           `json:"host_id"`
+	Type         string           `json:"type"`
+	Severity     string           `json:"severity"`
+	Evidence     []byte           `json:"evidence"`
+	FirstSeen    pgtype.Timestamp `json:"first_seen"`
+	LastSeen     pgtype.Timestamp `json:"last_seen"`
+	Count        int32            `json:"count"`
+	FriendlyName string           `json:"friendly_name"`
+	Hostname     *string          `json:"hostname"`
+}
+
+// The newest open events across hosts whose watchdog is on, worst first.
+func (q *Queries) ListFleetOpenSecurityEvents(ctx context.Context, limit int32) ([]ListFleetOpenSecurityEventsRow, error) {
+	rows, err := q.db.Query(ctx, listFleetOpenSecurityEvents, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFleetOpenSecurityEventsRow
+	for rows.Next() {
+		var i ListFleetOpenSecurityEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.HostID,
+			&i.Type,
+			&i.Severity,
+			&i.Evidence,
+			&i.FirstSeen,
+			&i.LastSeen,
+			&i.Count,
+			&i.FriendlyName,
+			&i.Hostname,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFleetSecurityHosts = `-- name: ListFleetSecurityHosts :many
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors,
+       s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture,
+       COALESCE(r.coverage_ok, 0)::INTEGER AS coverage_ok, COALESCE(r.coverage_total, 0)::INTEGER AS coverage_total,
+       COALESCE(e.open_events, 0)::INTEGER AS open_events,
+       COALESCE(e.critical_events, 0)::INTEGER AS critical_events
+FROM hosts h
+LEFT JOIN host_security_state s ON s.host_id = h.id
+LEFT JOIN LATERAL (
+    SELECT coverage_ok, coverage_total FROM host_security_reports
+    WHERE host_id = h.id ORDER BY collected_at DESC LIMIT 1
+) r ON true
+LEFT JOIN LATERAL (
+    SELECT COUNT(*) AS open_events, COUNT(*) FILTER (WHERE severity = 'critical') AS critical_events
+    FROM host_security_events WHERE host_id = h.id AND resolved_at IS NULL
+) e ON true
+WHERE h.security_enabled
+ORDER BY s.risk_score DESC NULLS LAST, h.friendly_name, h.id
+`
+
+type ListFleetSecurityHostsRow struct {
+	HostID             string           `json:"host_id"`
+	FriendlyName       string           `json:"friendly_name"`
+	Hostname           *string          `json:"hostname"`
+	SecurityCollectors []byte           `json:"security_collectors"`
+	LastReportAt       pgtype.Timestamp `json:"last_report_at"`
+	SampleCount        *int32           `json:"sample_count"`
+	Phase              *string          `json:"phase"`
+	RiskScore          *int32           `json:"risk_score"`
+	Posture            *string          `json:"posture"`
+	CoverageOk         int32            `json:"coverage_ok"`
+	CoverageTotal      int32            `json:"coverage_total"`
+	OpenEvents         int32            `json:"open_events"`
+	CriticalEvents     int32            `json:"critical_events"`
+}
+
+// Every host with the watchdog on: its state (NULL until the first report),
+// the latest report's coverage and its open event counts.
+func (q *Queries) ListFleetSecurityHosts(ctx context.Context) ([]ListFleetSecurityHostsRow, error) {
+	rows, err := q.db.Query(ctx, listFleetSecurityHosts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFleetSecurityHostsRow
+	for rows.Next() {
+		var i ListFleetSecurityHostsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.SecurityCollectors,
+			&i.LastReportAt,
+			&i.SampleCount,
+			&i.Phase,
+			&i.RiskScore,
+			&i.Posture,
+			&i.CoverageOk,
+			&i.CoverageTotal,
+			&i.OpenEvents,
+			&i.CriticalEvents,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFleetSecurityTrend = `-- name: ListFleetSecurityTrend :many
+SELECT date_trunc($1::TEXT, hour)::TIMESTAMP AS bucket_start,
        MAX(max_risk)::INTEGER AS max_risk,
-       (SUM(risk_sum)::DOUBLE PRECISION / NULLIF(SUM(reports), 0))::DOUBLE PRECISION AS avg_risk,
+       COALESCE(SUM(risk_sum)::DOUBLE PRECISION / NULLIF(SUM(reports), 0), 0)::DOUBLE PRECISION AS avg_risk,
        SUM(auth_failures)::INTEGER AS auth_failures,
        SUM(events)::INTEGER AS events,
        COUNT(DISTINCT host_id)::INTEGER AS hosts
 FROM host_security_hourly
-WHERE hour >= $1
-GROUP BY hour
-ORDER BY hour
+WHERE hour >= $2::TIMESTAMP
+GROUP BY 1
+ORDER BY 1
 `
 
-type ListFleetSecurityHourlyRow struct {
-	Hour         pgtype.Timestamp `json:"hour"`
+type ListFleetSecurityTrendParams struct {
+	Bucket string           `json:"bucket"`
+	Since  pgtype.Timestamp `json:"since"`
+}
+
+type ListFleetSecurityTrendRow struct {
+	BucketStart  pgtype.Timestamp `json:"bucket_start"`
 	MaxRisk      int32            `json:"max_risk"`
 	AvgRisk      float64          `json:"avg_risk"`
 	AuthFailures int32            `json:"auth_failures"`
@@ -336,17 +685,18 @@ type ListFleetSecurityHourlyRow struct {
 	Hosts        int32            `json:"hosts"`
 }
 
-func (q *Queries) ListFleetSecurityHourly(ctx context.Context, hour pgtype.Timestamp) ([]ListFleetSecurityHourlyRow, error) {
-	rows, err := q.db.Query(ctx, listFleetSecurityHourly, hour)
+// Risk and activity across every host, in hour or day buckets.
+func (q *Queries) ListFleetSecurityTrend(ctx context.Context, arg ListFleetSecurityTrendParams) ([]ListFleetSecurityTrendRow, error) {
+	rows, err := q.db.Query(ctx, listFleetSecurityTrend, arg.Bucket, arg.Since)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListFleetSecurityHourlyRow
+	var items []ListFleetSecurityTrendRow
 	for rows.Next() {
-		var i ListFleetSecurityHourlyRow
+		var i ListFleetSecurityTrendRow
 		if err := rows.Scan(
-			&i.Hour,
+			&i.BucketStart,
 			&i.MaxRisk,
 			&i.AvgRisk,
 			&i.AuthFailures,
@@ -606,7 +956,7 @@ func (q *Queries) ListHostSecurityMonitorRows(ctx context.Context) ([]ListHostSe
 
 const listHostSecurityReports = `-- name: ListHostSecurityReports :many
 SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
-       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
+       coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics, collector_reasons
 FROM host_security_reports
 WHERE host_id = $1
 ORDER BY collected_at DESC
@@ -641,6 +991,7 @@ func (q *Queries) ListHostSecurityReports(ctx context.Context, arg ListHostSecur
 			&i.Factors,
 			&i.CollectorStatus,
 			&i.Metrics,
+			&i.CollectorReasons,
 		); err != nil {
 			return nil, err
 		}
@@ -823,6 +1174,130 @@ func (q *Queries) ListOpenHostSecurityEventsForAlerts(ctx context.Context, types
 	return items, nil
 }
 
+const listOpenSecurityEventsSince = `-- name: ListOpenSecurityEventsSince :many
+SELECT e.id, e.host_id, e.type, e.condition_key, e.evidence, e.first_seen, e.last_seen
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled
+  AND e.last_seen >= $1::TIMESTAMP AND e.type = ANY($2::TEXT[])
+ORDER BY e.id
+`
+
+type ListOpenSecurityEventsSinceParams struct {
+	Since pgtype.Timestamp `json:"since"`
+	Types []string         `json:"types"`
+}
+
+type ListOpenSecurityEventsSinceRow struct {
+	ID           string           `json:"id"`
+	HostID       string           `json:"host_id"`
+	Type         string           `json:"type"`
+	ConditionKey string           `json:"condition_key"`
+	Evidence     []byte           `json:"evidence"`
+	FirstSeen    pgtype.Timestamp `json:"first_seen"`
+	LastSeen     pgtype.Timestamp `json:"last_seen"`
+}
+
+// Open events seen since the given time on hosts whose watchdog is on, for
+// grouping into incidents.
+func (q *Queries) ListOpenSecurityEventsSince(ctx context.Context, arg ListOpenSecurityEventsSinceParams) ([]ListOpenSecurityEventsSinceRow, error) {
+	rows, err := q.db.Query(ctx, listOpenSecurityEventsSince, arg.Since, arg.Types)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenSecurityEventsSinceRow
+	for rows.Next() {
+		var i ListOpenSecurityEventsSinceRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.HostID,
+			&i.Type,
+			&i.ConditionKey,
+			&i.Evidence,
+			&i.FirstSeen,
+			&i.LastSeen,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSecurityIncidents = `-- name: ListSecurityIncidents :many
+SELECT i.id, i.kind, i.indicator, i.host_ids, i.event_ids, i.first_seen, i.last_seen, i.status, i.resolved_at,
+       i.ai_title, i.ai_summary,
+       ARRAY(
+           SELECT COALESCE(NULLIF(h.friendly_name, ''), h.hostname, u.id)
+           FROM unnest(i.host_ids) WITH ORDINALITY AS u(id, n)
+           LEFT JOIN hosts h ON h.id = u.id
+           ORDER BY u.n
+       )::TEXT[] AS host_names
+FROM security_incidents i
+WHERE i.status = 'open' OR i.resolved_at >= $1::TIMESTAMP
+ORDER BY (i.status = 'open') DESC, i.last_seen DESC, i.id
+LIMIT $2::INT
+`
+
+type ListSecurityIncidentsParams struct {
+	ResolvedSince pgtype.Timestamp `json:"resolved_since"`
+	RowLimit      int32            `json:"row_limit"`
+}
+
+type ListSecurityIncidentsRow struct {
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind"`
+	Indicator  string           `json:"indicator"`
+	HostIds    []string         `json:"host_ids"`
+	EventIds   []string         `json:"event_ids"`
+	FirstSeen  pgtype.Timestamp `json:"first_seen"`
+	LastSeen   pgtype.Timestamp `json:"last_seen"`
+	Status     string           `json:"status"`
+	ResolvedAt pgtype.Timestamp `json:"resolved_at"`
+	AiTitle    *string          `json:"ai_title"`
+	AiSummary  *string          `json:"ai_summary"`
+	HostNames  []string         `json:"host_names"`
+}
+
+// Open incidents, then those resolved since the given time, newest first.
+// host_names line up with host_ids; a deleted host shows its id.
+func (q *Queries) ListSecurityIncidents(ctx context.Context, arg ListSecurityIncidentsParams) ([]ListSecurityIncidentsRow, error) {
+	rows, err := q.db.Query(ctx, listSecurityIncidents, arg.ResolvedSince, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSecurityIncidentsRow
+	for rows.Next() {
+		var i ListSecurityIncidentsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Indicator,
+			&i.HostIds,
+			&i.EventIds,
+			&i.FirstSeen,
+			&i.LastSeen,
+			&i.Status,
+			&i.ResolvedAt,
+			&i.AiTitle,
+			&i.AiSummary,
+			&i.HostNames,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockHostForSecurityIngest = `-- name: LockHostForSecurityIngest :one
 SELECT id FROM hosts WHERE id = $1 FOR UPDATE
 `
@@ -895,10 +1370,29 @@ func (q *Queries) ResolveQuietHostSecurityEvents(ctx context.Context, arg Resolv
 	return result.RowsAffected(), nil
 }
 
+const resolveQuietSecurityIncidents = `-- name: ResolveQuietSecurityIncidents :execrows
+UPDATE security_incidents SET status = 'resolved', resolved_at = $1::TIMESTAMP
+WHERE status = 'open' AND last_seen < $2::TIMESTAMP
+`
+
+type ResolveQuietSecurityIncidentsParams struct {
+	Now    pgtype.Timestamp `json:"now"`
+	Before pgtype.Timestamp `json:"before"`
+}
+
+func (q *Queries) ResolveQuietSecurityIncidents(ctx context.Context, arg ResolveQuietSecurityIncidentsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resolveQuietSecurityIncidents, arg.Now, arg.Before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setHostSecurityBaselineKeySource = `-- name: SetHostSecurityBaselineKeySource :exec
 INSERT INTO host_security_baseline_keys (host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id)
 VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $5)
 ON CONFLICT (host_id, kind, key) DO UPDATE SET source = EXCLUDED.source, accepted_by_user_id = EXCLUDED.accepted_by_user_id
+WHERE host_security_baseline_keys.source <> 'pinned' OR EXCLUDED.source = 'pinned'
 `
 
 type SetHostSecurityBaselineKeySourceParams struct {
@@ -909,6 +1403,7 @@ type SetHostSecurityBaselineKeySourceParams struct {
 	AcceptedByUserID *string `json:"accepted_by_user_id"`
 }
 
+// Accepting never downgrades a pinned key.
 func (q *Queries) SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error {
 	_, err := q.db.Exec(ctx, setHostSecurityBaselineKeySource,
 		arg.HostID,
@@ -939,6 +1434,66 @@ func (q *Queries) TouchHostSecurityBaselineKey(ctx context.Context, arg TouchHos
 	return err
 }
 
+const touchOpenSecurityIncident = `-- name: TouchOpenSecurityIncident :execrows
+UPDATE security_incidents SET
+    host_ids = ARRAY(SELECT DISTINCT x FROM unnest(host_ids || $3::TEXT[]) AS u(x) ORDER BY x),
+    event_ids = ARRAY(SELECT DISTINCT x FROM unnest(event_ids || $4::TEXT[]) AS u(x) ORDER BY x),
+    last_seen = GREATEST(last_seen, $5::TIMESTAMP)
+WHERE status = 'open' AND kind = $1 AND indicator = $2
+`
+
+type TouchOpenSecurityIncidentParams struct {
+	Kind      string           `json:"kind"`
+	Indicator string           `json:"indicator"`
+	HostIds   []string         `json:"host_ids"`
+	EventIds  []string         `json:"event_ids"`
+	LastSeen  pgtype.Timestamp `json:"last_seen"`
+}
+
+// Keeps an open incident alive while one of its hosts still shows the
+// indicator, without opening a new one.
+func (q *Queries) TouchOpenSecurityIncident(ctx context.Context, arg TouchOpenSecurityIncidentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, touchOpenSecurityIncident,
+		arg.Kind,
+		arg.Indicator,
+		arg.HostIds,
+		arg.EventIds,
+		arg.LastSeen,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateHostSecurityBaselineKeySource = `-- name: UpdateHostSecurityBaselineKeySource :execrows
+UPDATE host_security_baseline_keys SET source = $4, accepted_by_user_id = $5
+WHERE host_id = $1 AND kind = $2 AND key = $3
+`
+
+type UpdateHostSecurityBaselineKeySourceParams struct {
+	HostID           string  `json:"host_id"`
+	Kind             string  `json:"kind"`
+	Key              string  `json:"key"`
+	Source           string  `json:"source"`
+	AcceptedByUserID *string `json:"accepted_by_user_id"`
+}
+
+// Pin or unpin a key that is already known; never creates one.
+func (q *Queries) UpdateHostSecurityBaselineKeySource(ctx context.Context, arg UpdateHostSecurityBaselineKeySourceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateHostSecurityBaselineKeySource,
+		arg.HostID,
+		arg.Kind,
+		arg.Key,
+		arg.Source,
+		arg.AcceptedByUserID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateHostSecuritySettings = `-- name: UpdateHostSecuritySettings :exec
 UPDATE hosts SET security_enabled = $2, security_collectors = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1
 `
@@ -951,6 +1506,39 @@ type UpdateHostSecuritySettingsParams struct {
 
 func (q *Queries) UpdateHostSecuritySettings(ctx context.Context, arg UpdateHostSecuritySettingsParams) error {
 	_, err := q.db.Exec(ctx, updateHostSecuritySettings, arg.ID, arg.SecurityEnabled, arg.SecurityCollectors)
+	return err
+}
+
+const upsertHostSecurityAttackIP = `-- name: UpsertHostSecurityAttackIP :exec
+INSERT INTO host_security_attack_ips (ip, host_id, first_seen, last_seen, failures)
+VALUES ($1, $2, $3::TIMESTAMP, $3::TIMESTAMP, $4::BIGINT)
+ON CONFLICT (ip, host_id) DO UPDATE SET
+    first_seen = CASE WHEN host_security_attack_ips.last_seen < $5::TIMESTAMP
+        THEN EXCLUDED.first_seen ELSE host_security_attack_ips.first_seen END,
+    failures = CASE WHEN host_security_attack_ips.last_seen < $5::TIMESTAMP
+        THEN EXCLUDED.failures ELSE host_security_attack_ips.failures + EXCLUDED.failures END,
+    last_seen = GREATEST(host_security_attack_ips.last_seen, EXCLUDED.last_seen)
+`
+
+type UpsertHostSecurityAttackIPParams struct {
+	Ip            string           `json:"ip"`
+	HostID        string           `json:"host_id"`
+	Seen          pgtype.Timestamp `json:"seen"`
+	Failures      int64            `json:"failures"`
+	RestartBefore pgtype.Timestamp `json:"restart_before"`
+}
+
+// Records failed logins from one address on one host. A row last seen before
+// restart_before starts counting again, so first_seen and failures describe
+// the current wave of attempts, not every attempt in the last 30 days.
+func (q *Queries) UpsertHostSecurityAttackIP(ctx context.Context, arg UpsertHostSecurityAttackIPParams) error {
+	_, err := q.db.Exec(ctx, upsertHostSecurityAttackIP,
+		arg.Ip,
+		arg.HostID,
+		arg.Seen,
+		arg.Failures,
+		arg.RestartBefore,
+	)
 	return err
 }
 
@@ -1134,4 +1722,47 @@ func (q *Queries) UpsertHostSecurityState(ctx context.Context, arg UpsertHostSec
 		arg.LastFactors,
 	)
 	return err
+}
+
+const upsertSecurityIncident = `-- name: UpsertSecurityIncident :one
+INSERT INTO security_incidents (id, kind, indicator, host_ids, event_ids, first_seen, last_seen)
+VALUES ($1, $2, $3, $4::TEXT[], $5::TEXT[], $6::TIMESTAMP, $7::TIMESTAMP)
+ON CONFLICT (kind, indicator) WHERE status = 'open' DO UPDATE SET
+    host_ids = ARRAY(SELECT DISTINCT x FROM unnest(security_incidents.host_ids || EXCLUDED.host_ids) AS u(x) ORDER BY x),
+    event_ids = ARRAY(SELECT DISTINCT x FROM unnest(security_incidents.event_ids || EXCLUDED.event_ids) AS u(x) ORDER BY x),
+    first_seen = LEAST(security_incidents.first_seen, EXCLUDED.first_seen),
+    last_seen = GREATEST(security_incidents.last_seen, EXCLUDED.last_seen)
+RETURNING id, (xmax = 0)::BOOLEAN AS inserted
+`
+
+type UpsertSecurityIncidentParams struct {
+	ID        string           `json:"id"`
+	Kind      string           `json:"kind"`
+	Indicator string           `json:"indicator"`
+	HostIds   []string         `json:"host_ids"`
+	EventIds  []string         `json:"event_ids"`
+	FirstSeen pgtype.Timestamp `json:"first_seen"`
+	LastSeen  pgtype.Timestamp `json:"last_seen"`
+}
+
+type UpsertSecurityIncidentRow struct {
+	ID       string `json:"id"`
+	Inserted bool   `json:"inserted"`
+}
+
+// Opens an incident, or adds hosts and events to the open one with the same
+// kind and indicator.
+func (q *Queries) UpsertSecurityIncident(ctx context.Context, arg UpsertSecurityIncidentParams) (UpsertSecurityIncidentRow, error) {
+	row := q.db.QueryRow(ctx, upsertSecurityIncident,
+		arg.ID,
+		arg.Kind,
+		arg.Indicator,
+		arg.HostIds,
+		arg.EventIds,
+		arg.FirstSeen,
+		arg.LastSeen,
+	)
+	var i UpsertSecurityIncidentRow
+	err := row.Scan(&i.ID, &i.Inserted)
+	return i, err
 }

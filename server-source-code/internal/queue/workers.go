@@ -281,6 +281,13 @@ func NewSecurityMonitorHandler(defaultDB *database.DB, poolCache *hostctx.PoolCa
 func (h *SecurityMonitorHandler) ProcessTask(ctx context.Context, _ *asynq.Task) error {
 	var created int
 	forEachDB(ctx, h.defaultDB, h.poolCache, func(ctx context.Context, d *database.DB, tenantHost string) {
+		// Group events shared across hosts into incidents first, so the
+		// incident alert below sees this run's incidents.
+		if res, err := store.CorrelateSecurityIncidents(ctx, d.Queries, time.Now()); err != nil {
+			h.log.Warn("security correlation failed", "tenant_host", tenantHost, "error", err)
+		} else if res.Opened+res.Resolved > 0 {
+			h.log.Info("security incidents updated", "tenant_host", tenantHost, "opened", res.Opened, "updated", res.Updated, "resolved", res.Resolved)
+		}
 		n, err := alerts.ProcessSecurityMonitor(ctx, d, tenantHost, h.emit, h.log)
 		if err != nil {
 			h.log.Warn("security monitor failed", "tenant_host", tenantHost, "error", err)
@@ -798,6 +805,9 @@ const (
 	securityEventRetention      = 30 * 24 * time.Hour
 	securityHourlyRetention     = 400 * 24 * time.Hour
 	securityLearnedKeyRetention = 90 * 24 * time.Hour
+	// Addresses that failed logins (raw IPs) and closed incidents.
+	securityAttackIPRetention = 30 * 24 * time.Hour
+	securityIncidentRetention = 30 * 24 * time.Hour
 )
 
 func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (int64, error) {
@@ -826,6 +836,12 @@ func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (in
 		},
 		func() (int64, error) {
 			return d.Queries.DeleteStaleLearnedHostSecurityBaselineKeys(ctx, pgtime.From(now.Add(-securityLearnedKeyRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteOldHostSecurityAttackIPs(ctx, pgtime.From(now.Add(-securityAttackIPRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteOldResolvedSecurityIncidents(ctx, pgtime.From(now.Add(-securityIncidentRetention)))
 		},
 	} {
 		n, err := del()

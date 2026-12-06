@@ -1,6 +1,7 @@
 package notifications
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
@@ -61,13 +62,15 @@ func TestScopePackagesToHostGroup_NoMatchDropsPackage(t *testing.T) {
 	}
 }
 
-func TestAlertHostID(t *testing.T) {
+func TestAlertHostIDs(t *testing.T) {
 	cases := []struct {
 		name     string
 		metadata models.JSON
 		want     string
 	}{
 		{"host-specific alert", models.JSON(`{"host_id":"h1","host_name":"web-01"}`), "h1"},
+		{"alert about several hosts", models.JSON(`{"host_ids":["h1","","h2"]}`), "h1,h2"},
+		{"host_id wins over host_ids", models.JSON(`{"host_id":"h3","host_ids":["h1"]}`), "h3"},
 		{"system-wide alert, no host_id", models.JSON(`{"reason":"smtp down"}`), ""},
 		{"nil metadata", nil, ""},
 		{"empty metadata", models.JSON(``), ""},
@@ -76,11 +79,20 @@ func TestAlertHostID(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			a := store.AlertWithDetails{Alert: models.Alert{Metadata: tc.metadata}}
-			got := alertHostID(a)
-			if got != tc.want {
-				t.Fatalf("alertHostID() = %q, want %q", got, tc.want)
+			if got := strings.Join(alertHostIDs(a), ","); got != tc.want {
+				t.Fatalf("alertHostIDs() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMetadataHostIDsBeforeStorage(t *testing.T) {
+	got := MetadataHostIDs(map[string]interface{}{"host_ids": []string{"a", "", "b"}})
+	if strings.Join(got, ",") != "a,b" {
+		t.Fatalf("MetadataHostIDs() = %v", got)
+	}
+	if got := MetadataHostIDs(nil); len(got) != 0 {
+		t.Fatalf("nil metadata: %v", got)
 	}
 }
 
@@ -99,6 +111,8 @@ func TestScopeAlertsToHostGroup(t *testing.T) {
 		alert("server-release", "server_update", ""),
 		alert("agent-release", "agent_update", `{}`),
 		alert("login", "user_login_failed", `{"username":"someone"}`),
+		alert("several-hosts", "security_incident", `{"host_ids":["h9","h1"]}`),
+		alert("several-elsewhere", "security_incident", `{"host_ids":["h8","h9"]}`),
 	}
 
 	got := scopeAlertsToHostGroup(alerts, map[string]struct{}{"h1": {}})
@@ -106,7 +120,7 @@ func TestScopeAlertsToHostGroup(t *testing.T) {
 	for _, a := range got {
 		ids = append(ids, a.ID)
 	}
-	want := []string{"in-group", "server-release", "agent-release"}
+	want := []string{"in-group", "server-release", "agent-release", "several-hosts"}
 	if len(ids) != len(want) {
 		t.Fatalf("scopeAlertsToHostGroup() = %v, want %v", ids, want)
 	}
