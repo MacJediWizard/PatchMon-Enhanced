@@ -216,7 +216,9 @@ type Querier interface {
 	DeleteNotificationDestination(ctx context.Context, id string) error
 	DeleteNotificationRoute(ctx context.Context, id string) error
 	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
-	DeleteOldHostSecurityReports(ctx context.Context, receivedAt pgtype.Timestamp) (int64, error)
+	// Batched: reports are the largest security table (one row per host every
+	// five minutes).
+	DeleteOldHostSecurityReports(ctx context.Context, arg DeleteOldHostSecurityReportsParams) (int64, error)
 	DeleteOldResolvedHostSecurityEvents(ctx context.Context, resolvedAt pgtype.Timestamp) (int64, error)
 	// Retention sweep target, deliberately batched. Steady state deletes a day's
 	// worth of rows, but the FIRST sweep after upgrading an existing install has
@@ -548,6 +550,9 @@ type Querier interface {
 	ListHostSecurityBaselines(ctx context.Context, hostID string) ([]HostSecurityBaseline, error)
 	ListHostSecurityEvents(ctx context.Context, arg ListHostSecurityEventsParams) ([]HostSecurityEvent, error)
 	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
+	// One row per host whose watchdog is on and that has reported at least once,
+	// with the latest report's check statuses.
+	ListHostSecurityMonitorRows(ctx context.Context) ([]ListHostSecurityMonitorRowsRow, error)
 	ListHostSecurityReports(ctx context.Context, arg ListHostSecurityReportsParams) ([]HostSecurityReport, error)
 	ListHostSecurityStates(ctx context.Context) ([]ListHostSecurityStatesRow, error)
 	ListHostSecurityUpdatePackageNames(ctx context.Context, hostID string) ([]string, error)
@@ -564,6 +569,8 @@ type Querier interface {
 	ListNotificationRoutes(ctx context.Context) ([]ListNotificationRoutesRow, error)
 	ListNotificationRoutesForEvent(ctx context.Context, dollar_1 string) ([]ListNotificationRoutesForEventRow, error)
 	ListOpenHostSecurityEventKeys(ctx context.Context, hostID string) ([]ListOpenHostSecurityEventKeysRow, error)
+	// Open events on hosts whose watchdog is on, for the security monitor.
+	ListOpenHostSecurityEventsForAlerts(ctx context.Context, types []string) ([]ListOpenHostSecurityEventsForAlertsRow, error)
 	ListOrphanedContainers(ctx context.Context) ([]ListOrphanedContainersRow, error)
 	ListOrphanedImages(ctx context.Context) ([]ListOrphanedImagesRow, error)
 	ListOrphanedPackages(ctx context.Context) ([]ListOrphanedPackagesRow, error)
@@ -638,6 +645,9 @@ type Querier interface {
 	ResetUserTfa(ctx context.Context, id string) (bool, error)
 	ResolveDockerImageIDs(ctx context.Context, arg ResolveDockerImageIDsParams) ([]ResolveDockerImageIDsRow, error)
 	ResolveHostSecurityEvent(ctx context.Context, arg ResolveHostSecurityEventParams) (int64, error)
+	// Closes open events of the given types that no report has repeated for
+	// quiet_s seconds. Only called while a report proves the check still runs.
+	ResolveQuietHostSecurityEvents(ctx context.Context, arg ResolveQuietHostSecurityEventsParams) (int64, error)
 	ResolveWindowsPatchTargets(ctx context.Context, arg ResolveWindowsPatchTargetsParams) ([]ResolveWindowsPatchTargetsRow, error)
 	RevokeAllSessionsForUser(ctx context.Context, userID string) error
 	RevokeAllSessionsForUserExcept(ctx context.Context, arg RevokeAllSessionsForUserExceptParams) error

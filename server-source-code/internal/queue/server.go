@@ -81,6 +81,7 @@ func NewServer(opts asynq.RedisClientOpt, registry *agentregistry.Registry, db *
 			QueuePackageStatsRefresh:         1,
 			QueueSSGUpdateCheck:              1,
 			QueueUpdateThresholdMonitor:      1,
+			QueueSecurityMonitor:             1,
 			QueueCompliance:                  2,
 			QueuePatching:                    2,
 			notifications.QueueNotifications: 2,
@@ -131,6 +132,7 @@ func Mux(opts MuxOpts) *asynq.ServeMux {
 	dbResolver := &hostctx.DBResolver{Default: db}
 	mux.Handle(TypeHostStatusMonitor, wrap(TypeHostStatusMonitor, NewHostStatusMonitorHandler(db, opts.PoolCache, registry, opts.Emit, log)))
 	mux.Handle(TypeUpdateThresholdMonitor, wrap(TypeUpdateThresholdMonitor, NewUpdateThresholdMonitorHandler(db, opts.PoolCache, opts.Emit, log)))
+	mux.Handle(TypeSecurityMonitor, wrap(TypeSecurityMonitor, NewSecurityMonitorHandler(db, opts.PoolCache, opts.Emit, log)))
 	mux.Handle(notifications.TypeNotificationDeliver, wrap(notifications.TypeNotificationDeliver, NewNotificationDeliverHandler(db, opts.PoolCache, opts.Enc, opts.RDB, log)))
 	mux.Handle(TypeScheduledReportsDispatch, wrap(TypeScheduledReportsDispatch, NewScheduledReportsDispatchHandler(db, opts.PoolCache, opts.QueueClient, log)))
 	mux.Handle(TypeScheduledReportRun, wrap(TypeScheduledReportRun, NewScheduledReportRunHandler(db, opts.PoolCache, opts.QueueClient, opts.Enc, log)))
@@ -307,6 +309,17 @@ func NewScheduler(opts asynq.RedisClientOpt, db *database.DB, log *slog.Logger) 
 	updateThresholdTask := asynq.NewTask(TypeUpdateThresholdMonitor, nil)
 	if _, err := scheduler.Register("* * * * *", updateThresholdTask,
 		asynq.Queue(QueueUpdateThresholdMonitor),
+		asynq.Unique(updateThresholdUniqueWindow),
+		asynq.MaxRetry(0),
+		asynq.Retention(updateThresholdRetention)); err != nil {
+		return nil, err
+	}
+
+	// Each security alert type keeps its own check interval (ClaimCheckDue),
+	// so a one-minute tick only decides which of them are due.
+	securityMonitorTask := asynq.NewTask(TypeSecurityMonitor, nil)
+	if _, err := scheduler.Register("* * * * *", securityMonitorTask,
+		asynq.Queue(QueueSecurityMonitor),
 		asynq.Unique(updateThresholdUniqueWindow),
 		asynq.MaxRetry(0),
 		asynq.Retention(updateThresholdRetention)); err != nil {

@@ -262,6 +262,40 @@ func (h *UpdateThresholdMonitorHandler) logCompleted(alertsCreated int64, attrs 
 	h.log.Log(context.Background(), level, "update threshold monitor completed", append([]any{"alerts_created", alertsCreated}, attrs...)...)
 }
 
+// SecurityMonitorHandler handles security-monitor jobs: it turns security
+// watchdog events and host state into alerts for every context.
+type SecurityMonitorHandler struct {
+	defaultDB *database.DB
+	poolCache *hostctx.PoolCache
+	emit      *notifications.Emitter
+	log       *slog.Logger
+}
+
+// NewSecurityMonitorHandler creates a security monitor handler.
+func NewSecurityMonitorHandler(defaultDB *database.DB, poolCache *hostctx.PoolCache, emit *notifications.Emitter, log *slog.Logger) *SecurityMonitorHandler {
+	return &SecurityMonitorHandler{defaultDB: defaultDB, poolCache: poolCache, emit: emit, log: log}
+}
+
+// ProcessTask implements asynq.Handler. A failure in one context is logged
+// and does not stop the others.
+func (h *SecurityMonitorHandler) ProcessTask(ctx context.Context, _ *asynq.Task) error {
+	var created int
+	forEachDB(ctx, h.defaultDB, h.poolCache, func(ctx context.Context, d *database.DB, tenantHost string) {
+		n, err := alerts.ProcessSecurityMonitor(ctx, d, tenantHost, h.emit, h.log)
+		if err != nil {
+			h.log.Warn("security monitor failed", "tenant_host", tenantHost, "error", err)
+			return
+		}
+		created += n
+	})
+	level := slog.LevelDebug
+	if created > 0 {
+		level = slog.LevelInfo
+	}
+	h.log.Log(ctx, level, "security monitor completed", "alerts_created", created)
+	return nil
+}
+
 // SessionCleanupHandler handles session-cleanup jobs.
 type SessionCleanupHandler struct {
 	defaultDB *database.DB
@@ -747,6 +781,63 @@ const agentReportsDeleteBatchSize = 10000
 const agentReportsMaxBatches = 1000
 
 func (h *AgentReportsCleanupHandler) cleanupDB(ctx context.Context, d *database.DB, retentionDays int) (int64, error) {
+	total, err := h.cleanupUpdateHistory(ctx, d, retentionDays)
+	if err != nil {
+		return total, err
+	}
+	n, err := cleanupHostSecurity(ctx, d, time.Now().UTC())
+	return total + n, err
+}
+
+// Security watchdog retention. Reports and resolved events hold addresses
+// and evidence, so they go after 30 days; the hourly rollup feeds the
+// year-long trend chart. A learned listener, address or config not seen for
+// 90 days is forgotten, so its return is reported as new.
+const (
+	securityReportRetention     = 30 * 24 * time.Hour
+	securityEventRetention      = 30 * 24 * time.Hour
+	securityHourlyRetention     = 400 * 24 * time.Hour
+	securityLearnedKeyRetention = 90 * 24 * time.Hour
+)
+
+func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (int64, error) {
+	var total int64
+	for i := 0; i < agentReportsMaxBatches; i++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, err := d.Queries.DeleteOldHostSecurityReports(ctx, db.DeleteOldHostSecurityReportsParams{
+			Before: pgtime.From(now.Add(-securityReportRetention)), BatchLimit: agentReportsDeleteBatchSize,
+		})
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < agentReportsDeleteBatchSize {
+			break
+		}
+	}
+	for _, del := range []func() (int64, error){
+		func() (int64, error) {
+			return d.Queries.DeleteOldResolvedHostSecurityEvents(ctx, pgtime.From(now.Add(-securityEventRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteOldHostSecurityHourly(ctx, pgtime.From(now.Add(-securityHourlyRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteStaleLearnedHostSecurityBaselineKeys(ctx, pgtime.From(now.Add(-securityLearnedKeyRetention)))
+		},
+	} {
+		n, err := del()
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func (h *AgentReportsCleanupHandler) cleanupUpdateHistory(ctx context.Context, d *database.DB, retentionDays int) (int64, error) {
 	var total int64
 	for i := 0; i < agentReportsMaxBatches; i++ {
 		if err := ctx.Err(); err != nil {

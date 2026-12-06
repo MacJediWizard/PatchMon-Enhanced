@@ -60,6 +60,7 @@ const THRESHOLD_ALERT_TYPES = [
 	"host_security_updates_exceeded",
 	"host_pending_updates_exceeded",
 	"host_down",
+	"security_brute_force",
 ];
 
 // Alert types whose threshold is expressed in seconds (rather than count).
@@ -67,18 +68,34 @@ const SECONDS_THRESHOLD_ALERT_TYPES = ["host_down"];
 
 const getThresholdPlaceholder = (alertType) => {
 	if (alertType === "host_down") return "30";
+	if (alertType === "security_brute_force") return "5";
 	return "-";
 };
+
+const SECURITY_MONITOR_ALERT_TYPES = [
+	"security_risk_high",
+	"security_brute_force",
+	"security_tmp_exec",
+	"security_password_change",
+	"security_new_listener",
+	"security_new_auth_source",
+	"security_config_drift",
+	"security_privesc_anomaly",
+	"security_report_stale",
+	"security_collector_degraded",
+];
 
 const PERIODIC_ALERT_TYPES = [
 	"host_down",
 	"host_security_updates_exceeded",
 	"host_pending_updates_exceeded",
+	...SECURITY_MONITOR_ALERT_TYPES,
 ];
 
 const REMINDER_ALERT_TYPES = [
 	"host_security_updates_exceeded",
 	"host_pending_updates_exceeded",
+	...SECURITY_MONITOR_ALERT_TYPES,
 ];
 
 const getThreshold = (c) => {
@@ -129,6 +146,7 @@ const CATEGORY_ORDER = [
 	"compliance",
 	"docker",
 	"security",
+	"host_security",
 	"remote_access",
 	"system",
 ];

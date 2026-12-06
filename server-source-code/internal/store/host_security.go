@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -388,6 +389,107 @@ type secEvent struct {
 	evidence           map[string]any
 }
 
+// securityEventSources maps each collector to the event types it opens.
+var securityEventSources = map[string][]string{
+	CollectorAuth:      {"brute_force", "new_auth_source"},
+	CollectorListeners: {"new_listener"},
+	CollectorConfigs:   {"config_drift", "password_change"},
+	CollectorPrivesc:   {"privesc_anomaly"},
+	CollectorTmpExec:   {"tmp_exec"},
+}
+
+// securityOneShotEvents record something that happened once, such as a
+// program run from /tmp. They stay open for a day after the last repeat so
+// the alert is seen; every other event is a condition that closes once
+// reports stop repeating it for securityQuietIntervals report intervals.
+var securityOneShotEvents = map[string]bool{"tmp_exec": true, "password_change": true, "salt_rotated": true}
+
+const (
+	securityQuietIntervals = 3
+	securityOneShotQuiet   = 24 * time.Hour
+	securityThresholdMax   = 1_000_000
+)
+
+// resolveQuietEvents closes open events that reports no longer repeat. Only a
+// report proves a check still runs, so a host that goes silent keeps its
+// events open (the stale alert covers it). A collector's events close only
+// when this report showed its full state; events of a collector the user
+// turned off close at once.
+func resolveQuietEvents(ctx context.Context, q *db.Queries, hostID string, enabled, observed map[string]bool, interval time.Duration) error {
+	resolve := func(types []string, quiet time.Duration) error {
+		if len(types) == 0 {
+			return nil
+		}
+		_, err := q.ResolveQuietHostSecurityEvents(ctx, db.ResolveQuietHostSecurityEventsParams{
+			HostID: hostID, Types: types, QuietS: quiet.Seconds(),
+		})
+		return err
+	}
+	if err := resolve([]string{"salt_rotated"}, securityOneShotQuiet); err != nil {
+		return err
+	}
+	for _, name := range SecurityCollectors {
+		types := securityEventSources[name]
+		switch {
+		case len(types) == 0:
+		case !enabled[name]:
+			if err := resolve(types, 0); err != nil {
+				return err
+			}
+		case observed[name]:
+			var conditions, oneShot []string
+			for _, t := range types {
+				if securityOneShotEvents[t] {
+					oneShot = append(oneShot, t)
+				} else {
+					conditions = append(conditions, t)
+				}
+			}
+			if err := errors.Join(resolve(conditions, securityQuietIntervals*interval), resolve(oneShot, securityOneShotQuiet)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// thresholds returns the brute-force and open-file limits an admin set in the
+// alert settings, or the defaults.
+func (s *SecurityStore) thresholds(ctx context.Context, q *db.Queries) (bruteForceHits, fdThreshold int, err error) {
+	bruteForceHits, fdThreshold = security.DefaultBruteForceHits, s.FDThreshold
+	if v, ok, err := alertMetaInt(ctx, q, "security_brute_force", "threshold"); err != nil {
+		return 0, 0, err
+	} else if ok {
+		bruteForceHits = v
+	}
+	if v, ok, err := alertMetaInt(ctx, q, "security_risk_high", "fd_threshold"); err != nil {
+		return 0, 0, err
+	} else if ok {
+		fdThreshold = v
+	}
+	return bruteForceHits, fdThreshold, nil
+}
+
+// alertMetaInt reads a positive whole number from an alert type's metadata.
+func alertMetaInt(ctx context.Context, q *db.Queries, alertType, key string) (int, bool, error) {
+	row, err := q.GetAlertConfigByType(ctx, alertType)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	var meta map[string]any
+	if len(row.Metadata) == 0 || json.Unmarshal(row.Metadata, &meta) != nil {
+		return 0, false, nil
+	}
+	f, ok := meta[key].(float64)
+	if !ok || f < 1 || f > securityThresholdMax || f != math.Trunc(f) {
+		return 0, false, nil
+	}
+	return int(f), true, nil
+}
+
 // Ingest validates, scores and stores one report in a single transaction.
 func (s *SecurityStore) Ingest(ctx context.Context, hostID string, rep *SecurityReport) (*SecurityIngestResult, error) {
 	now := time.Now().UTC()
@@ -462,6 +564,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		return nil, err
 	}
 
+	bruteForceHits, fdThreshold, err := s.thresholds(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+
 	n := int(state.SampleCount)
 	autoLearn := security.AutoLearnKeys(n)
 	interval := time.Duration(DefaultSecurityIntervalS) * time.Second
@@ -470,6 +577,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		Collectors:  map[string]string{},
 		Context: security.Context{
 			ContainerPorts:  containerPorts(portRows),
+			BruteForceHits:  bruteForceHits,
 			UpdatedPackages: map[string]bool{},
 			VulnerablePkgs:  map[string]bool{},
 		},
@@ -481,6 +589,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	metrics := map[string]float64{}
 	var events []secEvent
 	var touch, refresh [][2]string // (kind, key)
+	observed := map[string]bool{}  // collectors whose full state this report shows
 
 	// observe sorts one set member: known keys are refreshed, new ones are
 	// learned while calibrating (or when explained), otherwise reported.
@@ -530,9 +639,13 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			// Unchanged since the last accepted set, or the agent must resend.
 			if c.Hash == "" || accepted[name] != c.Hash {
 				res.SnapshotRequired = true
+			} else {
+				// An accepted hash means every member was known: nothing open.
+				observed[name] = true
 			}
 			continue
 		}
+		observed[name] = true
 		clean := true // every member known or explained: the hash can be accepted
 		switch name {
 		case CollectorAuth:
@@ -554,7 +667,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					return nil, invalidf("collector auth: negative counts")
 				}
 				in.FailureSources = append(in.FailureSources, security.SourceFailures{IP: ip, Failures: src.Failures})
-				if src.Failures >= security.DefaultBruteForceHits {
+				if src.Failures >= bruteForceHits {
 					events = append(events, secEvent{"brute_force", "warning", "bf:" + hostID + ":" + ip,
 						map[string]any{"ip": ip, "failures": src.Failures}})
 				}
@@ -706,7 +819,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				if err := checkStr("process name", h.Name); err != nil {
 					return nil, err
 				}
-				if h.FDs > s.FDThreshold {
+				if h.FDs > fdThreshold {
 					in.HighFDProcs = append(in.HighFDProcs, h.Name)
 				}
 			}
@@ -757,6 +870,10 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		if row.Inserted {
 			opened++
 		}
+	}
+
+	if err := resolveQuietEvents(ctx, q, hostID, enabled, observed, interval); err != nil {
+		return nil, err
 	}
 
 	supported := false

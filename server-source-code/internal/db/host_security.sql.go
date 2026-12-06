@@ -56,11 +56,20 @@ func (q *Queries) DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.T
 }
 
 const deleteOldHostSecurityReports = `-- name: DeleteOldHostSecurityReports :execrows
-DELETE FROM host_security_reports WHERE received_at < $1
+DELETE FROM host_security_reports WHERE id IN (
+    SELECT r.id FROM host_security_reports r WHERE r.received_at < $1::TIMESTAMP LIMIT $2::INT
+)
 `
 
-func (q *Queries) DeleteOldHostSecurityReports(ctx context.Context, receivedAt pgtype.Timestamp) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteOldHostSecurityReports, receivedAt)
+type DeleteOldHostSecurityReportsParams struct {
+	Before     pgtype.Timestamp `json:"before"`
+	BatchLimit int32            `json:"batch_limit"`
+}
+
+// Batched: reports are the largest security table (one row per host every
+// five minutes).
+func (q *Queries) DeleteOldHostSecurityReports(ctx context.Context, arg DeleteOldHostSecurityReportsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldHostSecurityReports, arg.Before, arg.BatchLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -534,6 +543,67 @@ func (q *Queries) ListHostSecurityHourly(ctx context.Context, arg ListHostSecuri
 	return items, nil
 }
 
+const listHostSecurityMonitorRows = `-- name: ListHostSecurityMonitorRows :many
+SELECT s.host_id, s.last_report_at, s.phase, s.risk_score, s.posture, s.risk_high_since,
+       h.friendly_name, h.hostname, h.last_update, h.security_collectors,
+       r.collector_status
+FROM host_security_state s
+JOIN hosts h ON h.id = s.host_id
+LEFT JOIN LATERAL (
+    SELECT collector_status FROM host_security_reports
+    WHERE host_id = s.host_id ORDER BY collected_at DESC LIMIT 1
+) r ON true
+WHERE h.security_enabled
+`
+
+type ListHostSecurityMonitorRowsRow struct {
+	HostID             string           `json:"host_id"`
+	LastReportAt       pgtype.Timestamp `json:"last_report_at"`
+	Phase              string           `json:"phase"`
+	RiskScore          *int32           `json:"risk_score"`
+	Posture            string           `json:"posture"`
+	RiskHighSince      pgtype.Timestamp `json:"risk_high_since"`
+	FriendlyName       string           `json:"friendly_name"`
+	Hostname           *string          `json:"hostname"`
+	LastUpdate         pgtype.Timestamp `json:"last_update"`
+	SecurityCollectors []byte           `json:"security_collectors"`
+	CollectorStatus    []byte           `json:"collector_status"`
+}
+
+// One row per host whose watchdog is on and that has reported at least once,
+// with the latest report's check statuses.
+func (q *Queries) ListHostSecurityMonitorRows(ctx context.Context) ([]ListHostSecurityMonitorRowsRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityMonitorRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityMonitorRowsRow
+	for rows.Next() {
+		var i ListHostSecurityMonitorRowsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.LastReportAt,
+			&i.Phase,
+			&i.RiskScore,
+			&i.Posture,
+			&i.RiskHighSince,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.LastUpdate,
+			&i.SecurityCollectors,
+			&i.CollectorStatus,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityReports = `-- name: ListHostSecurityReports :many
 SELECT id, host_id, collected_at, received_at, schema_version, salt_id,
        coverage_ok, coverage_total, risk_score, posture, factors, collector_status, metrics
@@ -697,6 +767,62 @@ func (q *Queries) ListOpenHostSecurityEventKeys(ctx context.Context, hostID stri
 	return items, nil
 }
 
+const listOpenHostSecurityEventsForAlerts = `-- name: ListOpenHostSecurityEventsForAlerts :many
+SELECT e.id, e.host_id, e.type, e.severity, e.condition_key, e.evidence, e.first_seen, e.last_seen, e.count,
+       h.friendly_name, h.hostname
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled AND e.type = ANY($1::TEXT[])
+ORDER BY e.first_seen
+`
+
+type ListOpenHostSecurityEventsForAlertsRow struct {
+	ID           string           `json:"id"`
+	HostID       string           `json:"host_id"`
+	Type         string           `json:"type"`
+	Severity     string           `json:"severity"`
+	ConditionKey string           `json:"condition_key"`
+	Evidence     []byte           `json:"evidence"`
+	FirstSeen    pgtype.Timestamp `json:"first_seen"`
+	LastSeen     pgtype.Timestamp `json:"last_seen"`
+	Count        int32            `json:"count"`
+	FriendlyName string           `json:"friendly_name"`
+	Hostname     *string          `json:"hostname"`
+}
+
+// Open events on hosts whose watchdog is on, for the security monitor.
+func (q *Queries) ListOpenHostSecurityEventsForAlerts(ctx context.Context, types []string) ([]ListOpenHostSecurityEventsForAlertsRow, error) {
+	rows, err := q.db.Query(ctx, listOpenHostSecurityEventsForAlerts, types)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenHostSecurityEventsForAlertsRow
+	for rows.Next() {
+		var i ListOpenHostSecurityEventsForAlertsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.HostID,
+			&i.Type,
+			&i.Severity,
+			&i.ConditionKey,
+			&i.Evidence,
+			&i.FirstSeen,
+			&i.LastSeen,
+			&i.Count,
+			&i.FriendlyName,
+			&i.Hostname,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockHostForSecurityIngest = `-- name: LockHostForSecurityIngest :one
 SELECT id FROM hosts WHERE id = $1 FOR UPDATE
 `
@@ -739,6 +865,30 @@ type ResolveHostSecurityEventParams struct {
 
 func (q *Queries) ResolveHostSecurityEvent(ctx context.Context, arg ResolveHostSecurityEventParams) (int64, error) {
 	result, err := q.db.Exec(ctx, resolveHostSecurityEvent, arg.HostID, arg.ConditionKey)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resolveQuietHostSecurityEvents = `-- name: ResolveQuietHostSecurityEvents :execrows
+UPDATE host_security_events SET resolved_at = CURRENT_TIMESTAMP
+WHERE host_id = $1
+  AND resolved_at IS NULL
+  AND type = ANY($2::TEXT[])
+  AND last_seen < CURRENT_TIMESTAMP - make_interval(secs => $3::DOUBLE PRECISION)
+`
+
+type ResolveQuietHostSecurityEventsParams struct {
+	HostID string   `json:"host_id"`
+	Types  []string `json:"types"`
+	QuietS float64  `json:"quiet_s"`
+}
+
+// Closes open events of the given types that no report has repeated for
+// quiet_s seconds. Only called while a report proves the check still runs.
+func (q *Queries) ResolveQuietHostSecurityEvents(ctx context.Context, arg ResolveQuietHostSecurityEventsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resolveQuietHostSecurityEvents, arg.HostID, arg.Types, arg.QuietS)
 	if err != nil {
 		return 0, err
 	}
