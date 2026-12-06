@@ -85,7 +85,7 @@ type Input struct {
 	FailureSources []SourceFailures
 	NewAuthSources []string // source IPs not in the baseline
 	SensitiveFiles []string // distinct paths
-	TmpExecs       []string // distinct sha256 of executables run from tmp dirs
+	TmpExecs       []string // executables run from tmp dirs: sha256, or "path:"+path when unhashed
 	PasswordChange bool
 	NewListeners   []Listener // listeners not in the baseline
 	Listeners      []Listener // every listener in this report, for VULN_EXPOSED

@@ -374,6 +374,22 @@ func TestSecurityIngestSaltRotation(t *testing.T) {
 	}
 }
 
+func TestSecurityIngestTmpExecWithoutHash(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	execs := map[string]any{"execs": []map[string]any{
+		{"path": "/tmp/kept", "sha256": sha('b'), "user": "user_1"},
+		{"path": "/tmp/gone", "sha256": "", "user": "user_1"},
+	}}
+	if _, err := s.Ingest(ctx, host, report(salt, with(CollectorTmpExec, execs, ""))); err != nil {
+		t.Fatal(err)
+	}
+	evs := openEvents(t, ctx, d, host)
+	if evs["tmp:"+host+":"+sha('b')] != 1 || evs["tmp:"+host+":path:/tmp/gone"] != 1 {
+		t.Fatalf("events %v", evs)
+	}
+}
+
 func TestSecurityIngestRejects(t *testing.T) {
 	ctx, d, s, host := newIngestHost(t)
 	salt := saltID(t, ctx, d, host)

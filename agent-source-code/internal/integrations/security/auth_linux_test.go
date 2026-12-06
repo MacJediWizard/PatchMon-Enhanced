@@ -412,7 +412,7 @@ func TestAuthFileTruncatedAndRefilledPastOffset(t *testing.T) {
 }
 
 func TestFileIDSame(t *testing.T) {
-	pos := authPos{Inode: 7, Born: 100}
+	pos := logPos{Inode: 7, Born: 100}
 	for _, c := range []struct {
 		id   fileID
 		want bool
@@ -426,7 +426,7 @@ func TestFileIDSame(t *testing.T) {
 			t.Errorf("%+v.same = %v", c.id, got)
 		}
 	}
-	if !(fileID{ino: 7, born: 200}).same(authPos{Inode: 7}) {
+	if !(fileID{ino: 7, born: 200}).same(logPos{Inode: 7}) {
 		t.Error("state saved before birth times must still match by inode")
 	}
 }

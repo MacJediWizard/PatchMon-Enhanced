@@ -324,6 +324,37 @@ type HighFD struct {
 	FDs  int    `json:"fds"`
 }
 
+// PrivescStats is the privesc check payload.
+type PrivescStats struct {
+	Count int `json:"count"`
+}
+
+// FileAccessStats is the file_access check payload.
+type FileAccessStats struct {
+	Hits []FileHit `json:"hits"`
+}
+
+// FileHit counts changes to one watched file by one program and user.
+type FileHit struct {
+	Path  string `json:"path"`
+	Exe   string `json:"exe"`
+	User  string `json:"user"`
+	Count int    `json:"count"`
+}
+
+// TmpExecStats is the tmp_exec check payload.
+type TmpExecStats struct {
+	Execs []TmpExecHit `json:"execs"`
+}
+
+// TmpExecHit is a program run from a temporary directory. SHA256 is empty when
+// the file was gone (or too large) by the time it was hashed.
+type TmpExecHit struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	User   string `json:"user"`
+}
+
 // unsupported is the result for a check this agent does not implement here.
 func unsupported(reason string) Result {
 	return Result{Status: StatusUnsupported, Reason: reason}

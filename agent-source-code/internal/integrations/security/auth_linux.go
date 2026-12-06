@@ -3,24 +3,14 @@
 package security
 
 import (
-	"bufio"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // The auth check counts SSH login failures and successes per source IP since
@@ -65,18 +55,7 @@ type AuthSource struct {
 // agent's config directory only after the server accepts a report.
 type authPos struct {
 	Source string `json:"source"` // "file" or "journal"
-	Path   string `json:"path,omitempty"`
-	Inode  uint64 `json:"inode,omitempty"`
-	// Born is the file's creation time in unix nanoseconds, or 0 when the
-	// filesystem does not record it. With Head it tells a recreated file
-	// that reuses the old inode apart from the original.
-	Born   int64 `json:"born,omitempty"`
-	Offset int64 `json:"offset,omitempty"`
-	// Head is the sha256 of the file's first HeadLen bytes. A new file can
-	// reuse a deleted file's inode; a different head shows it is not the
-	// file the offset belongs to.
-	HeadLen int64     `json:"head_len,omitempty"`
-	Head    string    `json:"head,omitempty"`
+	logPos
 	Cursor  string    `json:"cursor,omitempty"`
 	Since   int64     `json:"since,omitempty"` // unix seconds; journal only, before the first cursor
 	SavedAt time.Time `json:"saved_at"`
@@ -152,11 +131,8 @@ func (h *procHost) authSource() (string, string) {
 
 func (h *procHost) seekAuthEnd(ctx context.Context, src, path string) (authPos, error) {
 	if src == "file" {
-		id, err := statFile(h.path(path))
-		if err != nil {
-			return authPos{}, err
-		}
-		return h.filePos(path, id, id.size), nil
+		p, err := h.logEnd(path)
+		return authPos{Source: "file", logPos: p}, err
 	}
 	cursor, err := h.journal.Tail(ctx)
 	if err != nil {
@@ -169,108 +145,9 @@ func (h *procHost) seekAuthEnd(ctx context.Context, src, path string) (authPos, 
 	return p, nil
 }
 
-// readAuthFile reads from the saved offset. After a rotation it finishes the
-// old file (now <path>.1) before starting the new one; after a truncation
-// it starts again from the top.
 func (h *procHost) readAuthFile(pos authPos, t *authTally) (authPos, error) {
-	id, err := statFile(h.path(pos.Path))
-	if err != nil {
-		return authPos{}, err
-	}
-	budget := int64(authMaxBytes)
-	start := pos.Offset
-	if !id.same(pos) || !headMatches(h.path(pos.Path), pos) {
-		start = 0
-		rotated := h.path(pos.Path + ".1")
-		if rid, err := statFile(rotated); err == nil && rid.same(pos) && headMatches(rotated, pos) {
-			n, done, err := readLines(rotated, pos.Offset, &budget, true, t.syslogLine)
-			if err != nil {
-				return authPos{}, err
-			}
-			if !done {
-				// Out of budget inside the old file: resume there next time.
-				next := pos
-				next.Offset += n
-				return next, nil
-			}
-		}
-	} else if id.size < start {
-		start = 0
-	}
-	n, _, err := readLines(h.path(pos.Path), start, &budget, false, t.syslogLine)
-	if err != nil {
-		return authPos{}, err
-	}
-	return h.filePos(pos.Path, id, start+n), nil
-}
-
-// authHeadLen is how much of a log file's start identifies it.
-const authHeadLen = 256
-
-// filePos is a read position in path with the file's head fingerprint.
-func (h *procHost) filePos(path string, id fileID, off int64) authPos {
-	p := authPos{Source: "file", Path: path, Inode: id.ino, Born: id.born, Offset: off, HeadLen: min(off, authHeadLen)}
-	p.Head = headSum(h.path(path), p.HeadLen)
-	return p
-}
-
-// headMatches reports whether path still starts with the bytes pos saw.
-func headMatches(path string, pos authPos) bool {
-	return headSum(path, pos.HeadLen) == pos.Head
-}
-
-// headSum is the hex sha256 of path's first n bytes, or "" when the file is
-// shorter or unreadable (and n > 0).
-func headSum(path string, n int64) string {
-	if n <= 0 {
-		return ""
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = f.Close() }()
-	b := make([]byte, n)
-	if _, err := io.ReadFull(f, b); err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-// readLines calls fn for each complete line from off, spending budget bytes.
-// A trailing line without a newline is read only when whole is set (the file
-// is finished, as after a rotation). It returns the bytes consumed and
-// whether the file was read to its end.
-func readLines(path string, off int64, budget *int64, whole bool, fn func(string)) (int64, bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return 0, false, err
-	}
-	r := bufio.NewReaderSize(f, 64<<10)
-	var n int64
-	for *budget > 0 {
-		line, err := r.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return n, false, err
-		}
-		if errors.Is(err, io.EOF) {
-			if whole && line != "" {
-				fn(line)
-				n += int64(len(line))
-				*budget -= int64(len(line))
-			}
-			return n, true, nil
-		}
-		fn(line[:len(line)-1])
-		n += int64(len(line))
-		*budget -= int64(len(line))
-	}
-	return n, false, nil
+	next, err := h.readLog(pos.logPos, authMaxBytes, func(line string, _ int64, _ bool) { t.syslogLine(line) })
+	return authPos{Source: "file", logPos: next}, err
 }
 
 func (h *procHost) readAuthJournal(ctx context.Context, pos authPos, t *authTally) (authPos, error) {
@@ -286,17 +163,12 @@ func (h *procHost) readAuthJournal(ctx context.Context, pos authPos, t *authTall
 }
 
 func (h *procHost) loadAuthPos() authPos {
-	if h.authPos != nil {
-		return *h.authPos
+	if h.authPos == nil {
+		var p authPos
+		h.loadState(authStateFile, &p)
+		h.authPos = &p
 	}
-	var p authPos
-	if h.stateDir != "" {
-		if b, err := os.ReadFile(filepath.Join(h.stateDir, authStateFile)); err == nil {
-			_ = json.Unmarshal(b, &p) // a corrupt file just restarts from the end
-		}
-	}
-	h.authPos = &p
-	return p
+	return *h.authPos
 }
 
 // saveAuthPos records the read position in memory and on disk. The memory
@@ -306,49 +178,7 @@ func (h *procHost) saveAuthPos(p authPos) error {
 	h.authMu.Lock()
 	defer h.authMu.Unlock()
 	h.authPos = &p
-	if h.stateDir == "" {
-		return nil
-	}
-	b, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	dst := filepath.Join(h.stateDir, authStateFile)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return fmt.Errorf("save auth read position: %w", err)
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("save auth read position: %w", err)
-	}
-	return nil
-}
-
-// fileID identifies a file across reads.
-type fileID struct {
-	ino  uint64
-	born int64 // creation time in unix nanoseconds; 0 when not recorded
-	size int64
-}
-
-// same reports whether id is the file pos was saved from. A missing birth
-// time on either side is not a mismatch.
-func (id fileID) same(pos authPos) bool {
-	return id.ino == pos.Inode && (id.born == 0 || pos.Born == 0 || id.born == pos.Born)
-}
-
-// statFile reads a regular file's inode, birth time and size with statx.
-func statFile(path string) (fileID, error) {
-	var st unix.Statx_t
-	if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_INO|unix.STATX_SIZE|unix.STATX_BTIME, &st); err != nil {
-		return fileID{}, &os.PathError{Op: "statx", Path: path, Err: err}
-	}
-	id := fileID{ino: st.Ino, size: int64(st.Size)}
-	if st.Mask&unix.STATX_BTIME != 0 {
-		id.born = st.Btime.Sec*1e9 + int64(st.Btime.Nsec)
-	}
-	return id, nil
+	return h.saveState(authStateFile, p)
 }
 
 // sshd message patterns. OpenSSH 9.8+ logs per-connection lines as
