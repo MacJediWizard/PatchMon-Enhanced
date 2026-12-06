@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtime"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -22,11 +24,13 @@ import (
 // same host (two attacking addresses, say) never merge or cancel each other.
 const SecurityReferenceType = "host_security"
 
-// securityCondition is one thing that is currently wrong on one host.
+// securityCondition is one thing that is currently wrong on one host, or
+// for a check across hosts, on several (hostIDs set, hostID empty).
 type securityCondition struct {
 	ref      string // condition key, unique across hosts
 	hostID   string
-	hostName string
+	hostIDs  []string
+	hostName string // for several hosts, their names in one line
 	severity string // empty: the alert type's configured severity
 	title    string
 	message  string
@@ -40,6 +44,9 @@ type securityData struct {
 	hosts    []db.ListHostSecurityMonitorRowsRow
 	hostDown map[string]bool
 	now      time.Time
+
+	attackers []db.ListFleetAttackersRow
+	incidents []db.ListSecurityIncidentsRow // open only
 }
 
 type securityCheck struct {
@@ -48,6 +55,7 @@ type securityCheck struct {
 	label           string // plain words for titles, e.g. "Brute-force login attempts"
 	defaultSeverity string
 	eventType       string // host_security_events type it mirrors; empty for state checks
+	fleet           bool   // reads attackers and incidents across hosts
 	conditions      func(securityData, map[string]activeSecurityAlert) []securityCondition
 	resolvedReason  string
 }
@@ -112,6 +120,18 @@ var securityChecks = []securityCheck{
 		label: "Security check not working", defaultSeverity: "informational",
 		conditions:     degradedConditions,
 		resolvedReason: "The check is working again",
+	},
+	{
+		alertType: "security_fleet_attacker", resolvedType: "security_fleet_attacker_resolved",
+		label: "Address attacking several hosts", defaultSeverity: "warning", fleet: true,
+		conditions:     fleetAttackerConditions,
+		resolvedReason: "No failed logins from that address on several hosts for 24 hours",
+	},
+	{
+		alertType: "security_incident", resolvedType: "security_incident_resolved",
+		label: "Same problem on several hosts", defaultSeverity: "warning", fleet: true,
+		conditions:     incidentConditions,
+		resolvedReason: "None of the hosts has shown it for 24 hours",
 	},
 }
 
@@ -255,6 +275,88 @@ func degradedConditions(data securityData, _ map[string]activeSecurityAlert) []s
 	return out
 }
 
+// hostList names hosts in one line: "a, b and c", or "a, b, c and 4 more".
+func hostList(names []string) string {
+	const show = 3
+	switch {
+	case len(names) == 0:
+		return "no hosts"
+	case len(names) == 1:
+		return names[0]
+	case len(names) <= show:
+		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:show], ", "), len(names)-show)
+}
+
+// fleetAttackerConditions flags addresses that failed logins on at least
+// store.FleetAttackerMinHosts watched hosts in the last day.
+func fleetAttackerConditions(data securityData, _ map[string]activeSecurityAlert) []securityCondition {
+	out := make([]securityCondition, 0, len(data.attackers))
+	for _, a := range data.attackers {
+		hosts := hostList(a.HostNames)
+		out = append(out, securityCondition{
+			ref: "fa:" + a.Ip, hostIDs: a.HostIds, hostName: hosts,
+			title: fmt.Sprintf("%s is trying to log in to %d hosts", a.Ip, len(a.HostIds)),
+			message: fmt.Sprintf("%d failed logins from %s on %s since %s. One address failing on several hosts usually means someone is scanning your network.",
+				a.Failures, a.Ip, hosts, a.FirstSeen.Time.UTC().Format(time.RFC3339)),
+			meta: map[string]interface{}{
+				"ip": a.Ip, "host_ids": a.HostIds, "host_names": a.HostNames, "failures": a.Failures,
+				"first_seen": a.FirstSeen.Time.UTC().Format(time.RFC3339), "last_seen": a.LastSeen.Time.UTC().Format(time.RFC3339),
+			},
+		})
+	}
+	return out
+}
+
+// incidentText says in plain words what the hosts of an incident share.
+func incidentText(kind, indicator, hosts string, n int) (string, string) {
+	switch kind {
+	case store.IncidentSourceIP:
+		return fmt.Sprintf("Repeated failed logins from %s on %d hosts", indicator, n),
+			fmt.Sprintf("%s is trying passwords on %s at the same time.", indicator, hosts)
+	case store.IncidentTmpProgram:
+		return fmt.Sprintf("The same program ran from a temp folder on %d hosts", n),
+			fmt.Sprintf("A program with sha256 %s ran from a temporary folder on %s. The same file on several hosts can mean an attack is spreading.", indicator, hosts)
+	case store.IncidentConfigChange:
+		path, sha, _ := strings.Cut(indicator, "@")
+		return fmt.Sprintf("%s changed the same way on %d hosts", path, n),
+			fmt.Sprintf("%s changed to the same content (sha256 %s) on %s outside a package update.", path, sha, hosts)
+	case store.IncidentListener:
+		return fmt.Sprintf("The same new listening port on %d hosts", n),
+			fmt.Sprintf("%s started listening on %s, which these hosts had not done before.", indicator, hosts)
+	}
+	return fmt.Sprintf("Same problem on %d hosts", n), fmt.Sprintf("%s (%s) on %s.", indicator, kind, hosts)
+}
+
+// incidentConditions raises one alert per open incident. A program run from
+// a temp folder on several hosts is critical; the rest use the configured
+// severity.
+func incidentConditions(data securityData, _ map[string]activeSecurityAlert) []securityCondition {
+	out := make([]securityCondition, 0, len(data.incidents))
+	for _, inc := range data.incidents {
+		hosts := hostList(inc.HostNames)
+		title, msg := incidentText(inc.Kind, inc.Indicator, hosts, len(inc.HostIds))
+		severity := ""
+		if inc.Kind == store.IncidentTmpProgram {
+			severity = "critical"
+		}
+		out = append(out, securityCondition{
+			ref: "inc:" + inc.ID, hostIDs: inc.HostIds, hostName: hosts, severity: severity,
+			title: title, message: msg,
+			meta: map[string]interface{}{
+				"incident_id": inc.ID, "kind": inc.Kind, "indicator": inc.Indicator,
+				"host_ids": inc.HostIds, "host_names": inc.HostNames, "event_ids": inc.EventIds,
+				"first_seen": inc.FirstSeen.Time.UTC().Format(time.RFC3339),
+			},
+		})
+	}
+	return out
+}
+
+// maxFleetConditions caps the attackers and incidents one run alerts on.
+const maxFleetConditions = 500
+
 type dueSecurityCheck struct {
 	securityCheck
 	cfg *store.AlertConfigWithUser
@@ -324,15 +426,31 @@ func processSecurityMonitor(ctx context.Context, d *database.DB, tenantHost stri
 func loadSecurityData(ctx context.Context, d *database.DB, due []dueSecurityCheck, now time.Time) (securityData, error) {
 	data := securityData{now: now, hostDown: map[string]bool{}}
 	var eventTypes []string
-	stateChecks := false
+	stateChecks, fleetChecks := false, false
 	for _, chk := range due {
-		if chk.eventType != "" {
+		switch {
+		case chk.fleet:
+			fleetChecks = true
+		case chk.eventType != "":
 			eventTypes = append(eventTypes, chk.eventType)
-		} else {
+		default:
 			stateChecks = true
 		}
 	}
 	var err error
+	if fleetChecks {
+		if data.attackers, err = d.Queries.ListFleetAttackers(ctx, db.ListFleetAttackersParams{
+			Since: pgtime.From(now.Add(-store.FleetAttackerWindow)), MinHosts: store.FleetAttackerMinHosts, RowLimit: maxFleetConditions,
+		}); err != nil {
+			return data, err
+		}
+		// Resolved since now: none, so only open incidents come back.
+		if data.incidents, err = d.Queries.ListSecurityIncidents(ctx, db.ListSecurityIncidentsParams{
+			ResolvedSince: pgtime.From(now.Add(time.Hour)), RowLimit: maxFleetConditions,
+		}); err != nil {
+			return data, err
+		}
+	}
 	if len(eventTypes) > 0 {
 		if data.events, err = d.Queries.ListOpenHostSecurityEventsForAlerts(ctx, eventTypes); err != nil {
 			return data, err
@@ -420,8 +538,9 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 		if !decision.notify || emit == nil {
 			continue
 		}
-		meta := map[string]interface{}{
-			"host_id": c.hostID, "host_name": c.hostName, "condition_key": c.ref,
+		meta := map[string]interface{}{"host_name": c.hostName, "condition_key": c.ref}
+		if c.hostID != "" {
+			meta["host_id"] = c.hostID
 		}
 		for k, v := range c.meta {
 			meta[k] = v
@@ -467,7 +586,7 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 				Message:       fmt.Sprintf("%s on %s has cleared: %s.", chk.label, a.hostName, chk.resolvedReason),
 				ReferenceType: SecurityReferenceType,
 				ReferenceID:   ref,
-				Metadata:      map[string]interface{}{"host_id": a.hostID, "host_name": a.hostName, "condition_key": ref},
+				Metadata:      a.resolvedMeta(ref),
 			})
 		}
 	}
@@ -479,8 +598,21 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 type activeSecurityAlert struct {
 	id       string
 	hostID   string
+	hostIDs  []string // an alert about several hosts
 	hostName string
 	silenced bool
+}
+
+// resolvedMeta is the metadata for the event that says an alert cleared, with
+// the same hosts as the alert so routes filtered by host still match.
+func (a activeSecurityAlert) resolvedMeta(ref string) map[string]interface{} {
+	meta := map[string]interface{}{"host_name": a.hostName, "condition_key": ref}
+	if a.hostID != "" {
+		meta["host_id"] = a.hostID
+	} else if len(a.hostIDs) > 0 {
+		meta["host_ids"] = a.hostIDs
+	}
+	return meta
 }
 
 // activeAlertsByCondition maps each active alert of a type to its condition key.
@@ -492,14 +624,15 @@ func activeAlertsByCondition(ctx context.Context, d *database.DB, alertType stri
 	m := make(map[string]activeSecurityAlert, len(rows))
 	for _, a := range rows {
 		var meta struct {
-			ConditionKey string `json:"condition_key"`
-			HostID       string `json:"host_id"`
-			HostName     string `json:"host_name"`
+			ConditionKey string   `json:"condition_key"`
+			HostID       string   `json:"host_id"`
+			HostIDs      []string `json:"host_ids"`
+			HostName     string   `json:"host_name"`
 		}
 		if len(a.Metadata) == 0 || json.Unmarshal(a.Metadata, &meta) != nil || meta.ConditionKey == "" {
 			continue
 		}
-		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action)}
+		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostIDs: meta.HostIDs, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action)}
 	}
 	return m, nil
 }

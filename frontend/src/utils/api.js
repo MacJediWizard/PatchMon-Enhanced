@@ -170,9 +170,26 @@ export const dashboardAPI = {
 		api.post("/automation/trigger/system-statistics"),
 };
 
+// Security watchdog across every host (Reporting > Insights, dashboard card).
+export const securityAPI = {
+	getSummary: (days = 30) => api.get("/security/summary", { params: { days } }),
+};
+
 // Admin Hosts API (for management interface)
 export const adminHostsAPI = {
 	create: (data) => api.post("/hosts/create", data),
+	getSecurityOverview: (hostId) =>
+		api.get(`/hosts/${hostId}/security/overview`),
+	updateSecuritySettings: (hostId, settings) =>
+		api.put(`/hosts/${hostId}/security`, settings),
+	acceptSecurityEvent: (hostId, eventId) =>
+		api.post(`/hosts/${hostId}/security/events/${eventId}/accept`),
+	resolveSecurityEvent: (hostId, eventId) =>
+		api.post(`/hosts/${hostId}/security/events/${eventId}/resolve`),
+	changeSecurityBaseline: (hostId, change) =>
+		api.post(`/hosts/${hostId}/security/baseline`, change),
+	installAuditRules: (hostId) =>
+		api.post(`/hosts/${hostId}/security/audit-rules/install`),
 	list: (params = {}) => api.get("/hosts/admin/list", { params }),
 	delete: (hostId) => api.delete(`/hosts/${hostId}`),
 	deleteBulk: (hostIds) => api.delete("/hosts/bulk", { data: { hostIds } }),

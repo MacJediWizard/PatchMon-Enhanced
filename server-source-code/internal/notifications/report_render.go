@@ -45,33 +45,35 @@ func resolveHostGroupIDs(ctx context.Context, d *database.DB, groupIDs []string)
 	return ids, nil
 }
 
-func alertHostID(a store.AlertWithDetails) string {
+// alertHostIDs returns host_id, or the host_ids of an alert about several hosts.
+func alertHostIDs(a store.AlertWithDetails) []string {
 	if len(a.Metadata) == 0 {
-		return ""
+		return nil
 	}
 	var m map[string]interface{}
 	if err := json.Unmarshal(a.Metadata, &m); err != nil {
-		return ""
+		return nil
 	}
-	if id, ok := m["host_id"].(string); ok {
-		return id
-	}
-	return ""
+	return MetadataHostIDs(m)
 }
 
 // Host-less alerts are dropped except release notices: user events can name accounts outside the group.
 func scopeAlertsToHostGroup(alerts []store.AlertWithDetails, groupHostIDs map[string]struct{}) []store.AlertWithDetails {
 	filtered := make([]store.AlertWithDetails, 0, len(alerts))
 	for _, a := range alerts {
-		hostID := alertHostID(a)
-		if hostID == "" {
+		hostIDs := alertHostIDs(a)
+		if len(hostIDs) == 0 {
 			if a.Type == "server_update" || a.Type == "agent_update" {
 				filtered = append(filtered, a)
 			}
 			continue
 		}
-		if _, ok := groupHostIDs[hostID]; ok {
-			filtered = append(filtered, a)
+		// An alert about several hosts stays when any of them is in the group.
+		for _, id := range hostIDs {
+			if _, ok := groupHostIDs[id]; ok {
+				filtered = append(filtered, a)
+				break
+			}
 		}
 	}
 	return filtered

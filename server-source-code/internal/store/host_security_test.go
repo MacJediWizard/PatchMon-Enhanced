@@ -413,6 +413,12 @@ func TestSecurityIngestRejects(t *testing.T) {
 		"long-reason": report(salt, func(r *SecurityReport) {
 			r.Collectors[CollectorAuth] = SecurityCollectorResult{Status: "error", Reason: strings.Repeat("x", 2000)}
 		}),
+		"nul-reason": report(salt, func(r *SecurityReport) {
+			r.Collectors[CollectorAuth] = SecurityCollectorResult{Status: "error", Reason: "bad\x00reason"}
+		}),
+		"binary-reason": report(salt, func(r *SecurityReport) {
+			r.Collectors[CollectorAuth] = SecurityCollectorResult{Status: "error", Reason: "bad\xffreason"}
+		}),
 	}
 	for name, rep := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -533,5 +539,22 @@ func TestSecurityIngestFreeBSDAndWindowsConfigs(t *testing.T) {
 	ev := openEvents(t, ctx, d, host)
 	if ev["pw:"+host] != 1 || ev["cfg:"+host+":/etc/master.passwd"] != 1 || ev["cfg:"+host+":C:/Windows/System32/drivers/etc/hosts"] != 1 {
 		t.Fatalf("want drift on both files and a password change, got %v", ev)
+	}
+}
+
+// TestRecommendedCollectorsNeedNoAuditd keeps "Turn on recommended checks"
+// from creating a coverage gap on hosts without auditd: no audit-log check
+// may be recommended.
+func TestRecommendedCollectorsNeedNoAuditd(t *testing.T) {
+	for _, name := range RecommendedSecurityCollectors {
+		if !slices.Contains(SecurityCollectors, name) {
+			t.Errorf("recommended %q is not a collector", name)
+		}
+		if name == CollectorPrivesc || name == CollectorFileAccess || name == CollectorTmpExec {
+			t.Errorf("recommended %q needs auditd", name)
+		}
+	}
+	if len(RecommendedSecurityCollectors) == 0 {
+		t.Fatal("no recommended collectors")
 	}
 }

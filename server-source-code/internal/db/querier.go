@@ -115,6 +115,9 @@ type Querier interface {
 	// the operator re-enables docker. If the agent was already streaming docker
 	// data (docker_enabled stays true) the hash is left alone.
 	ClearHostDockerHashOnEnable(ctx context.Context, arg ClearHostDockerHashOnEnableParams) error
+	// Forgets a check's accepted hash, so the agent sends that check's full data
+	// again and every member is checked against the baseline.
+	ClearHostSecurityAcceptedHash(ctx context.Context, arg ClearHostSecurityAcceptedHashParams) error
 	ClearScheduledAt(ctx context.Context, id string) error
 	ClearUserOidcLink(ctx context.Context, id string) error
 	ConsumeTfaBackupCode(ctx context.Context, arg ConsumeTfaBackupCodeParams) (int64, error)
@@ -145,6 +148,7 @@ type Querier interface {
 	CountEnabledHostRepositories(ctx context.Context) (int32, error)
 	CountHostWindowsUpdateRows(ctx context.Context, hostID string) (CountHostWindowsUpdateRowsRow, error)
 	CountHosts(ctx context.Context) (int64, error)
+	CountHostsBySecurityEnabled(ctx context.Context) (CountHostsBySecurityEnabledRow, error)
 	// Total count matching the same filter set as GetHostsWithCounts. Used by
 	// the paginated UI so it can render "Showing X-Y of Z" and a correct page
 	// count.
@@ -215,11 +219,13 @@ type Querier interface {
 	DeleteNetwork(ctx context.Context, id string) error
 	DeleteNotificationDestination(ctx context.Context, id string) error
 	DeleteNotificationRoute(ctx context.Context, id string) error
+	DeleteOldHostSecurityAttackIPs(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
 	// Batched: reports are the largest security table (one row per host every
 	// five minutes).
 	DeleteOldHostSecurityReports(ctx context.Context, arg DeleteOldHostSecurityReportsParams) (int64, error)
 	DeleteOldResolvedHostSecurityEvents(ctx context.Context, resolvedAt pgtype.Timestamp) (int64, error)
+	DeleteOldResolvedSecurityIncidents(ctx context.Context, resolvedAt pgtype.Timestamp) (int64, error)
 	// Retention sweep target, deliberately batched. Steady state deletes a day's
 	// worth of rows, but the FIRST sweep after upgrading an existing install has
 	// to clear the entire pre-2.0.3 update_history backlog, which was never pruned
@@ -371,6 +377,7 @@ type Querier interface {
 	GetHostRepositoriesByHostID(ctx context.Context, hostID string) ([]GetHostRepositoriesByHostIDRow, error)
 	GetHostRepositoriesForRepo(ctx context.Context, repositoryID string) ([]GetHostRepositoriesForRepoRow, error)
 	GetHostRepositoryCountByHostIDs(ctx context.Context, dollar_1 []string) ([]GetHostRepositoryCountByHostIDsRow, error)
+	GetHostSecurityEvent(ctx context.Context, arg GetHostSecurityEventParams) (HostSecurityEvent, error)
 	GetHostSecurityEventsByIDs(ctx context.Context, ids []string) ([]HostSecurityEvent, error)
 	// Host security watchdog (000067).
 	GetHostSecuritySalt(ctx context.Context, hostID string) (HostSecuritySalt, error)
@@ -416,6 +423,7 @@ type Querier interface {
 	GetNotificationRouteByID(ctx context.Context, id string) (NotificationRoute, error)
 	GetOSDistribution(ctx context.Context) ([]GetOSDistributionRow, error)
 	GetOSDistributionByTypeAndVersion(ctx context.Context) ([]GetOSDistributionByTypeAndVersionRow, error)
+	GetOpenHostSecurityEventByKey(ctx context.Context, arg GetOpenHostSecurityEventByKeyParams) (HostSecurityEvent, error)
 	GetPackageByID(ctx context.Context, id string) (Package, error)
 	GetPackageByName(ctx context.Context, name string) (Package, error)
 	// Off-fast-path resolver for names BulkUpsertPackages could not return (see
@@ -540,7 +548,19 @@ type Querier interface {
 	ListDockerHostsPaginated(ctx context.Context, arg ListDockerHostsPaginatedParams) ([]ListDockerHostsPaginatedRow, error)
 	ListDockerImageChecksByHost(ctx context.Context, hostID string) ([]ListDockerImageChecksByHostRow, error)
 	ListExistingHostApiIDs(ctx context.Context, dollar_1 []string) ([]string, error)
-	ListFleetSecurityHourly(ctx context.Context, hour pgtype.Timestamp) ([]ListFleetSecurityHourlyRow, error)
+	// Which of the given addresses failed logins on at least min_hosts watched
+	// hosts since the given time. Counts hosts the same way as ListFleetAttackers.
+	ListFleetAttackerIPsAmong(ctx context.Context, arg ListFleetAttackerIPsAmongParams) ([]string, error)
+	// Addresses that failed logins on at least min_hosts watched hosts since the
+	// given time, most hosts first. host_names line up with host_ids.
+	ListFleetAttackers(ctx context.Context, arg ListFleetAttackersParams) ([]ListFleetAttackersRow, error)
+	// The newest open events across hosts whose watchdog is on, worst first.
+	ListFleetOpenSecurityEvents(ctx context.Context, limit int32) ([]ListFleetOpenSecurityEventsRow, error)
+	// Every host with the watchdog on: its state (NULL until the first report),
+	// the latest report's coverage and its open event counts.
+	ListFleetSecurityHosts(ctx context.Context) ([]ListFleetSecurityHostsRow, error)
+	// Risk and activity across every host, in hour or day buckets.
+	ListFleetSecurityTrend(ctx context.Context, arg ListFleetSecurityTrendParams) ([]ListFleetSecurityTrendRow, error)
 	ListHostContainerPorts(ctx context.Context, hostID string) ([][]byte, error)
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
@@ -571,6 +591,9 @@ type Querier interface {
 	ListOpenHostSecurityEventKeys(ctx context.Context, hostID string) ([]ListOpenHostSecurityEventKeysRow, error)
 	// Open events on hosts whose watchdog is on, for the security monitor.
 	ListOpenHostSecurityEventsForAlerts(ctx context.Context, types []string) ([]ListOpenHostSecurityEventsForAlertsRow, error)
+	// Open events seen since the given time on hosts whose watchdog is on, for
+	// grouping into incidents.
+	ListOpenSecurityEventsSince(ctx context.Context, arg ListOpenSecurityEventsSinceParams) ([]ListOpenSecurityEventsSinceRow, error)
 	ListOrphanedContainers(ctx context.Context) ([]ListOrphanedContainersRow, error)
 	ListOrphanedImages(ctx context.Context) ([]ListOrphanedImagesRow, error)
 	ListOrphanedPackages(ctx context.Context) ([]ListOrphanedPackagesRow, error)
@@ -602,6 +625,9 @@ type Querier interface {
 	ListRoles(ctx context.Context) ([]RolePermission, error)
 	ListScheduledReports(ctx context.Context) ([]ScheduledReport, error)
 	ListScheduledReportsDue(ctx context.Context, nextRunAt pgtype.Timestamp) ([]ScheduledReport, error)
+	// Open incidents, then those resolved since the given time, newest first.
+	// host_names line up with host_ids; a deleted host shows its id.
+	ListSecurityIncidents(ctx context.Context, arg ListSecurityIncidentsParams) ([]ListSecurityIncidentsRow, error)
 	ListSessionsByUserID(ctx context.Context, userID string) ([]UserSession, error)
 	ListStalledComplianceScans(ctx context.Context, startedAt pgtype.Timestamp) ([]ListStalledComplianceScansRow, error)
 	ListStalledComplianceScansWithDetails(ctx context.Context, startedAt pgtype.Timestamp) ([]ListStalledComplianceScansWithDetailsRow, error)
@@ -648,6 +674,7 @@ type Querier interface {
 	// Closes open events of the given types that no report has repeated for
 	// quiet_s seconds. Only called while a report proves the check still runs.
 	ResolveQuietHostSecurityEvents(ctx context.Context, arg ResolveQuietHostSecurityEventsParams) (int64, error)
+	ResolveQuietSecurityIncidents(ctx context.Context, arg ResolveQuietSecurityIncidentsParams) (int64, error)
 	ResolveWindowsPatchTargets(ctx context.Context, arg ResolveWindowsPatchTargetsParams) ([]ResolveWindowsPatchTargetsRow, error)
 	RevokeAllSessionsForUser(ctx context.Context, userID string) error
 	RevokeAllSessionsForUserExcept(ctx context.Context, arg RevokeAllSessionsForUserExceptParams) error
@@ -656,6 +683,7 @@ type Querier interface {
 	RevokeTrustedDeviceByID(ctx context.Context, arg RevokeTrustedDeviceByIDParams) error
 	SetHostAwaitingPostPatchReport(ctx context.Context, arg SetHostAwaitingPostPatchReportParams) error
 	SetHostPatchRebootPending(ctx context.Context, arg SetHostPatchRebootPendingParams) error
+	// Accepting never downgrades a pinned key.
 	SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error
 	SetNewsletterSubscribed(ctx context.Context, id string) error
 	SetPatchRunPolicySnapshot(ctx context.Context, arg SetPatchRunPolicySnapshotParams) error
@@ -667,6 +695,9 @@ type Querier interface {
 	// Learns a key (source=learned) or refreshes last_seen; never downgrades
 	// an accepted or pinned key.
 	TouchHostSecurityBaselineKey(ctx context.Context, arg TouchHostSecurityBaselineKeyParams) error
+	// Keeps an open incident alive while one of its hosts still shows the
+	// indicator, without opening a new one.
+	TouchOpenSecurityIncident(ctx context.Context, arg TouchOpenSecurityIncidentParams) (int64, error)
 	TouchTrustedDeviceLastUsed(ctx context.Context, arg TouchTrustedDeviceLastUsedParams) error
 	UpdateAlert(ctx context.Context, id string) error
 	UpdateAlertAssignment(ctx context.Context, arg UpdateAlertAssignmentParams) error
@@ -699,6 +730,8 @@ type Querier interface {
 	UpdateHostNotes(ctx context.Context, arg UpdateHostNotesParams) error
 	UpdateHostPing(ctx context.Context, id string) error
 	UpdateHostPrimaryInterface(ctx context.Context, arg UpdateHostPrimaryInterfaceParams) error
+	// Pin or unpin a key that is already known; never creates one.
+	UpdateHostSecurityBaselineKeySource(ctx context.Context, arg UpdateHostSecurityBaselineKeySourceParams) (int64, error)
 	UpdateHostSecuritySettings(ctx context.Context, arg UpdateHostSecuritySettingsParams) error
 	// Task IDs recur across runs, so only the newest row for a job_id is the current run.
 	UpdateJobHistoryCompleted(ctx context.Context, jobID string) error
@@ -788,6 +821,10 @@ type Querier interface {
 	UpsertDockerImageCheck(ctx context.Context, arg UpsertDockerImageCheckParams) error
 	UpsertDockerNetwork(ctx context.Context, arg UpsertDockerNetworkParams) error
 	UpsertDockerVolume(ctx context.Context, arg UpsertDockerVolumeParams) error
+	// Records failed logins from one address on one host. A row last seen before
+	// restart_before starts counting again, so first_seen and failures describe
+	// the current wave of attempts, not every attempt in the last 30 days.
+	UpsertHostSecurityAttackIP(ctx context.Context, arg UpsertHostSecurityAttackIPParams) error
 	UpsertHostSecurityBaseline(ctx context.Context, arg UpsertHostSecurityBaselineParams) error
 	// Opens an event, or bumps the open event with the same condition_key.
 	UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error)
@@ -835,6 +872,9 @@ type Querier interface {
 	// committed after the statement began.
 	UpsertRepository(ctx context.Context, arg UpsertRepositoryParams) (string, error)
 	UpsertRolePermissions(ctx context.Context, arg UpsertRolePermissionsParams) (RolePermission, error)
+	// Opens an incident, or adds hosts and events to the open one with the same
+	// kind and indicator.
+	UpsertSecurityIncident(ctx context.Context, arg UpsertSecurityIncidentParams) (UpsertSecurityIncidentRow, error)
 }
 
 var _ Querier = (*Queries)(nil)

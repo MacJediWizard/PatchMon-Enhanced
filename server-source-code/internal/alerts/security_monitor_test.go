@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -357,5 +358,156 @@ func TestSecurityMonitor_AlertsDisabledSendsNothing(t *testing.T) {
 		VALUES ('ev1', $1, 'tmp_exec', 'critical', 'tmp_exec:x', '{}')`, e.host)
 	if got := e.run(0); len(got) != 0 {
 		t.Fatalf("alerts are off; got %v", eventTypes(got))
+	}
+}
+
+// addHost adds another watched host for checks across hosts.
+func (e *monitorEnv) addHost(name string) string {
+	e.t.Helper()
+	id := "sec-" + uuid.NewString()
+	e.sql(`INSERT INTO hosts (id, friendly_name, os_type, os_version, updated_at, api_id, api_key, security_enabled)
+		VALUES ($1, $2, 'linux', '1', now(), $1, $1, true)`, id, name)
+	return id
+}
+
+func metaHostIDs(t *testing.T, p notifications.NotificationDeliverPayload) []string {
+	t.Helper()
+	if _, ok := p.Metadata["host_id"]; ok {
+		t.Errorf("%s: an alert about several hosts must not carry host_id: %v", p.EventType, p.Metadata)
+	}
+	ids := notifications.MetadataHostIDs(p.Metadata)
+	slices.Sort(ids)
+	return ids
+}
+
+func TestSecurityMonitor_FleetAttacker(t *testing.T) {
+	e := newMonitorEnv(t)
+	db2, db3 := e.addHost("db2"), e.addHost("db3")
+	want := []string{e.host, db2, db3}
+	slices.Sort(want)
+	for _, h := range want {
+		e.sql(`INSERT INTO host_security_attack_ips (ip, host_id, first_seen, last_seen, failures) VALUES ('203.0.113.50', $1, $2, $2, 4)`, h, e.start)
+	}
+
+	var got []notifications.NotificationDeliverPayload
+	for _, p := range e.run(0) {
+		if p.EventType == "security_fleet_attacker" {
+			got = append(got, p)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("want one attacker notification, got %d", len(got))
+	}
+	p := got[0]
+	if p.ReferenceID != "fa:203.0.113.50" || p.Title != "203.0.113.50 is trying to log in to 3 hosts" {
+		t.Errorf("reference %q title %q", p.ReferenceID, p.Title)
+	}
+	if !strings.Contains(p.Message, "12 failed logins from 203.0.113.50 on ") || !strings.Contains(p.Message, "db2") {
+		t.Errorf("message %q", p.Message)
+	}
+	if ids := metaHostIDs(t, p); !slices.Equal(ids, want) {
+		t.Errorf("host_ids %v, want %v", ids, want)
+	}
+	if n := e.activeAlerts("security_fleet_attacker"); n != 1 {
+		t.Fatalf("active = %d", n)
+	}
+
+	// Two hosts age out of the window: no longer several hosts, so it clears,
+	// and the resolved event names the same hosts for host-filtered routes.
+	e.sql(`UPDATE host_security_attack_ips SET last_seen = $1 WHERE host_id <> $2`, e.start.Add(-25*time.Hour), e.host)
+	var resolved []notifications.NotificationDeliverPayload
+	for _, p := range e.run(5 * time.Minute) {
+		if p.EventType == "security_fleet_attacker_resolved" {
+			resolved = append(resolved, p)
+		}
+	}
+	if len(resolved) != 1 {
+		t.Fatalf("want one resolved notification, got %d", len(resolved))
+	}
+	if ids := metaHostIDs(t, resolved[0]); !slices.Equal(ids, want) {
+		t.Errorf("resolved host_ids %v, want %v", ids, want)
+	}
+	if n := e.activeAlerts("security_fleet_attacker"); n != 0 {
+		t.Fatalf("still active: %d", n)
+	}
+}
+
+func TestSecurityMonitor_Incident(t *testing.T) {
+	e := newMonitorEnv(t)
+	db2 := e.addHost("db2")
+	want := []string{e.host, db2}
+	slices.Sort(want)
+	e.sql(`INSERT INTO security_incidents (id, kind, indicator, host_ids, event_ids, first_seen, last_seen)
+		VALUES ('inc-prog', 'tmp_program', 'abc123', $1, '{e1,e2}', $2, $2),
+		       ('inc-ip', 'source_ip', '198.51.100.7', $1, '{e3,e4}', $2, $2)`, want, e.start)
+
+	got := map[string]notifications.NotificationDeliverPayload{}
+	for _, p := range e.run(0) {
+		if p.EventType == "security_incident" {
+			got[p.ReferenceID] = p
+		}
+	}
+	prog, ip := got["inc:inc-prog"], got["inc:inc-ip"]
+	if len(got) != 2 {
+		t.Fatalf("want two incident notifications, got %v", got)
+	}
+	if prog.Severity != "critical" || prog.Title != "The same program ran from a temp folder on 2 hosts" || !strings.Contains(prog.Message, "sha256 abc123") {
+		t.Errorf("program incident: %s %q %q", prog.Severity, prog.Title, prog.Message)
+	}
+	if ip.Severity != "warning" || ip.Title != "Repeated failed logins from 198.51.100.7 on 2 hosts" {
+		t.Errorf("address incident: %s %q", ip.Severity, ip.Title)
+	}
+	for _, p := range got {
+		if ids := metaHostIDs(t, p); !slices.Equal(ids, want) {
+			t.Errorf("%s host_ids %v, want %v", p.ReferenceID, ids, want)
+		}
+	}
+	if got := e.run(time.Minute); len(got) != 0 {
+		t.Fatalf("an open incident must not notify again: %v", eventTypes(got))
+	}
+
+	e.sql(`UPDATE security_incidents SET status = 'resolved', resolved_at = now() WHERE id = 'inc-prog'`)
+	res := e.run(2 * time.Minute)
+	if len(res) != 1 || res[0].EventType != "security_incident_resolved" || res[0].ReferenceID != "inc:inc-prog" {
+		t.Fatalf("resolve run: %v", eventTypes(res))
+	}
+	if n := e.activeAlerts("security_incident"); n != 1 {
+		t.Fatalf("the other incident stays open; active = %d", n)
+	}
+}
+
+func TestSecurityMonitor_IncidentReachesRoutesFilteredByHost(t *testing.T) {
+	e := newMonitorEnv(t)
+	db2, other := e.addHost("db2"), e.addHost("mail")
+	hosts := []string{e.host, db2}
+	slices.Sort(hosts)
+	for _, r := range []struct{ id, host string }{{"only-db2", db2}, {"only-mail", other}} {
+		e.sql(`INSERT INTO notification_destinations (id, channel_type, display_name, config_encrypted, enabled)
+			VALUES ($1, 'webhook', $1, '{}', true)`, r.id)
+		e.sql(`INSERT INTO notification_routes (id, destination_id, event_types, min_severity, enabled, host_ids)
+			VALUES ($1, $1, '["*"]', 'informational', true, jsonb_build_array($2::text))`, r.id, r.host)
+	}
+	e.sql(`INSERT INTO security_incidents (id, kind, indicator, host_ids, event_ids, first_seen, last_seen)
+		VALUES ('inc-1', 'listener', 'tcp:4444 nc', $1, '{e1,e2}', $2, $2)`, hosts, e.start)
+
+	sent := map[string]int{}
+	for _, p := range e.run(0) {
+		if p.EventType == "security_incident" {
+			sent[p.DestinationID]++
+		}
+	}
+	if sent["only-db2"] != 1 || sent["only-mail"] != 0 || sent["test-dest"] != 1 {
+		t.Fatalf("deliveries by destination: %v", sent)
+	}
+
+	e.sql(`UPDATE security_incidents SET status = 'resolved', resolved_at = now() WHERE id = 'inc-1'`)
+	sent = map[string]int{}
+	for _, p := range e.run(time.Minute) {
+		if p.EventType == "security_incident_resolved" {
+			sent[p.DestinationID]++
+		}
+	}
+	if sent["only-db2"] != 1 || sent["only-mail"] != 0 {
+		t.Fatalf("resolved deliveries by destination: %v", sent)
 	}
 }

@@ -802,7 +802,8 @@ CREATE TABLE IF NOT EXISTS host_security_reports (
     posture TEXT NOT NULL,
     factors JSONB NOT NULL DEFAULT '[]',
     collector_status JSONB NOT NULL DEFAULT '{}',
-    metrics JSONB NOT NULL DEFAULT '{}'
+    metrics JSONB NOT NULL DEFAULT '{}',
+    collector_reasons JSONB NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_host_security_reports_host_collected ON host_security_reports (host_id, collected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_host_security_reports_received ON host_security_reports (received_at);
@@ -879,6 +880,37 @@ CREATE TABLE IF NOT EXISTS host_security_hourly (
     PRIMARY KEY (host_id, hour)
 );
 CREATE INDEX IF NOT EXISTS idx_host_security_hourly_hour ON host_security_hourly (hour);
+
+-- One row per address and host that saw failed logins from it (30-day TTL).
+CREATE TABLE IF NOT EXISTS host_security_attack_ips (
+    ip TEXT NOT NULL,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    first_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    failures BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (ip, host_id)
+);
+CREATE INDEX IF NOT EXISTS idx_host_security_attack_ips_last ON host_security_attack_ips (last_seen);
+
+-- The same indicator seen on two or more hosts within 30 minutes.
+CREATE TABLE IF NOT EXISTS security_incidents (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('source_ip', 'tmp_program', 'config_change', 'listener')),
+    indicator TEXT NOT NULL,
+    host_ids TEXT[] NOT NULL DEFAULT '{}',
+    event_ids TEXT[] NOT NULL DEFAULT '{}',
+    first_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+    resolved_at TIMESTAMP(3),
+    ai_title TEXT,
+    ai_summary TEXT,
+    ai_run_id TEXT,
+    created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_security_incidents_open ON security_incidents (kind, indicator) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_security_incidents_last ON security_incidents (last_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_host_security_events_open_last ON host_security_events (last_seen) WHERE resolved_at IS NULL;
 
 -- patch_policy_assignments
 CREATE TABLE IF NOT EXISTS patch_policy_assignments (
