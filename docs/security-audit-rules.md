@@ -12,6 +12,18 @@ auditd only records what its rules ask for. Without the PatchMon rules these
 checks show **unavailable** with the reason, for example "auditd is not
 running" or "the PatchMon audit rules are not loaded".
 
+These three checks exist only on Linux. On FreeBSD and Windows hosts they
+show **unsupported** with the reason, and the Install audit rules button
+answers that rules can only be installed on Linux. The other checks still
+run there:
+
+| Check | FreeBSD | Windows |
+|---|---|---|
+| Listening ports | yes (sockstat) | yes |
+| Config file changes | yes (master.passwd, sudoers, sshd_config, rc.conf and more) | the hosts file only |
+| Processes | yes, with open-file counts | yes, with handle counts of 10,000 or more |
+| SSH login failures | yes (/var/log/auth.log) | unsupported |
+
 ## What the agent sends, and what it never sends
 
 - It reads only events tagged with the keys `pm_priv`, `pm_file` and

@@ -322,11 +322,17 @@ func checkStr(field, v string) error {
 	return nil
 }
 
+// checkPath accepts absolute paths: "/etc/hosts", or a Windows drive path
+// with forward slashes ("C:/Windows/System32/drivers/etc/hosts").
 func checkPath(field, v string) error {
-	if !strings.HasPrefix(v, "/") {
+	if !strings.HasPrefix(v, "/") && !isDrivePath(v) {
 		return invalidf("%s must be an absolute path", field)
 	}
 	return checkStr(field, v)
+}
+
+func isDrivePath(v string) bool {
+	return len(v) >= 3 && v[1] == ':' && v[2] == '/' && (v[0]|0x20) >= 'a' && (v[0]|0x20) <= 'z'
 }
 
 func checkSHA(field, v string) error {
@@ -681,7 +687,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				clean = false
 				events = append(events, secEvent{"config_drift", "warning", "cfg:" + hostID + ":" + cf.Path,
 					map[string]any{"path": cf.Path, "sha256": cf.SHA256, "mode": cf.Mode, "owner": cf.Owner, "pkg": cf.Pkg}})
-				if cf.Path == "/etc/shadow" {
+				if security.IsPasswordFile(cf.Path) {
 					events = append(events, secEvent{"password_change", "warning", "pw:" + hostID, map[string]any{"path": cf.Path}})
 				}
 			}

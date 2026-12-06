@@ -9,3 +9,6 @@ func NewHost(stateDir string) Host {
 	h.auditctl = systemAuditctl
 	return h
 }
+
+// unsupportedChecks is empty: Linux runs every check.
+var unsupportedChecks = map[string]string{}

@@ -4,33 +4,16 @@ package security
 
 import (
 	"bufio"
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"patchmon-agent/pkg/models"
-)
-
-// Limits that keep a report inside the server's bounds.
-const (
-	maxListeners = 2000
-	maxConfigs   = 1000
-	maxConfigLen = 16 << 20 // skip hashing files larger than 16 MiB
-	maxHighFD    = 50
-	// highFDFloor is the smallest open-file count reported. The server applies
-	// its own threshold (default 100) for scoring.
-	highFDFloor = 100
 )
 
 // configGlobs are the files watched for changes: accounts, sudo, SSH,
@@ -44,72 +27,6 @@ var configGlobs = []string{
 	"/etc/pam.d/sshd", "/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/pam.d/system-auth",
 }
 
-// pkgDB answers which package owns a file and when a package last changed.
-type pkgDB interface {
-	Owner(ctx context.Context, path string) string
-	ChangedAt(ctx context.Context, pkg string) *time.Time
-}
-
-// procHost collects from a Linux-style /proc and /etc under root. root is
-// "/" in production and a fixture directory in tests.
-type procHost struct {
-	root     string
-	pkgs     pkgDB
-	journal  journal
-	stateDir string // where read positions are saved; "" keeps them in memory
-	now      func() time.Time
-
-	mu      sync.Mutex
-	owners  map[string]string // exe or config path -> package ("" = none)
-	configs map[string]Config // path -> last result, reused while the file is unchanged
-
-	authMu  sync.Mutex
-	authPos *authPos // nil until loaded from stateDir
-
-	auditctl   func(context.Context) (string, error) // lists loaded audit rules; nil = unknown
-	auditMu    sync.Mutex
-	auditPos   *auditPos   // nil until loaded from stateDir
-	auditBatch *auditBatch // this report's shared read of the audit log
-}
-
-func newProcHost(root string, pkgs pkgDB, j journal, stateDir string) *procHost {
-	return &procHost{root: root, pkgs: pkgs, journal: j, stateDir: stateDir, now: time.Now,
-		owners: map[string]string{}, configs: map[string]Config{}}
-}
-
-func (h *procHost) path(p string) string { return filepath.Join(h.root, p) }
-
-// Collect implements Host.
-func (h *procHost) Collect(ctx context.Context, check string, env Env) Result {
-	switch check {
-	case Auth:
-		return h.auth(ctx, env)
-	case Privesc, FileAccess, TmpExec:
-		return h.audit(ctx, check, env)
-	case Listeners:
-		ls, err := h.listeners(ctx)
-		if err != nil {
-			return Result{Status: StatusError, Reason: err.Error()}
-		}
-		return Result{Status: StatusOK, Data: ls, Hashed: true}
-	case Configs:
-		cs, err := h.configsCheck(ctx)
-		if err != nil {
-			return Result{Status: StatusError, Reason: err.Error()}
-		}
-		return Result{Status: StatusOK, Data: cs, Hashed: true}
-	case Processes:
-		ps, err := h.processes()
-		if err != nil {
-			return Result{Status: StatusError, Reason: err.Error()}
-		}
-		return Result{Status: StatusOK, Data: ps}
-	default:
-		return unsupported("not available in this agent version")
-	}
-}
-
-// System implements Host.
 func (h *procHost) System() *models.SecuritySystem {
 	s := &models.SecuritySystem{}
 	if b, err := os.ReadFile(h.path("/proc/sys/kernel/osrelease")); err == nil {
@@ -231,7 +148,6 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 		}
 	}
 
-	seen := map[string]bool{}
 	out := make([]Listener, 0, len(socks))
 	for _, s := range socks {
 		l := Listener{Proto: s.proto, Addr: s.addr, Port: s.port}
@@ -241,21 +157,9 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 				l.Pkg = h.owner(ctx, strings.TrimSuffix(exe, " (deleted)"))
 			}
 		}
-		k := l.Proto + "|" + l.Addr + "|" + strconv.Itoa(l.Port) + "|" + l.Proc
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
 		out = append(out, l)
 	}
-	slices.SortFunc(out, func(a, b Listener) int {
-		return cmp.Or(cmp.Compare(a.Proto, b.Proto), cmp.Compare(a.Port, b.Port),
-			cmp.Compare(a.Addr, b.Addr), cmp.Compare(a.Proc, b.Proc), cmp.Compare(a.Pkg, b.Pkg))
-	})
-	if len(out) > maxListeners {
-		out = out[:maxListeners]
-	}
-	return out, nil
+	return finishListeners(out), nil
 }
 
 func (h *procHost) comm(pid string) string {
@@ -266,80 +170,7 @@ func (h *procHost) comm(pid string) string {
 	return cleanString(strings.TrimSpace(string(b)))
 }
 
-// owner returns the package owning path, cached for the agent's lifetime.
-func (h *procHost) owner(ctx context.Context, path string) string {
-	if h.pkgs == nil || path == "" {
-		return ""
-	}
-	h.mu.Lock()
-	pkg, ok := h.owners[path]
-	h.mu.Unlock()
-	if ok {
-		return pkg
-	}
-	pkg = cleanString(h.pkgs.Owner(ctx, path))
-	h.mu.Lock()
-	h.owners[path] = pkg
-	h.mu.Unlock()
-	return pkg
-}
-
-func (h *procHost) configsCheck(ctx context.Context) ([]Config, error) {
-	var paths []string
-	for _, g := range configGlobs {
-		matches, err := filepath.Glob(h.path(g))
-		if err != nil {
-			continue
-		}
-		for _, m := range matches {
-			rel, err := filepath.Rel(h.root, m)
-			if err != nil {
-				continue
-			}
-			paths = append(paths, "/"+filepath.ToSlash(rel))
-		}
-	}
-	slices.Sort(paths)
-	paths = slices.Compact(paths)
-
-	out := make([]Config, 0, len(paths))
-	current := make(map[string]Config, len(paths))
-	for _, p := range paths {
-		if len(out) == maxConfigs {
-			break
-		}
-		fi, err := os.Lstat(h.path(p))
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxConfigLen {
-			continue
-		}
-		sum, err := fileSHA256(h.path(p))
-		if err != nil {
-			continue
-		}
-		c := Config{Path: p, SHA256: sum, Mode: fmt.Sprintf("%04o", unixMode(fi.Mode())), Owner: fileOwner(fi)}
-		h.mu.Lock()
-		prev, had := h.configs[p]
-		h.mu.Unlock()
-		if had && prev.SHA256 == sum {
-			c.Pkg, c.PkgChangedAt = prev.Pkg, prev.PkgChangedAt
-		} else {
-			// Content changed (or first look): ask the package manager whether a
-			// package update explains it.
-			c.Pkg = h.owner(ctx, p)
-			if c.Pkg != "" && h.pkgs != nil {
-				c.PkgChangedAt = h.pkgs.ChangedAt(ctx, c.Pkg)
-			}
-		}
-		current[p] = c
-		out = append(out, c)
-	}
-	h.mu.Lock()
-	h.configs = current
-	h.mu.Unlock()
-	return out, nil
-}
-
-func (h *procHost) processes() (*ProcessStats, error) {
+func (h *procHost) processes(context.Context) (*ProcessStats, error) {
 	pids, err := h.pids()
 	if err != nil {
 		return nil, err
@@ -361,50 +192,8 @@ func (h *procHost) processes() (*ProcessStats, error) {
 		}
 		ps.HighFD = append(ps.HighFD, HighFD{Name: h.comm(pid), FDs: len(fds)})
 	}
-	slices.SortFunc(ps.HighFD, func(a, b HighFD) int {
-		return cmp.Or(cmp.Compare(b.FDs, a.FDs), cmp.Compare(a.Name, b.Name))
-	})
-	if len(ps.HighFD) > maxHighFD {
-		ps.HighFD = ps.HighFD[:maxHighFD]
-	}
+	ps.HighFD = finishHighFD(ps.HighFD)
 	return ps, nil
-}
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, maxConfigLen)); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// unixMode converts a Go FileMode to the classic octal permission bits.
-func unixMode(m os.FileMode) uint32 {
-	v := uint32(m.Perm())
-	if m&os.ModeSetuid != 0 {
-		v |= 0o4000
-	}
-	if m&os.ModeSetgid != 0 {
-		v |= 0o2000
-	}
-	if m&os.ModeSticky != 0 {
-		v |= 0o1000
-	}
-	return v
-}
-
-// cleanString drops NUL bytes and caps length to the server's 4096 limit.
-func cleanString(s string) string {
-	s = strings.ReplaceAll(s, "\x00", "")
-	if len(s) > 4096 {
-		s = s[:4096]
-	}
-	return s
 }
 
 // systemPkgDB asks dpkg or rpm, whichever is installed.

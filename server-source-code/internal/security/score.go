@@ -112,9 +112,18 @@ type Context struct {
 }
 
 var defaultCriticalConfigs = map[string]struct{}{
-	"/etc/shadow":          {},
-	"/etc/sudoers":         {},
-	"/etc/ssh/sshd_config": {},
+	"/etc/shadow":            {},
+	"/etc/master.passwd":     {}, // FreeBSD's password hashes
+	"/etc/sudoers":           {},
+	"/usr/local/etc/sudoers": {}, // FreeBSD ports sudo
+	"/etc/ssh/sshd_config":   {},
+}
+
+// IsPasswordFile reports whether path holds password hashes, so a change to
+// it means a password changed: /etc/shadow on Linux, /etc/master.passwd on
+// FreeBSD.
+func IsPasswordFile(path string) bool {
+	return path == "/etc/shadow" || path == "/etc/master.passwd"
 }
 
 // Score computes the deterministic, explainable risk score for one report.
@@ -167,7 +176,7 @@ func Score(in Input) (risk int, factors []Factor) {
 
 	pwChanged := in.PasswordChange
 	for _, c := range in.ConfigChanges {
-		if c.Path == "/etc/shadow" {
+		if IsPasswordFile(c.Path) {
 			pwChanged = true
 		}
 	}

@@ -400,6 +400,8 @@ func TestSecurityIngestRejects(t *testing.T) {
 		"status":    report(salt, func(r *SecurityReport) { r.Collectors[CollectorAuth] = SecurityCollectorResult{Status: "fine"} }),
 		"sha":       report(salt, with(CollectorTmpExec, map[string]any{"execs": []map[string]any{{"path": "/tmp/x", "sha256": "zz"}}}, "")),
 		"relpath":   report(salt, with(CollectorConfigs, []map[string]any{{"path": "etc/passwd", "sha256": testSHA}}, "")),
+		"backslash": report(salt, with(CollectorConfigs, []map[string]any{{"path": `C:\Windows\hosts`, "sha256": testSHA}}, "")),
+		"drive-rel": report(salt, with(CollectorConfigs, []map[string]any{{"path": "C:hosts", "sha256": testSHA}}, "")),
 		"port":      report(salt, with(CollectorListeners, []map[string]any{{"proto": "tcp", "port": 70000}}, "")),
 		"proto":     report(salt, with(CollectorListeners, []map[string]any{{"proto": "icmp", "port": 1}}, "")),
 		"ip":        report(salt, with(CollectorAuth, map[string]any{"by_source": []map[string]any{{"ip": "not-an-ip"}}}, "")),
@@ -500,5 +502,36 @@ func TestSecurityIngestSerialisesConcurrentReports(t *testing.T) {
 		if b.N != n {
 			t.Fatalf("baseline %s has n=%d, want %d", b.Metric, b.N, n)
 		}
+	}
+}
+
+func TestCheckPath(t *testing.T) {
+	for path, ok := range map[string]bool{
+		"/etc/hosts": true, "C:/Windows/System32/drivers/etc/hosts": true, "d:/x": true,
+		"etc/hosts": false, "C:hosts": false, `C:\Windows\hosts`: false, "1:/x": false, "": false, "C:": false,
+	} {
+		if err := checkPath("p", path); (err == nil) != ok {
+			t.Errorf("checkPath(%q) = %v", path, err)
+		}
+	}
+}
+
+func TestSecurityIngestFreeBSDAndWindowsConfigs(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	if _, err := s.Ingest(ctx, host, report(salt)); err != nil {
+		t.Fatal(err)
+	}
+	learned(t, d, host)
+	if _, err := s.Ingest(ctx, host, report(salt,
+		with(CollectorConfigs, []map[string]any{
+			{"path": "/etc/master.passwd", "sha256": sha('d'), "mode": "0600", "owner": "root:wheel"},
+			{"path": "C:/Windows/System32/drivers/etc/hosts", "sha256": sha('e')},
+		}, "h-cfg-bsd"))); err != nil {
+		t.Fatal(err)
+	}
+	ev := openEvents(t, ctx, d, host)
+	if ev["pw:"+host] != 1 || ev["cfg:"+host+":/etc/master.passwd"] != 1 || ev["cfg:"+host+":C:/Windows/System32/drivers/etc/hosts"] != 1 {
+		t.Fatalf("want drift on both files and a password change, got %v", ev)
 	}
 }
