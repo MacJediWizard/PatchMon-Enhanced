@@ -204,16 +204,14 @@ func TestProcHostProcesses(t *testing.T) {
 	}
 }
 
-func TestProcHostSystemAndUnsupported(t *testing.T) {
+func TestProcHostSystemAndUnknownCheck(t *testing.T) {
 	h := newProcHost(fixtureRoot(t), nil, nil, "")
 	s := h.System()
 	if s.Kernel != "6.8.0-test" || s.UptimeS != 12345 || s.Load1 != 0.42 || s.MemUsedPct != 75 {
 		t.Errorf("system %+v", s)
 	}
-	for _, c := range []string{Privesc, FileAccess, TmpExec, "bogus"} {
-		if r := h.Collect(context.Background(), c, Env{}); r.Status != StatusUnsupported || r.Reason == "" {
-			t.Errorf("%s: %+v", c, r)
-		}
+	if r := h.Collect(context.Background(), "bogus", Env{}); r.Status != StatusUnsupported || r.Reason == "" {
+		t.Errorf("bogus: %+v", r)
 	}
 }
 

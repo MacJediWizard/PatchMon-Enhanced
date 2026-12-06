@@ -65,6 +65,11 @@ type procHost struct {
 
 	authMu  sync.Mutex
 	authPos *authPos // nil until loaded from stateDir
+
+	auditctl   func(context.Context) (string, error) // lists loaded audit rules; nil = unknown
+	auditMu    sync.Mutex
+	auditPos   *auditPos   // nil until loaded from stateDir
+	auditBatch *auditBatch // this report's shared read of the audit log
 }
 
 func newProcHost(root string, pkgs pkgDB, j journal, stateDir string) *procHost {
@@ -79,6 +84,8 @@ func (h *procHost) Collect(ctx context.Context, check string, env Env) Result {
 	switch check {
 	case Auth:
 		return h.auth(ctx, env)
+	case Privesc, FileAccess, TmpExec:
+		return h.audit(ctx, check, env)
 	case Listeners:
 		ls, err := h.listeners(ctx)
 		if err != nil {

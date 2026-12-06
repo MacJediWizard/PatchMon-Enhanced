@@ -1,0 +1,78 @@
+# Security watchdog: audit rules
+
+Three of the security checks read the Linux audit log, which auditd writes:
+
+| Check | What it reports | Example |
+|---|---|---|
+| Privilege escalation (`privesc`) | How many times sudo, su or pkexec was run since the last report | "sudo was used 4 times" |
+| Sensitive file changes (`file_access`) | Which watched file changed, which program changed it, and a coded name for the user | "/etc/shadow changed by /usr/sbin/vipw, user_3fa1c2d9" |
+| Programs run from temp folders (`tmp_exec`) | A program started from /tmp, /var/tmp or /dev/shm, with its sha256 when the file still exists | "/tmp/x/run.sh ran, sha256 9f2c..." |
+
+auditd only records what its rules ask for. Without the PatchMon rules these
+checks show **unavailable** with the reason, for example "auditd is not
+running" or "the PatchMon audit rules are not loaded".
+
+## What the agent sends, and what it never sends
+
+- It reads only events tagged with the keys `pm_priv`, `pm_file` and
+  `pm_tmpexec`. Everything else in the audit log is skipped.
+- It never reads command arguments. The audit records that hold them
+  (EXECVE and PROCTITLE) are skipped without being parsed, so a password
+  typed on a command line never leaves the host.
+- User names are replaced with a code such as `user_3fa1c2d9`. Each host has
+  its own key for this, so the same person gets a different code on each
+  host. Without a key the user is left out.
+- The agent never changes the audit rules on its own.
+
+## Installing the rules
+
+Requires auditd: `apt install auditd` on Debian and Ubuntu, or
+`dnf install audit` on Fedora, RHEL and similar.
+
+Save the rules below as `/etc/audit/rules.d/patchmon.rules`, then load them:
+
+```sh
+sudo augenrules --load
+sudo auditctl -l | grep pm_   # should list the PatchMon rules
+```
+
+The rules:
+
+```
+## PatchMon security watchdog: built-in audit rules.
+## The PatchMon agent reads only events tagged with the pm_* keys below.
+
+## Privilege escalation: each run of sudo, su or pkexec
+-w /usr/bin/sudo -p x -k pm_priv
+-w /usr/bin/su -p x -k pm_priv
+-w /usr/bin/pkexec -p x -k pm_priv
+
+## Sensitive files: writes and permission or owner changes
+-w /etc/passwd -p wa -k pm_file
+-w /etc/shadow -p wa -k pm_file
+-w /etc/group -p wa -k pm_file
+-w /etc/gshadow -p wa -k pm_file
+-w /etc/sudoers -p wa -k pm_file
+-w /etc/sudoers.d -p wa -k pm_file
+-w /etc/ssh/sshd_config -p wa -k pm_file
+-w /etc/ld.so.preload -p wa -k pm_file
+-w /etc/pam.d -p wa -k pm_file
+-w /root/.ssh -p wa -k pm_file
+
+## Programs run from temporary directories
+-w /tmp -p x -k pm_tmpexec
+-w /var/tmp -p x -k pm_tmpexec
+-w /dev/shm -p x -k pm_tmpexec
+```
+
+Notes:
+
+- On older systems su is `/bin/su`. If `/usr/bin/su` does not exist, change
+  that line to the path `command -v su` shows.
+- A watch on a file that does not exist yet (such as `/etc/ld.so.preload`) is
+  fine as long as its folder exists. The watch starts working when the file
+  is created.
+- To remove the rules, delete the file and run `sudo augenrules --load` again.
+
+These are the only rules PatchMon uses. The agent has the same text built in,
+and a test keeps this page and the agent in step.

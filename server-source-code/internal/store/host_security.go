@@ -596,12 +596,17 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				if err := checkPath("tmp_exec path", e.Path); err != nil {
 					return nil, err
 				}
-				if err := checkSHA("tmp_exec sha256", e.SHA256); err != nil {
-					return nil, err
+				// The sha256 is empty when the program was deleted before the
+				// agent could hash it; the path then identifies it.
+				id, evidence := "path:"+e.Path, map[string]any{"path": e.Path}
+				if e.SHA256 != "" {
+					if err := checkSHA("tmp_exec sha256", e.SHA256); err != nil {
+						return nil, err
+					}
+					id, evidence["sha256"] = e.SHA256, e.SHA256
 				}
-				in.TmpExecs = append(in.TmpExecs, e.SHA256)
-				events = append(events, secEvent{"tmp_exec", "critical", "tmp:" + hostID + ":" + e.SHA256,
-					map[string]any{"path": e.Path, "sha256": e.SHA256}})
+				in.TmpExecs = append(in.TmpExecs, id)
+				events = append(events, secEvent{"tmp_exec", "critical", "tmp:" + hostID + ":" + id, evidence})
 			}
 		case CollectorListeners:
 			var ls []secListener
