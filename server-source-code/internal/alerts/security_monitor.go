@@ -1,0 +1,545 @@
+package alerts
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"time"
+
+	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
+	"github.com/jackc/pgx/v5"
+)
+
+// SecurityReferenceType marks notifications about one security watchdog
+// condition. The reference id is the condition key, so two conditions on the
+// same host (two attacking addresses, say) never merge or cancel each other.
+const SecurityReferenceType = "host_security"
+
+// securityCondition is one thing that is currently wrong on one host.
+type securityCondition struct {
+	ref      string // condition key, unique across hosts
+	hostID   string
+	hostName string
+	severity string // empty: the alert type's configured severity
+	title    string
+	message  string
+	meta     map[string]interface{}
+	hold     bool // keep the condition but send no reminders (the host is down or stale)
+}
+
+// securityData is what the checks read, loaded once per run.
+type securityData struct {
+	events   []db.ListOpenHostSecurityEventsForAlertsRow
+	hosts    []db.ListHostSecurityMonitorRowsRow
+	hostDown map[string]bool
+	now      time.Time
+}
+
+type securityCheck struct {
+	alertType       string
+	resolvedType    string
+	label           string // plain words for titles, e.g. "Brute-force login attempts"
+	defaultSeverity string
+	eventType       string // host_security_events type it mirrors; empty for state checks
+	conditions      func(securityData, map[string]activeSecurityAlert) []securityCondition
+	resolvedReason  string
+}
+
+var securityChecks = []securityCheck{
+	eventCheck("brute_force", "warning", "Brute-force login attempts", "No more failed logins from that address",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Brute-force login attempts on %s from %s", host, ev.str("ip")),
+				fmt.Sprintf("%s failed logins from %s on %s in one report.", ev.num("failures"), ev.str("ip"), host)
+		}),
+	eventCheck("tmp_exec", "critical", "Program run from a temp folder", "No new runs for 24 hours",
+		func(host string, ev evidence) (string, string) {
+			msg := fmt.Sprintf("%s ran from a temporary folder on %s.", ev.str("path"), host)
+			if sha, ok := ev["sha256"].(string); ok && sha != "" {
+				msg += " sha256 " + sha + "."
+			}
+			return fmt.Sprintf("Program run from a temp folder on %s", host), msg
+		}),
+	eventCheck("password_change", "warning", "Password file changed", "No new change for 24 hours",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Password file changed on %s", host),
+				fmt.Sprintf("%s changed on %s outside a package update.", ev.str("path"), host)
+		}),
+	eventCheck("new_listener", "warning", "New listening port", "The port is closed or now expected",
+		func(host string, ev evidence) (string, string) {
+			proc := ev.str("proc")
+			if proc == "" {
+				proc = "A program"
+			}
+			return fmt.Sprintf("New listening port %s/%s on %s", ev.str("proto"), ev.num("port"), host),
+				fmt.Sprintf("%s is listening on %s port %s (%s) on %s, which this host has not done before.", proc, ev.str("proto"), ev.num("port"), ev.str("addr"), host)
+		}),
+	eventCheck("new_auth_source", "informational", "Login from a new address", "No new logins from that address",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Login from a new address on %s", host),
+				fmt.Sprintf("Someone logged in to %s from %s, an address this host has not seen before.", host, ev.str("ip"))
+		}),
+	eventCheck("config_drift", "warning", "Config file changed", "The file is back to a known version",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Config file changed on %s", host),
+				fmt.Sprintf("%s changed on %s outside a package update.", ev.str("path"), host)
+		}),
+	eventCheck("privesc_anomaly", "warning", "Unusual sudo or su use", "sudo and su use is back to normal",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Unusual sudo or su use on %s", host),
+				fmt.Sprintf("sudo, su or pkexec ran %s times on %s in one report; it usually runs about %s times.", ev.num("count"), host, ev.num("baseline"))
+		}),
+	{
+		alertType: "security_risk_high", resolvedType: "security_risk_high_resolved",
+		label: "High security risk", defaultSeverity: "warning",
+		conditions:     riskHighConditions,
+		resolvedReason: "Risk score fell back below the clear level",
+	},
+	{
+		alertType: "security_report_stale", resolvedType: "security_report_stale_resolved",
+		label: "Security reports stopped", defaultSeverity: "warning",
+		conditions:     staleConditions,
+		resolvedReason: "Security reports arrived again",
+	},
+	{
+		alertType: "security_collector_degraded", resolvedType: "security_collector_degraded_resolved",
+		label: "Security check not working", defaultSeverity: "informational",
+		conditions:     degradedConditions,
+		resolvedReason: "The check is working again",
+	},
+}
+
+func init() {
+	for _, chk := range securityChecks {
+		notifications.RegisterCancelPair(chk.resolvedType, chk.alertType)
+	}
+}
+
+// SecurityAlertTypes lists the alert types the security monitor raises.
+func SecurityAlertTypes() []string {
+	out := make([]string, len(securityChecks))
+	for i, chk := range securityChecks {
+		out[i] = chk.alertType
+	}
+	return out
+}
+
+// eventCheck builds a check that raises one alert per open watchdog event.
+func eventCheck(eventType, severity, label, resolvedReason string, text func(host string, ev evidence) (string, string)) securityCheck {
+	return securityCheck{
+		alertType:       "security_" + eventType,
+		resolvedType:    "security_" + eventType + "_resolved",
+		label:           label,
+		defaultSeverity: severity,
+		eventType:       eventType,
+		resolvedReason:  resolvedReason,
+		conditions: func(data securityData, _ map[string]activeSecurityAlert) []securityCondition {
+			var out []securityCondition
+			for _, e := range data.events {
+				if e.Type != eventType {
+					continue
+				}
+				host := displayName(e.FriendlyName, e.Hostname, e.HostID)
+				ev := parseEvidence(e.Evidence)
+				title, msg := text(host, ev)
+				if e.Count > 1 {
+					msg += fmt.Sprintf(" Seen in %d reports since %s.", e.Count, e.FirstSeen.Time.UTC().Format(time.RFC3339))
+				}
+				out = append(out, securityCondition{
+					ref: e.ConditionKey, hostID: e.HostID, hostName: host, title: title, message: msg,
+					meta: map[string]interface{}{
+						"event_id": e.ID, "event_type": e.Type, "evidence": map[string]interface{}(ev),
+						"first_seen": e.FirstSeen.Time.UTC().Format(time.RFC3339), "count": e.Count,
+					},
+				})
+			}
+			return out
+		},
+	}
+}
+
+// riskSeverity maps a risk score to an alert severity. While the alert is
+// held open by hysteresis the score can sit in the LOW band; the configured
+// severity is used then.
+func riskSeverity(risk int) string {
+	switch security.Band(risk) {
+	case security.PostureCritical:
+		return "critical"
+	case security.PostureHigh:
+		return "error"
+	case security.PostureElevated:
+		return "warning"
+	}
+	return ""
+}
+
+func riskHighConditions(data securityData, _ map[string]activeSecurityAlert) []securityCondition {
+	var out []securityCondition
+	for _, h := range data.hosts {
+		if !h.RiskHighSince.Valid || h.Phase == security.PhaseLearning || h.RiskScore == nil {
+			continue
+		}
+		host := displayName(h.FriendlyName, h.Hostname, h.HostID)
+		risk := int(*h.RiskScore)
+		out = append(out, securityCondition{
+			ref: "risk:" + h.HostID, hostID: h.HostID, hostName: host, severity: riskSeverity(risk),
+			title:   fmt.Sprintf("High security risk on %s (score %d)", host, risk),
+			message: fmt.Sprintf("%s has a security risk score of %d (%s) since %s. Open the host's Security tab to see why.", host, risk, security.Band(risk), h.RiskHighSince.Time.UTC().Format(time.RFC3339)),
+			meta:    map[string]interface{}{"risk_score": risk, "band": security.Band(risk), "since": h.RiskHighSince.Time.UTC().Format(time.RFC3339)},
+			hold:    isSecurityStale(h, data.now),
+		})
+	}
+	return out
+}
+
+func isSecurityStale(h db.ListHostSecurityMonitorRowsRow, now time.Time) bool {
+	return security.IsStale(h.LastReportAt.Time, time.Duration(store.DefaultSecurityIntervalS)*time.Second, now)
+}
+
+// staleConditions flags hosts whose agent stopped sending security reports.
+// A host that is down already has a host_down alert, so it gets no second
+// alert; one raised before the host went down stays open without reminders.
+func staleConditions(data securityData, active map[string]activeSecurityAlert) []securityCondition {
+	var out []securityCondition
+	for _, h := range data.hosts {
+		if !isSecurityStale(h, data.now) {
+			continue
+		}
+		ref := "stale:" + h.HostID
+		down := data.hostDown[h.HostID]
+		if _, open := active[ref]; down && !open {
+			continue
+		}
+		host := displayName(h.FriendlyName, h.Hostname, h.HostID)
+		last := h.LastReportAt.Time.UTC().Format(time.RFC3339)
+		out = append(out, securityCondition{
+			ref: ref, hostID: h.HostID, hostName: host, hold: down,
+			title:   fmt.Sprintf("Security reports stopped on %s", host),
+			message: fmt.Sprintf("%s has not sent a security report since %s. The agent may be stopped, outdated or unable to reach PatchMon.", host, last),
+			meta:    map[string]interface{}{"last_report_at": last},
+		})
+	}
+	return out
+}
+
+// degradedConditions flags enabled checks whose last report said they could
+// not run.
+func degradedConditions(data securityData, _ map[string]activeSecurityAlert) []securityCondition {
+	var out []securityCondition
+	for _, h := range data.hosts {
+		var enabled map[string]bool
+		var statuses map[string]string
+		_ = json.Unmarshal(h.SecurityCollectors, &enabled)
+		_ = json.Unmarshal(h.CollectorStatus, &statuses)
+		host := displayName(h.FriendlyName, h.Hostname, h.HostID)
+		stale := isSecurityStale(h, data.now)
+		for _, c := range store.SecurityCollectors {
+			st := statuses[c]
+			if !enabled[c] || (st != security.CollectorError && st != security.CollectorUnavailable) {
+				continue
+			}
+			out = append(out, securityCondition{
+				ref: "deg:" + h.HostID + ":" + c, hostID: h.HostID, hostName: host, hold: stale,
+				title:   fmt.Sprintf("Security check %s not working on %s", c, host),
+				message: fmt.Sprintf("The %s check on %s reported %q in its last report. Open the host's Security tab for the reason.", c, host, st),
+				meta:    map[string]interface{}{"collector": c, "status": st},
+			})
+		}
+	}
+	return out
+}
+
+type dueSecurityCheck struct {
+	securityCheck
+	cfg *store.AlertConfigWithUser
+}
+
+// ProcessSecurityMonitor turns security watchdog events and host state into
+// alerts, sends reminders, and resolves alerts whose condition has cleared.
+// Each alert type runs on its own check interval.
+func ProcessSecurityMonitor(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger) (int, error) {
+	return processSecurityMonitor(ctx, d, tenantHost, emit, log, time.Now())
+}
+
+func processSecurityMonitor(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, log *slog.Logger, now time.Time) (int, error) {
+	enabled, err := IsAlertsEnabled(ctx, d)
+	if err != nil || !enabled {
+		if err == nil {
+			for _, chk := range securityChecks {
+				emit.ClearConditions(ctx, tenantHost, chk.alertType)
+			}
+		}
+		log.Debug("security_monitor: alerts disabled")
+		return 0, nil
+	}
+
+	var due []dueSecurityCheck
+	for _, chk := range securityChecks {
+		cfg, err := GetConfigForType(ctx, d, chk.alertType)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !cfg.IsEnabled) {
+			emit.ClearConditions(ctx, tenantHost, chk.alertType)
+			continue
+		}
+		if err != nil {
+			log.Debug("security_monitor: config lookup failed", "alert_type", chk.alertType, "error", err)
+			continue
+		}
+		if !emit.ClaimCheckDue(ctx, tenantHost, chk.alertType, thresholdInterval(cfg), now) {
+			continue
+		}
+		due = append(due, dueSecurityCheck{securityCheck: chk, cfg: cfg})
+	}
+	if len(due) == 0 {
+		return 0, nil
+	}
+
+	data, err := loadSecurityData(ctx, d, due, now)
+	if err != nil {
+		for _, chk := range due {
+			emit.ReleaseCheck(ctx, tenantHost, chk.alertType)
+		}
+		return 0, err
+	}
+
+	created := 0
+	for _, chk := range due {
+		n, retry, err := evaluateSecurityCheck(ctx, d, tenantHost, emit, chk, data, now)
+		if err != nil {
+			log.Warn("security_monitor: evaluation failed", "alert_type", chk.alertType, "error", err)
+		}
+		if err != nil || retry {
+			emit.ReleaseCheck(ctx, tenantHost, chk.alertType)
+		}
+		created += n
+	}
+	return created, nil
+}
+
+func loadSecurityData(ctx context.Context, d *database.DB, due []dueSecurityCheck, now time.Time) (securityData, error) {
+	data := securityData{now: now, hostDown: map[string]bool{}}
+	var eventTypes []string
+	stateChecks := false
+	for _, chk := range due {
+		if chk.eventType != "" {
+			eventTypes = append(eventTypes, chk.eventType)
+		} else {
+			stateChecks = true
+		}
+	}
+	var err error
+	if len(eventTypes) > 0 {
+		if data.events, err = d.Queries.ListOpenHostSecurityEventsForAlerts(ctx, eventTypes); err != nil {
+			return data, err
+		}
+	}
+	if stateChecks {
+		if data.hosts, err = d.Queries.ListHostSecurityMonitorRows(ctx); err != nil {
+			return data, err
+		}
+		down, err := activeAlertsByHostID(ctx, d, "host_down")
+		if err != nil {
+			return data, err
+		}
+		for id := range down {
+			data.hostDown[id] = true
+		}
+	}
+	return data, nil
+}
+
+type securityDecision struct {
+	touch, notify, reminder bool
+}
+
+// decideSecurity mirrors decideThreshold for a condition that is active now:
+// a new condition notifies once, an existing alert is touched, and a due
+// reminder is skipped while the alert is silenced.
+func decideSecurity(hasAlert, silenced, entered, reminderDue bool) securityDecision {
+	reminderDue = reminderDue && (!hasAlert || !silenced)
+	return securityDecision{
+		touch:    hasAlert,
+		notify:   (entered && !hasAlert) || reminderDue,
+		reminder: reminderDue && !entered,
+	}
+}
+
+func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, chk dueSecurityCheck, data securityData, now time.Time) (int, bool, error) {
+	active, err := activeAlertsByCondition(ctx, d, chk.alertType)
+	if err != nil {
+		return 0, false, err
+	}
+	conds := chk.conditions(data, active)
+	slices.SortFunc(conds, func(a, b securityCondition) int {
+		switch {
+		case a.ref < b.ref:
+			return -1
+		case a.ref > b.ref:
+			return 1
+		}
+		return 0
+	})
+	refs := make([]string, 0, len(conds))
+	current := make(map[string]bool, len(conds))
+	var hold []string
+	for _, c := range conds {
+		refs = append(refs, c.ref)
+		current[c.ref] = true
+		if c.hold || active[c.ref].silenced {
+			hold = append(hold, c.ref)
+		}
+	}
+	synced, err := emit.SyncConditions(ctx, tenantHost, chk.alertType, refs, reminderInterval(chk.cfg), hold, now)
+	if err != nil {
+		return 0, false, err
+	}
+	isNew := toSet(synced.Entered)
+	remind := toSet(synced.Reminded)
+	if len(synced.Left) > 0 {
+		recovered := make(map[string]time.Time, len(synced.Left))
+		for _, ref := range synced.Left {
+			recovered[ref] = now
+		}
+		emit.CancelPending(ctx, tenantHost, chk.alertType, recovered)
+	}
+
+	alertsStore := store.NewAlertsStore(d)
+	created := 0
+	var undelivered, undeliveredReminders []string
+	for _, c := range conds {
+		a, hasAlert := active[c.ref]
+		decision := decideSecurity(hasAlert, a.silenced, isNew[c.ref], remind[c.ref])
+		if decision.touch {
+			_ = d.Queries.UpdateAlert(ctx, a.id)
+		}
+		if !decision.notify || emit == nil {
+			continue
+		}
+		meta := map[string]interface{}{
+			"host_id": c.hostID, "host_name": c.hostName, "condition_key": c.ref,
+		}
+		for k, v := range c.meta {
+			meta[k] = v
+		}
+		title := c.title
+		if decision.reminder {
+			title = "Reminder: " + title
+			meta["reminder"] = true
+		}
+		severity := c.severity
+		if severity == "" {
+			severity = DefaultSeverity(chk.cfg.DefaultSeverity, chk.defaultSeverity)
+		}
+		ok := emit.EmitEventChecked(ctx, d, tenantHost, notifications.Event{
+			Type: chk.alertType, Severity: severity, Title: title, Message: c.message,
+			ReferenceType: SecurityReferenceType, ReferenceID: c.ref, Metadata: meta,
+		})
+		if !ok {
+			if decision.reminder {
+				undeliveredReminders = append(undeliveredReminders, c.ref)
+			} else {
+				undelivered = append(undelivered, c.ref)
+			}
+			continue
+		}
+		created++
+	}
+
+	for ref, a := range active {
+		if current[ref] {
+			continue
+		}
+		_ = alertsStore.UpdateResolved(ctx, a.id, nil)
+		_ = alertsStore.RecordHistory(ctx, a.id, nil, "resolved", map[string]interface{}{
+			"resolved_reason": chk.resolvedReason,
+			"system_action":   true,
+		})
+		if emit != nil {
+			emit.EmitEvent(ctx, d, tenantHost, notifications.Event{
+				Type:          chk.resolvedType,
+				Severity:      ResolveSeverity(ctx, d, chk.resolvedType, "informational"),
+				Title:         fmt.Sprintf("%s cleared on %s", chk.label, a.hostName),
+				Message:       fmt.Sprintf("%s on %s has cleared: %s.", chk.label, a.hostName, chk.resolvedReason),
+				ReferenceType: SecurityReferenceType,
+				ReferenceID:   ref,
+				Metadata:      map[string]interface{}{"host_id": a.hostID, "host_name": a.hostName, "condition_key": ref},
+			})
+		}
+	}
+	emit.ForgetConditions(ctx, tenantHost, chk.alertType, undelivered)
+	emit.RewindConditions(ctx, tenantHost, chk.alertType, undeliveredReminders)
+	return created, len(undelivered)+len(undeliveredReminders) > 0, nil
+}
+
+type activeSecurityAlert struct {
+	id       string
+	hostID   string
+	hostName string
+	silenced bool
+}
+
+// activeAlertsByCondition maps each active alert of a type to its condition key.
+func activeAlertsByCondition(ctx context.Context, d *database.DB, alertType string) (map[string]activeSecurityAlert, error) {
+	rows, err := store.NewAlertsStore(d).ActiveByTypeWithState(ctx, alertType)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]activeSecurityAlert, len(rows))
+	for _, a := range rows {
+		var meta struct {
+			ConditionKey string `json:"condition_key"`
+			HostID       string `json:"host_id"`
+			HostName     string `json:"host_name"`
+		}
+		if len(a.Metadata) == 0 || json.Unmarshal(a.Metadata, &meta) != nil || meta.ConditionKey == "" {
+			continue
+		}
+		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action)}
+	}
+	return m, nil
+}
+
+func displayName(friendly string, hostname *string, id string) string {
+	if friendly != "" {
+		return friendly
+	}
+	if hostname != nil && *hostname != "" {
+		return *hostname
+	}
+	return id
+}
+
+// evidence is an event's evidence JSON, with helpers that print missing
+// fields as "?" instead of failing.
+type evidence map[string]interface{}
+
+func parseEvidence(raw []byte) evidence {
+	ev := evidence{}
+	_ = json.Unmarshal(raw, &ev)
+	return ev
+}
+
+func (ev evidence) str(k string) string {
+	if s, ok := ev[k].(string); ok && s != "" {
+		return s
+	}
+	return "?"
+}
+
+func (ev evidence) num(k string) string {
+	switch v := ev[k].(type) {
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return fmt.Sprintf("%.1f", v)
+	case string:
+		return v
+	}
+	return "?"
+}

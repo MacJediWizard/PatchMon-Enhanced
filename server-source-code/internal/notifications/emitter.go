@@ -326,7 +326,7 @@ func (e *Emitter) injectAppLink(ctx context.Context, d *database.DB, ev Event) m
 		link = baseURL + "/patching/runs/" + ev.ReferenceID
 	case "host":
 		link = baseURL + "/hosts/" + ev.ReferenceID
-	case "alert":
+	case "alert", "host_security":
 		// Link to the host page if host_id is available, otherwise dashboard.
 		if hostID := metadataString(meta, "host_id"); hostID != "" {
 			link = baseURL + "/hosts/" + hostID

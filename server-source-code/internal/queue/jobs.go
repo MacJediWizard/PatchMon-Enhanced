@@ -56,6 +56,8 @@ const (
 	QueueScheduledReports        = "scheduled-reports"
 	TypeUpdateThresholdMonitor   = "update-threshold-monitor"
 	QueueUpdateThresholdMonitor  = "update-threshold-monitor"
+	TypeSecurityMonitor          = "security-monitor"
+	QueueSecurityMonitor         = "security-monitor"
 	TypePatchRunCleanup          = "patch-run-cleanup"
 	QueuePatchRunCleanup         = "patch-run-cleanup"
 	TypeMetricsSend              = "metrics-send"

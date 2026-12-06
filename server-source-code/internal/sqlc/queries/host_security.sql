@@ -174,7 +174,11 @@ GROUP BY hour
 ORDER BY hour;
 
 -- name: DeleteOldHostSecurityReports :execrows
-DELETE FROM host_security_reports WHERE received_at < $1;
+-- Batched: reports are the largest security table (one row per host every
+-- five minutes).
+DELETE FROM host_security_reports WHERE id IN (
+    SELECT r.id FROM host_security_reports r WHERE r.received_at < sqlc.arg(before)::TIMESTAMP LIMIT sqlc.arg(batch_limit)::INT
+);
 
 -- name: DeleteOldResolvedHostSecurityEvents :execrows
 DELETE FROM host_security_events WHERE resolved_at IS NOT NULL AND resolved_at < $1;
@@ -196,3 +200,35 @@ SELECT ports FROM docker_containers WHERE host_id = $1 AND ports IS NOT NULL;
 SELECT p.name FROM host_packages hp
 JOIN packages p ON p.id = hp.package_id
 WHERE hp.host_id = $1 AND hp.needs_update AND hp.is_security_update;
+
+-- name: ResolveQuietHostSecurityEvents :execrows
+-- Closes open events of the given types that no report has repeated for
+-- quiet_s seconds. Only called while a report proves the check still runs.
+UPDATE host_security_events SET resolved_at = CURRENT_TIMESTAMP
+WHERE host_id = sqlc.arg(host_id)
+  AND resolved_at IS NULL
+  AND type = ANY(sqlc.arg(types)::TEXT[])
+  AND last_seen < CURRENT_TIMESTAMP - make_interval(secs => sqlc.arg(quiet_s)::DOUBLE PRECISION);
+
+-- name: ListOpenHostSecurityEventsForAlerts :many
+-- Open events on hosts whose watchdog is on, for the security monitor.
+SELECT e.id, e.host_id, e.type, e.severity, e.condition_key, e.evidence, e.first_seen, e.last_seen, e.count,
+       h.friendly_name, h.hostname
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled AND e.type = ANY(sqlc.arg(types)::TEXT[])
+ORDER BY e.first_seen;
+
+-- name: ListHostSecurityMonitorRows :many
+-- One row per host whose watchdog is on and that has reported at least once,
+-- with the latest report's check statuses.
+SELECT s.host_id, s.last_report_at, s.phase, s.risk_score, s.posture, s.risk_high_since,
+       h.friendly_name, h.hostname, h.last_update, h.security_collectors,
+       r.collector_status
+FROM host_security_state s
+JOIN hosts h ON h.id = s.host_id
+LEFT JOIN LATERAL (
+    SELECT collector_status FROM host_security_reports
+    WHERE host_id = s.host_id ORDER BY collected_at DESC LIMIT 1
+) r ON true
+WHERE h.security_enabled;

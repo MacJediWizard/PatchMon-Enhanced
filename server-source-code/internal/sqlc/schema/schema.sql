@@ -731,6 +731,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP(3) NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_alerts_type_active ON alerts (type) WHERE is_active;
 
 -- alert_history
 CREATE TABLE IF NOT EXISTS alert_history (

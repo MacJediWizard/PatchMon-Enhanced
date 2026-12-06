@@ -74,6 +74,53 @@ const EVENT_TYPES = [
 		value: "host_pending_updates_exceeded",
 		label: "Pending updates threshold exceeded",
 	},
+	{ value: "security_risk_high", label: "High security risk" },
+	{ value: "security_risk_high_resolved", label: "High security risk cleared" },
+	{ value: "security_brute_force", label: "Brute-force login attempts" },
+	{
+		value: "security_brute_force_resolved",
+		label: "Brute-force login attempts cleared",
+	},
+	{ value: "security_tmp_exec", label: "Program run from a temp folder" },
+	{
+		value: "security_tmp_exec_resolved",
+		label: "Program run from a temp folder cleared",
+	},
+	{ value: "security_password_change", label: "Password file changed" },
+	{
+		value: "security_password_change_resolved",
+		label: "Password file changed cleared",
+	},
+	{ value: "security_new_listener", label: "New listening port" },
+	{
+		value: "security_new_listener_resolved",
+		label: "New listening port cleared",
+	},
+	{ value: "security_new_auth_source", label: "Login from a new address" },
+	{
+		value: "security_new_auth_source_resolved",
+		label: "Login from a new address cleared",
+	},
+	{ value: "security_config_drift", label: "Config file changed" },
+	{
+		value: "security_config_drift_resolved",
+		label: "Config file changed cleared",
+	},
+	{ value: "security_privesc_anomaly", label: "Unusual sudo or su use" },
+	{
+		value: "security_privesc_anomaly_resolved",
+		label: "Unusual sudo or su use cleared",
+	},
+	{ value: "security_report_stale", label: "Security reports stopped" },
+	{
+		value: "security_report_stale_resolved",
+		label: "Security reports stopped cleared",
+	},
+	{ value: "security_collector_degraded", label: "Security check not working" },
+	{
+		value: "security_collector_degraded_resolved",
+		label: "Security check not working cleared",
+	},
 	{ value: "user_login", label: "User login" },
 	{ value: "user_login_failed", label: "Failed login attempt" },
 	{ value: "account_locked", label: "Account locked" },

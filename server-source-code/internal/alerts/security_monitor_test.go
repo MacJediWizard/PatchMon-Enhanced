@@ -1,0 +1,361 @@
+package alerts
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtest"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/google/uuid"
+	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestRiskSeverity(t *testing.T) {
+	cases := map[int]string{0: "", 10: "", 20: "warning", 50: "error", 90: "critical"}
+	for risk, want := range cases {
+		if got := riskSeverity(risk); got != want {
+			t.Errorf("riskSeverity(%d) = %q, want %q", risk, got, want)
+		}
+	}
+}
+
+func TestDecideSecurity(t *testing.T) {
+	cases := []struct {
+		name                                  string
+		hasAlert, silenced, entered, reminded bool
+		want                                  securityDecision
+	}{
+		{"new condition notifies", false, false, true, false, securityDecision{notify: true}},
+		{"open alert is touched", true, false, false, false, securityDecision{touch: true}},
+		{"reminder on open alert", true, false, false, true, securityDecision{touch: true, notify: true, reminder: true}},
+		{"silenced alert gets no reminder", true, true, false, true, securityDecision{touch: true}},
+		{"reminder without alert row still sends", false, false, false, true, securityDecision{notify: true, reminder: true}},
+		{"known condition without alert stays quiet", false, false, false, false, securityDecision{}},
+	}
+	for _, c := range cases {
+		if got := decideSecurity(c.hasAlert, c.silenced, c.entered, c.reminded); got != c.want {
+			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestDegradedConditions(t *testing.T) {
+	now := time.Now()
+	host := db.ListHostSecurityMonitorRowsRow{
+		HostID: "h1", FriendlyName: "web1",
+		LastReportAt:       pgtype.Timestamp{Time: now, Valid: true},
+		SecurityCollectors: []byte(`{"auth":true,"privesc":true,"listeners":false}`),
+		CollectorStatus:    []byte(`{"auth":"error","privesc":"ok","listeners":"unavailable"}`),
+	}
+	got := degradedConditions(securityData{hosts: []db.ListHostSecurityMonitorRowsRow{host}, now: now}, nil)
+	if len(got) != 1 || got[0].ref != "deg:h1:auth" || got[0].hold {
+		t.Fatalf("want only the enabled, failing auth check; got %+v", got)
+	}
+	got = degradedConditions(securityData{hosts: []db.ListHostSecurityMonitorRowsRow{host}, now: now.Add(24 * time.Hour)}, nil)
+	if len(got) != 1 || !got[0].hold {
+		t.Fatalf("a stale host keeps the condition but holds reminders; got %+v", got)
+	}
+}
+
+func TestEvidenceFormatting(t *testing.T) {
+	ev := parseEvidence([]byte(`{"ip":"203.0.113.9","failures":12,"ratio":2.5,"port":"22"}`))
+	if ev.str("ip") != "203.0.113.9" || ev.num("failures") != "12" || ev.num("ratio") != "2.5" || ev.num("port") != "22" {
+		t.Fatalf("unexpected formatting: %v", ev)
+	}
+	if ev.str("missing") != "?" || ev.num("missing") != "?" {
+		t.Fatal("missing fields must print as ?")
+	}
+	if parseEvidence([]byte(`not json`)).str("ip") != "?" {
+		t.Fatal("bad evidence must not fail")
+	}
+}
+
+// monitorEnv is a migrated database plus a notification emitter whose queue
+// can be read back.
+type monitorEnv struct {
+	t     *testing.T
+	ctx   context.Context
+	d     *database.DB
+	mr    *miniredis.Miniredis
+	rdb   *redis.Client
+	emit  *notifications.Emitter
+	insp  *asynq.Inspector
+	log   *slog.Logger
+	host  string
+	start time.Time
+}
+
+func newMonitorEnv(t *testing.T) *monitorEnv {
+	t.Helper()
+	d := pgtest.OpenEmpty(t)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	e := &monitorEnv{
+		t: t, ctx: context.Background(), d: d, mr: mr, rdb: rdb,
+		insp:  asynq.NewInspectorFromRedisClient(rdb),
+		emit:  notifications.NewEmitter(asynq.NewClientFromRedisClient(rdb), rdb, nil),
+		log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		host:  "sec-" + uuid.NewString(),
+		start: time.Now().UTC().Truncate(time.Minute), // timestamp columns store UTC wall time
+	}
+	e.sql(`INSERT INTO hosts (id, friendly_name, os_type, os_version, updated_at, api_id, api_key, security_enabled, security_collectors)
+		VALUES ($1, 'web1', 'linux', '1', now(), $1, $1, true, '{"auth":true,"listeners":true,"configs":true,"privesc":true,"tmp_exec":true}')`, e.host)
+	e.sql(`INSERT INTO host_security_state (host_id, last_report_at, sample_count, phase, risk_score, posture)
+		VALUES ($1, $2, 60, 'learned', 0, 'HEALTHY')`, e.host, e.start)
+	// A catch-all destination sees every event, including *_resolved.
+	e.sql(`INSERT INTO notification_destinations (id, channel_type, display_name, config_encrypted, enabled)
+		VALUES ('test-dest', 'webhook', 'Test', '{}', true)`)
+	e.sql(`INSERT INTO notification_routes (id, destination_id, event_types, min_severity, enabled)
+		VALUES ('test-route', 'test-dest', '["*"]', 'informational', true)`)
+	return e
+}
+
+func (e *monitorEnv) sql(query string, args ...any) {
+	e.t.Helper()
+	if _, err := e.d.Exec(e.ctx, query, args...); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// run runs the monitor at start+offset and returns what it queued for the
+// test destination, after turning internal-alerts deliveries into alert rows
+// the way the delivery worker does.
+func (e *monitorEnv) run(offset time.Duration) []notifications.NotificationDeliverPayload {
+	e.t.Helper()
+	// The emitter's dedup and rate limit bucket on wall-clock time; simulated
+	// runs are minutes apart, so expire them as real time would.
+	for _, k := range e.mr.Keys() {
+		if strings.Contains(k, "notif:dedup:") || strings.Contains(k, "notif:rl:") {
+			e.mr.Del(k)
+		}
+	}
+	if _, err := processSecurityMonitor(e.ctx, e.d, "", e.emit, e.log, e.start.Add(offset)); err != nil {
+		e.t.Fatal(err)
+	}
+	tasks, err := e.insp.ListPendingTasks(notifications.QueueNotifications)
+	if errors.Is(err, asynq.ErrQueueNotFound) {
+		return nil
+	}
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var out []notifications.NotificationDeliverPayload
+	for _, task := range tasks {
+		var p notifications.NotificationDeliverPayload
+		if err := json.Unmarshal(task.Payload, &p); err != nil {
+			e.t.Fatal(err)
+		}
+		if p.DestinationID == "internal-alerts" {
+			meta, _ := json.Marshal(p.Metadata)
+			if _, err := e.d.Queries.CreateAlert(e.ctx, db.CreateAlertParams{
+				ID: uuid.NewString(), Type: p.EventType, Severity: p.Severity, Title: p.Title, Message: p.Message,
+				Column6: meta, Column7: true,
+			}); err != nil {
+				e.t.Fatal(err)
+			}
+			continue
+		}
+		out = append(out, p)
+	}
+	if _, err := e.insp.DeleteAllPendingTasks(notifications.QueueNotifications); err != nil {
+		e.t.Fatal(err)
+	}
+	return out
+}
+
+func (e *monitorEnv) activeAlerts(alertType string) int {
+	e.t.Helper()
+	rows, err := e.d.Queries.ListActiveAlertsByType(e.ctx, alertType)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return len(rows)
+}
+
+func eventTypes(ps []notifications.NotificationDeliverPayload) []string {
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		out[i] = p.EventType
+	}
+	return out
+}
+
+func TestSecurityMonitor_EventLifecycle(t *testing.T) {
+	e := newMonitorEnv(t)
+	key := "brute_force:" + e.host + ":203.0.113.9"
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'brute_force', 'warning', $2, '{"ip":"203.0.113.9","failures":12}')`, e.host, key)
+
+	got := e.run(0)
+	if len(got) != 1 || got[0].EventType != "security_brute_force" {
+		t.Fatalf("first run: want one brute-force notification, got %v", eventTypes(got))
+	}
+	p := got[0]
+	if p.ReferenceType != SecurityReferenceType || p.ReferenceID != key {
+		t.Errorf("reference = %s/%s", p.ReferenceType, p.ReferenceID)
+	}
+	if !strings.Contains(p.Title, "web1") || !strings.Contains(p.Message, "12 failed logins from 203.0.113.9") {
+		t.Errorf("title %q message %q", p.Title, p.Message)
+	}
+	if p.Metadata["host_id"] != e.host || p.Metadata["event_id"] != "ev1" || p.Metadata["condition_key"] != key {
+		t.Errorf("metadata %v", p.Metadata)
+	}
+	if n := e.activeAlerts("security_brute_force"); n != 1 {
+		t.Fatalf("want one active alert, got %d", n)
+	}
+
+	if got := e.run(time.Minute); len(got) != 0 {
+		t.Fatalf("an open condition must not notify again: %v", eventTypes(got))
+	}
+	if n := e.activeAlerts("security_brute_force"); n != 1 {
+		t.Fatalf("a repeat run must not add alerts; active = %d", n)
+	}
+
+	e.sql(`UPDATE host_security_events SET resolved_at = now() WHERE id = 'ev1'`)
+	got = e.run(2 * time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_brute_force_resolved" {
+		t.Fatalf("resolve run: want one resolved notification, got %v", eventTypes(got))
+	}
+	if !strings.Contains(got[0].Title, "web1") {
+		t.Errorf("resolved title %q lacks the host name", got[0].Title)
+	}
+	if n := e.activeAlerts("security_brute_force"); n != 0 {
+		t.Fatal("alert still active after the event resolved")
+	}
+}
+
+func TestSecurityMonitor_TwoConditionsOnOneHostStaySeparate(t *testing.T) {
+	e := newMonitorEnv(t)
+	for _, c := range []struct{ id, ip string }{{"eva", "203.0.113.9"}, {"evb", "198.51.100.4"}} {
+		e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+			VALUES ($1, $2, 'brute_force', 'warning', $3, jsonb_build_object('ip', $4::text, 'failures', 9))`,
+			c.id, e.host, "brute_force:"+e.host+":"+c.ip, c.ip)
+	}
+	if got := e.run(0); len(got) != 2 {
+		t.Fatalf("want one notification per address, got %v", eventTypes(got))
+	}
+	if n := e.activeAlerts("security_brute_force"); n != 2 {
+		t.Fatalf("want two alerts, got %d", n)
+	}
+	e.sql(`UPDATE host_security_events SET resolved_at = now() WHERE id = 'eva'`)
+	got := e.run(time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_brute_force_resolved" {
+		t.Fatalf("only the cleared address resolves; got %v", eventTypes(got))
+	}
+	if n := e.activeAlerts("security_brute_force"); n != 1 {
+		t.Fatalf("the other address's alert must stay open; active = %d", n)
+	}
+}
+
+func TestSecurityMonitor_EmitFailureRetriesNextRun(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'tmp_exec', 'critical', 'tmp_exec:x', '{"path":"/tmp/x/run.sh"}')`, e.host)
+
+	// A queue that cannot be reached: every enqueue fails.
+	dead := miniredis.RunT(t)
+	deadRDB := redis.NewClient(&redis.Options{Addr: dead.Addr(), MaxRetries: -1})
+	t.Cleanup(func() { _ = deadRDB.Close() })
+	dead.Close()
+	good := e.emit
+	e.emit = notifications.NewEmitter(asynq.NewClientFromRedisClient(deadRDB), e.rdb, nil)
+	if got := e.run(0); len(got) != 0 {
+		t.Fatalf("nothing can be queued while the queue is down: %v", eventTypes(got))
+	}
+
+	// The check was released and the condition forgotten, so the next tick,
+	// even inside the same minute, sends it.
+	e.emit = good
+	got := e.run(10 * time.Second)
+	if len(got) != 1 || got[0].EventType != "security_tmp_exec" || got[0].Severity != "critical" {
+		t.Fatalf("want the tmp_exec alert on retry, got %+v", got)
+	}
+	if !strings.Contains(got[0].Message, "/tmp/x/run.sh") {
+		t.Errorf("message %q", got[0].Message)
+	}
+}
+
+func TestSecurityMonitor_RiskHigh(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.sql(`UPDATE host_security_state SET risk_score = 55, posture = 'HIGH', risk_high_since = $2 WHERE host_id = $1`, e.host, e.start)
+	got := e.run(0)
+	if len(got) != 1 || got[0].EventType != "security_risk_high" || got[0].Severity != "error" {
+		t.Fatalf("want an error-severity risk alert for score 55, got %+v", got)
+	}
+	if !strings.Contains(got[0].Title, "score 55") {
+		t.Errorf("title %q", got[0].Title)
+	}
+
+	// While learning, the score is not trusted.
+	e.sql(`UPDATE host_security_state SET phase = $2 WHERE host_id = $1`, e.host, security.PhaseLearning)
+	got = e.run(time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_risk_high_resolved" {
+		t.Fatalf("learning phase clears the alert; got %v", eventTypes(got))
+	}
+}
+
+func TestSecurityMonitor_ReportStale(t *testing.T) {
+	e := newMonitorEnv(t)
+	if got := e.run(0); len(got) != 0 {
+		t.Fatalf("fresh host raised %v", eventTypes(got))
+	}
+	got := e.run(time.Hour)
+	if len(got) != 1 || got[0].EventType != "security_report_stale" {
+		t.Fatalf("want a stale alert an hour without reports, got %v", eventTypes(got))
+	}
+	e.sql(`UPDATE host_security_state SET last_report_at = $2 WHERE host_id = $1`, e.host, e.start.Add(time.Hour+5*time.Minute))
+	got = e.run(time.Hour + 10*time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_report_stale_resolved" {
+		t.Fatalf("want stale resolved once a report arrives, got %v", eventTypes(got))
+	}
+}
+
+func TestSecurityMonitor_HostDownSuppressesStale(t *testing.T) {
+	e := newMonitorEnv(t)
+	meta, _ := json.Marshal(map[string]any{"host_id": e.host})
+	if _, err := e.d.Queries.CreateAlert(e.ctx, db.CreateAlertParams{
+		ID: uuid.NewString(), Type: "host_down", Severity: "warning", Title: "down", Message: "down", Column6: meta, Column7: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.run(time.Hour); len(got) != 0 {
+		t.Fatalf("a down host already has host_down; got %v", eventTypes(got))
+	}
+}
+
+func TestSecurityMonitor_DisabledTypeSendsNothing(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'new_listener', 'warning', 'new_listener:x', '{"proto":"tcp","port":4444}')`, e.host)
+	if got := e.run(0); len(got) != 0 {
+		t.Fatalf("security_new_listener is off by default; got %v", eventTypes(got))
+	}
+	e.sql(`UPDATE alert_config SET is_enabled = true WHERE alert_type = 'security_new_listener'`)
+	got := e.run(time.Minute)
+	if len(got) != 1 || !strings.Contains(got[0].Title, "tcp/4444") {
+		t.Fatalf("once enabled, want the listener alert; got %+v", got)
+	}
+}
+
+func TestSecurityMonitor_AlertsDisabledSendsNothing(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.sql(`UPDATE settings SET alerts_enabled = false`)
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence)
+		VALUES ('ev1', $1, 'tmp_exec', 'critical', 'tmp_exec:x', '{}')`, e.host)
+	if got := e.run(0); len(got) != 0 {
+		t.Fatalf("alerts are off; got %v", eventTypes(got))
+	}
+}
