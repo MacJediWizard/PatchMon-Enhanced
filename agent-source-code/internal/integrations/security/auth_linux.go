@@ -18,8 +18,9 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The auth check counts SSH login failures and successes per source IP since
@@ -66,7 +67,11 @@ type authPos struct {
 	Source string `json:"source"` // "file" or "journal"
 	Path   string `json:"path,omitempty"`
 	Inode  uint64 `json:"inode,omitempty"`
-	Offset int64  `json:"offset,omitempty"`
+	// Born is the file's creation time in unix nanoseconds, or 0 when the
+	// filesystem does not record it. With Head it tells a recreated file
+	// that reuses the old inode apart from the original.
+	Born   int64 `json:"born,omitempty"`
+	Offset int64 `json:"offset,omitempty"`
 	// Head is the sha256 of the file's first HeadLen bytes. A new file can
 	// reuse a deleted file's inode; a different head shows it is not the
 	// file the offset belongs to.
@@ -147,11 +152,11 @@ func (h *procHost) authSource() (string, string) {
 
 func (h *procHost) seekAuthEnd(ctx context.Context, src, path string) (authPos, error) {
 	if src == "file" {
-		fi, err := os.Stat(h.path(path))
+		id, err := statFile(h.path(path))
 		if err != nil {
 			return authPos{}, err
 		}
-		return h.filePos(path, inode(fi), fi.Size()), nil
+		return h.filePos(path, id, id.size), nil
 	}
 	cursor, err := h.journal.Tail(ctx)
 	if err != nil {
@@ -168,17 +173,16 @@ func (h *procHost) seekAuthEnd(ctx context.Context, src, path string) (authPos, 
 // old file (now <path>.1) before starting the new one; after a truncation
 // it starts again from the top.
 func (h *procHost) readAuthFile(pos authPos, t *authTally) (authPos, error) {
-	fi, err := os.Stat(h.path(pos.Path))
+	id, err := statFile(h.path(pos.Path))
 	if err != nil {
 		return authPos{}, err
 	}
 	budget := int64(authMaxBytes)
-	ino := inode(fi)
 	start := pos.Offset
-	if ino != pos.Inode || !headMatches(h.path(pos.Path), pos) {
+	if !id.same(pos) || !headMatches(h.path(pos.Path), pos) {
 		start = 0
 		rotated := h.path(pos.Path + ".1")
-		if rfi, err := os.Stat(rotated); err == nil && inode(rfi) == pos.Inode && headMatches(rotated, pos) {
+		if rid, err := statFile(rotated); err == nil && rid.same(pos) && headMatches(rotated, pos) {
 			n, done, err := readLines(rotated, pos.Offset, &budget, true, t.syslogLine)
 			if err != nil {
 				return authPos{}, err
@@ -190,22 +194,22 @@ func (h *procHost) readAuthFile(pos authPos, t *authTally) (authPos, error) {
 				return next, nil
 			}
 		}
-	} else if fi.Size() < start {
+	} else if id.size < start {
 		start = 0
 	}
 	n, _, err := readLines(h.path(pos.Path), start, &budget, false, t.syslogLine)
 	if err != nil {
 		return authPos{}, err
 	}
-	return h.filePos(pos.Path, ino, start+n), nil
+	return h.filePos(pos.Path, id, start+n), nil
 }
 
 // authHeadLen is how much of a log file's start identifies it.
 const authHeadLen = 256
 
 // filePos is a read position in path with the file's head fingerprint.
-func (h *procHost) filePos(path string, ino uint64, off int64) authPos {
-	p := authPos{Source: "file", Path: path, Inode: ino, Offset: off, HeadLen: min(off, authHeadLen)}
+func (h *procHost) filePos(path string, id fileID, off int64) authPos {
+	p := authPos{Source: "file", Path: path, Inode: id.ino, Born: id.born, Offset: off, HeadLen: min(off, authHeadLen)}
 	p.Head = headSum(h.path(path), p.HeadLen)
 	return p
 }
@@ -321,11 +325,30 @@ func (h *procHost) saveAuthPos(p authPos) error {
 	return nil
 }
 
-func inode(fi os.FileInfo) uint64 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return st.Ino
+// fileID identifies a file across reads.
+type fileID struct {
+	ino  uint64
+	born int64 // creation time in unix nanoseconds; 0 when not recorded
+	size int64
+}
+
+// same reports whether id is the file pos was saved from. A missing birth
+// time on either side is not a mismatch.
+func (id fileID) same(pos authPos) bool {
+	return id.ino == pos.Inode && (id.born == 0 || pos.Born == 0 || id.born == pos.Born)
+}
+
+// statFile reads a regular file's inode, birth time and size with statx.
+func statFile(path string) (fileID, error) {
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_INO|unix.STATX_SIZE|unix.STATX_BTIME, &st); err != nil {
+		return fileID{}, &os.PathError{Op: "statx", Path: path, Err: err}
 	}
-	return 0
+	id := fileID{ino: st.Ino, size: int64(st.Size)}
+	if st.Mask&unix.STATX_BTIME != 0 {
+		id.born = st.Btime.Sec*1e9 + int64(st.Btime.Nsec)
+	}
+	return id, nil
 }
 
 // sshd message patterns. OpenSSH 9.8+ logs per-connection lines as

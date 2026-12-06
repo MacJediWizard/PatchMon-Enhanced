@@ -217,6 +217,11 @@ func TestAuthFileRotationWithoutOldFile(t *testing.T) {
 	h, log := authHost(t, nil)
 	appendFile(t, log, failLine)
 	collectAuth(t, h, true)
+	if id, err := statFile(log); err != nil || id.born == 0 {
+		// The new file starts with the old one's bytes and may get its inode
+		// back; only the birth time tells them apart.
+		t.Skipf("filesystem does not record birth times: %v", err)
+	}
 	if err := os.Remove(log); err != nil { // rotated and compressed away
 		t.Fatal(err)
 	}
@@ -403,5 +408,25 @@ func TestAuthFileTruncatedAndRefilledPastOffset(t *testing.T) {
 	s := collectAuth(t, h, true)
 	if s.Failures != 3 || s.BySource[0].IP != "198.51.100.1" {
 		t.Fatalf("refilled file must be read from the top: %+v", s)
+	}
+}
+
+func TestFileIDSame(t *testing.T) {
+	pos := authPos{Inode: 7, Born: 100}
+	for _, c := range []struct {
+		id   fileID
+		want bool
+	}{
+		{fileID{ino: 7, born: 100}, true},
+		{fileID{ino: 7, born: 0}, true},    // filesystem without birth times
+		{fileID{ino: 7, born: 200}, false}, // recreated file, reused inode
+		{fileID{ino: 8, born: 100}, false},
+	} {
+		if got := c.id.same(pos); got != c.want {
+			t.Errorf("%+v.same = %v", c.id, got)
+		}
+	}
+	if !(fileID{ino: 7, born: 200}).same(authPos{Inode: 7}) {
+		t.Error("state saved before birth times must still match by inode")
 	}
 }
