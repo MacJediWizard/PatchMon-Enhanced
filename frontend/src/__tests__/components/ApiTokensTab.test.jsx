@@ -107,6 +107,41 @@ describe("ApiTokensTab", () => {
 		expect(screen.queryByDisplayValue("patchmon_at_secret")).toBeNull();
 	});
 
+	it("shows the app sign-in QR code only when asked", async () => {
+		const qr = "data:image/png;base64,iVBORw0KGgo=";
+		apiTokensAPI.create.mockResolvedValue({
+			data: {
+				...token,
+				name: "ci",
+				token: "patchmon_at_secret",
+				connect_qr: qr,
+			},
+		});
+		await open();
+		fillForm();
+		submit();
+		await screen.findByLabelText("ci");
+		expect(screen.queryByRole("img")).toBeNull();
+		fireEvent.click(screen.getByText("Show QR code for the PatchMon app"));
+		expect(screen.getByRole("img").getAttribute("src")).toBe(qr);
+	});
+
+	it("shows no QR code when the server sent none or not a PNG", async () => {
+		apiTokensAPI.create.mockResolvedValue({
+			data: {
+				...token,
+				name: "ci",
+				token: "patchmon_at_secret",
+				connect_qr: "javascript:alert(1)",
+			},
+		});
+		await open();
+		fillForm();
+		submit();
+		await screen.findByLabelText("ci");
+		expect(screen.queryByText("Show QR code for the PatchMon app")).toBeNull();
+	});
+
 	it("keeps the form open and shows why creation failed", async () => {
 		apiTokensAPI.create.mockRejectedValue({
 			response: { data: { error: "You have reached the limit" } },

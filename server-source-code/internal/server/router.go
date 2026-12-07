@@ -222,7 +222,8 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	integrationsHandler.WithSecurity(securityStore)
 	autoEnrollmentStore := store.NewAutoEnrollmentStore(dbProvider)
 	autoEnrollmentHandler := handler.NewAutoEnrollmentHandler(autoEnrollmentStore, hostGroupsStore, hostsStore, settingsStore, registry, log, cfg)
-	userApiTokenHandler := handler.NewUserApiTokenHandler(userApiTokenStore, permissionsStore, auditLogsStore, log)
+	userApiTokenHandler := handler.NewUserApiTokenHandler(userApiTokenStore, permissionsStore, auditLogsStore, log).WithSettings(settingsStore)
+	mobileDevicesHandler := handler.NewMobileDevicesHandler(store.NewMobileDevicesStore(dbProvider), log)
 
 	var bootstrapStore *store.BootstrapStore
 	var sshTicketStore *store.SshTicketStore
@@ -602,6 +603,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/baseline", securityHandler.ChangeBaseline)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/summary", securityHandler.GetFleetSummary)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/reports/host-health", hostHealthHandler.Report)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Post("/mobile/devices", mobileDevicesHandler.Register)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/mobile/devices", mobileDevicesHandler.List)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Delete("/mobile/devices/{id}", mobileDevicesHandler.Delete)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}", hostsHandler.GetByID)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/create", hostsHandler.Create)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/groups", hostsHandler.UpdateGroups)

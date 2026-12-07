@@ -23,6 +23,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -120,6 +121,14 @@ func (h *NotificationsHandler) CreateDestination(w http.ResponseWriter, r *http.
 		Error(w, http.StatusBadRequest, "channel_type, display_name, and config required")
 		return
 	}
+	if isApplePush(req.ChannelType) {
+		cfg, err := normalizeApplePushConfig(req.Config, "")
+		if err != nil {
+			Error(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.ChannelType, req.Config = applePushChannel, cfg
+	}
 	if err := validateDestinationOutbound(req.ChannelType, req.Config); err != nil {
 		Error(w, http.StatusBadRequest, err.Error())
 		return
@@ -172,6 +181,14 @@ func (h *NotificationsHandler) UpdateDestination(w http.ResponseWriter, r *http.
 		Error(w, http.StatusNotFound, "Not found")
 		return
 	}
+	if req.Config != nil && isApplePush(existing.ChannelType) {
+		cfg, err := normalizeApplePushConfig(req.Config, h.destinationPlain(existing.ConfigEncrypted))
+		if err != nil {
+			Error(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.Config = cfg
+	}
 	if req.Config != nil {
 		if err := validateDestinationOutbound(existing.ChannelType, req.Config); err != nil {
 			Error(w, http.StatusBadRequest, err.Error())
@@ -222,19 +239,28 @@ func (h *NotificationsHandler) GetDestinationConfig(w http.ResponseWriter, r *ht
 		Error(w, http.StatusNotFound, "Not found")
 		return
 	}
-	plain := "{}"
-	if dest.ConfigEncrypted != "" && h.enc != nil {
-		if d, err := h.enc.Decrypt(dest.ConfigEncrypted); err == nil {
-			plain = d
-		}
-	} else if dest.ConfigEncrypted != "" {
-		plain = dest.ConfigEncrypted
-	}
 	var cfg map[string]interface{}
-	if err := json.Unmarshal([]byte(plain), &cfg); err != nil {
+	if err := json.Unmarshal([]byte(h.destinationPlain(dest.ConfigEncrypted)), &cfg); err != nil || cfg == nil {
 		cfg = map[string]interface{}{}
 	}
+	if isApplePush(dest.ChannelType) {
+		redactApplePushConfig(cfg)
+	}
 	JSON(w, http.StatusOK, cfg)
+}
+
+// destinationPlain decrypts a stored destination config, or returns "{}".
+func (h *NotificationsHandler) destinationPlain(stored string) string {
+	if stored == "" {
+		return "{}"
+	}
+	if h.enc == nil {
+		return stored
+	}
+	if d, err := h.enc.Decrypt(stored); err == nil {
+		return d
+	}
+	return "{}"
 }
 
 // DeleteDestination DELETE /notifications/destinations/{id}
@@ -686,6 +712,44 @@ func (h *NotificationsHandler) ListScheduledReports(w http.ResponseWriter, r *ht
 	JSON(w, http.StatusOK, out)
 }
 
+// reportChannels are the destination types scheduled_report_worker can send a
+// report through.
+var reportChannels = map[string]bool{"webhook": true, "email": true, "ntfy": true}
+
+// unreportableDestination returns the name of the first destination in ids that
+// cannot receive scheduled reports, or "". Unknown ids pass: the worker skips
+// destinations deleted since the report was saved.
+func (h *NotificationsHandler) unreportableDestination(ctx context.Context, ids []string) (string, error) {
+	for _, id := range ids {
+		dest, err := h.q(ctx).GetNotificationDestinationByID(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !reportChannels[strings.ToLower(dest.ChannelType)] {
+			return dest.DisplayName, nil
+		}
+	}
+	return "", nil
+}
+
+// refuseUnreportable writes an error and returns true when ids name a
+// destination that cannot receive scheduled reports.
+func (h *NotificationsHandler) refuseUnreportable(w http.ResponseWriter, r *http.Request, ids []string) bool {
+	name, err := h.unreportableDestination(r.Context(), ids)
+	if err != nil {
+		Error(w, http.StatusInternalServerError, "Failed to check destinations")
+		return true
+	}
+	if name != "" {
+		Error(w, http.StatusBadRequest, name+" cannot receive scheduled reports: pick a webhook, email or ntfy destination")
+		return true
+	}
+	return false
+}
+
 // CreateScheduledReport POST /notifications/scheduled-reports
 func (h *NotificationsHandler) CreateScheduledReport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -707,6 +771,9 @@ func (h *NotificationsHandler) CreateScheduledReport(w http.ResponseWriter, r *h
 	def, _ := json.Marshal(req.Definition)
 	if len(def) == 0 || string(def) == "null" {
 		def = []byte("{}")
+	}
+	if h.refuseUnreportable(w, r, req.DestinationIDs) {
+		return
 	}
 	dest, _ := json.Marshal(req.DestinationIDs)
 	en := true
@@ -784,6 +851,9 @@ func (h *NotificationsHandler) UpdateScheduledReport(w http.ResponseWriter, r *h
 	}
 	dest := ex.DestinationIds
 	if req.DestinationIDs != nil {
+		if h.refuseUnreportable(w, r, req.DestinationIDs) {
+			return
+		}
 		dest, _ = json.Marshal(req.DestinationIDs)
 	}
 	nextAt := ex.NextRunAt

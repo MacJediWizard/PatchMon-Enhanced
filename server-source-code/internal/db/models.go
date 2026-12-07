@@ -580,6 +580,19 @@ type JobHistory struct {
 	CompletedAt   pgtype.Timestamp `json:"completed_at"`
 }
 
+type MobileDevice struct {
+	ID              string             `json:"id"`
+	UserID          string             `json:"user_id"`
+	ApiTokenID      string             `json:"api_token_id"`
+	DeviceToken     string             `json:"device_token"`
+	Platform        string             `json:"platform"`
+	ApnsEnvironment string             `json:"apns_environment"`
+	BundleID        string             `json:"bundle_id"`
+	Name            string             `json:"name"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	LastSeenAt      pgtype.Timestamptz `json:"last_seen_at"`
+}
+
 type MvPackageStat struct {
 	PackageID       string `json:"package_id"`
 	TotalInstalls   int32  `json:"total_installs"`

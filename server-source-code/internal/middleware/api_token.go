@@ -28,6 +28,8 @@ const (
 
 type apiTokenScopesKey struct{}
 
+type apiTokenIDKey struct{}
+
 // ApiTokenScopes are the permissions a user API token may be granted. Accounts,
 // settings, notification destinations, remote access and billing are never
 // grantable: they lead to credentials or to wider access than the token has.
@@ -49,6 +51,13 @@ var ApiTokenScopes = []string{
 func HashUserApiToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
+}
+
+// ApiTokenID returns the id of the user API token that authenticated the
+// request, or false for a browser session.
+func ApiTokenID(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(apiTokenIDKey{}).(string)
+	return id, ok && id != ""
 }
 
 func apiTokenScopes(ctx context.Context) ([]string, bool) {
@@ -135,5 +144,6 @@ func serveWithApiToken(tokens *store.UserApiTokenStore, log *slog.Logger, next h
 	ctx := context.WithValue(r.Context(), UserIDKey, row.UID)
 	ctx = context.WithValue(ctx, UserRoleKey, row.URole)
 	ctx = context.WithValue(ctx, apiTokenScopesKey{}, row.Scopes)
+	ctx = context.WithValue(ctx, apiTokenIDKey{}, row.ID)
 	next.ServeHTTP(w, r.WithContext(ctx))
 }

@@ -17,6 +17,7 @@ import {
 	RefreshCw,
 	Send,
 	Slack,
+	Smartphone,
 	Square,
 	Trash2,
 	X,
@@ -30,6 +31,7 @@ import { useConfirm } from "../../contexts/ConfirmContext";
 import { useToast } from "../../contexts/ToastContext";
 import {
 	adminHostsAPI,
+	adminUsersAPI,
 	formatRelativeTime,
 	hostGroupsAPI,
 	notificationsAPI,
@@ -221,6 +223,12 @@ const CHANNEL_TYPES = [
 		icon: SiNtfy,
 	},
 	{
+		value: "apple_push",
+		label: "PatchMon app",
+		description: "Push to iPhone, iPad and Apple Watch",
+		icon: Smartphone,
+	},
+	{
 		value: "internal",
 		label: "Internal Alerts",
 		description: "Alert records in the Alerts tab",
@@ -404,6 +412,166 @@ const WebhookFormatHint = ({ url }) => {
 	);
 };
 
+// Destination types the scheduled report worker can send through.
+export const REPORT_CHANNELS = new Set(["webhook", "email", "ntfy"]);
+
+const APPLE_TEAM_OR_KEY_ID = /^[A-Z0-9]{10}$/;
+const APPLE_BUNDLE_ID = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
+
+/* Returns why an apple_push config cannot be saved, or "". */
+export const applePushProblem = (config) => {
+	const team = String(config.team_id || "").trim();
+	const key = String(config.key_id || "").trim();
+	const bundle = String(config.bundle_id || "").trim();
+	if (!APPLE_TEAM_OR_KEY_ID.test(team))
+		return "Team ID must be the 10-character ID from your Apple developer account";
+	if (!APPLE_TEAM_OR_KEY_ID.test(key))
+		return "Key ID must be the 10-character ID of the APNs key";
+	if (!APPLE_BUNDLE_ID.test(bundle))
+		return "Bundle ID must look like com.example.patchmon";
+	const pem = String(config.private_key || "").trim();
+	if (!pem && !config.private_key_set)
+		return "Paste the contents of the .p8 key file";
+	if (pem && !pem.includes("BEGIN PRIVATE KEY"))
+		return "The key must be the full .p8 file, including the BEGIN PRIVATE KEY line";
+	return "";
+};
+
+/* Fields for the PatchMon app push destination. */
+export const ApplePushFields = ({ config, updateConfig }) => {
+	const { data: users = [] } = useQuery({
+		queryKey: ["users-for-assignment"],
+		queryFn: async () => {
+			const resp = await adminUsersAPI.listForAssignment();
+			return resp.data?.data || [];
+		},
+		staleTime: 5 * 60 * 1000,
+	});
+	const selected = Array.isArray(config.user_ids) ? config.user_ids : [];
+	const toggleUser = (id) =>
+		updateConfig(
+			"user_ids",
+			selected.includes(id)
+				? selected.filter((u) => u !== id)
+				: [...selected, id],
+		);
+	const label =
+		"block text-sm font-medium text-secondary-700 dark:text-white mb-1";
+	return (
+		<div className="space-y-4">
+			<p className="text-xs text-secondary-500">
+				Phones and watches sign in to the PatchMon app with an API token. Only
+				people whose role can view hosts get these alerts, and revoking the
+				token stops them.
+			</p>
+			<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+				<div>
+					<label htmlFor="apns-team" className={label}>
+						Team ID <span className="text-danger-500">*</span>
+					</label>
+					<input
+						id="apns-team"
+						className={INPUT}
+						placeholder="ABCDE12345"
+						autoComplete="off"
+						value={config.team_id || ""}
+						onChange={(e) =>
+							updateConfig("team_id", e.target.value.trim().toUpperCase())
+						}
+					/>
+				</div>
+				<div>
+					<label htmlFor="apns-key-id" className={label}>
+						Key ID <span className="text-danger-500">*</span>
+					</label>
+					<input
+						id="apns-key-id"
+						className={INPUT}
+						placeholder="XYZ9876543"
+						autoComplete="off"
+						value={config.key_id || ""}
+						onChange={(e) =>
+							updateConfig("key_id", e.target.value.trim().toUpperCase())
+						}
+					/>
+				</div>
+			</div>
+			<div>
+				<label htmlFor="apns-bundle" className={label}>
+					App bundle ID <span className="text-danger-500">*</span>
+				</label>
+				<input
+					id="apns-bundle"
+					className={INPUT}
+					placeholder="com.example.patchmon"
+					autoComplete="off"
+					value={config.bundle_id || ""}
+					onChange={(e) => updateConfig("bundle_id", e.target.value.trim())}
+				/>
+				<p className="mt-1 text-xs text-secondary-500">
+					The Apple Watch app gets alerts too, under this ID plus .watchkitapp.
+				</p>
+			</div>
+			<div>
+				<label htmlFor="apns-key" className={label}>
+					APNs key (.p8){" "}
+					{!config.private_key_set && (
+						<span className="text-danger-500">*</span>
+					)}
+				</label>
+				<textarea
+					id="apns-key"
+					className={`${INPUT} font-mono text-xs`}
+					rows={5}
+					spellCheck={false}
+					autoComplete="off"
+					placeholder={
+						config.private_key_set
+							? "A key is saved. Leave blank to keep it."
+							: "-----BEGIN PRIVATE KEY-----"
+					}
+					value={config.private_key || ""}
+					onChange={(e) => updateConfig("private_key", e.target.value)}
+				/>
+				<p className="mt-1 text-xs text-secondary-500">
+					Stored encrypted and never shown again.
+				</p>
+			</div>
+			<fieldset>
+				<legend className={label}>Who gets these alerts</legend>
+				<p className="mb-2 text-xs text-secondary-500">
+					{selected.length === 0
+						? "Everyone with the app. Tick people to limit it to them."
+						: `Only the ${selected.length} ${selected.length === 1 ? "person" : "people"} ticked.`}
+				</p>
+				<div className="max-h-40 overflow-y-auto rounded-md border border-secondary-300 dark:border-secondary-600 divide-y divide-secondary-200 dark:divide-secondary-700">
+					{users.map((u) => (
+						<label
+							key={u.id}
+							className="flex items-center gap-2 px-3 py-2 text-sm text-secondary-900 dark:text-white cursor-pointer"
+						>
+							<input
+								type="checkbox"
+								checked={selected.includes(u.id)}
+								onChange={() => toggleUser(u.id)}
+							/>
+							<span>{u.username}</span>
+							{u.email && (
+								<span className="text-xs text-secondary-500">{u.email}</span>
+							)}
+						</label>
+					))}
+					{users.length === 0 && (
+						<p className="px-3 py-2 text-xs text-secondary-500">
+							No users to list.
+						</p>
+					)}
+				</div>
+			</fieldset>
+		</div>
+	);
+};
+
 /* ───────────────── Destination Modal ───────────────── */
 
 const DestinationModal = ({
@@ -467,6 +635,13 @@ const DestinationModal = ({
 			toast.warning("Topic is required");
 			return;
 		}
+		if (channelType === "apple_push") {
+			const problem = applePushProblem(config);
+			if (problem) {
+				toast.warning(problem);
+				return;
+			}
+		}
 		let outConfig = config;
 		if (channelType === "email") {
 			// Dual-write tls_mode (new) and use_tls (legacy) so the existing backend
@@ -476,6 +651,14 @@ const DestinationModal = ({
 				tls_mode: tlsMode,
 				use_tls: tlsMode !== "none",
 				allow_insecure_auth: insecureAuthApplies && allowInsecureAuth,
+			};
+		}
+		if (channelType === "apple_push") {
+			// A blank key keeps the saved one; private_key_set is display-only.
+			const { private_key_set: _set, ...rest } = config;
+			outConfig = {
+				...rest,
+				private_key: String(config.private_key || "").trim(),
 			};
 		}
 		onSave({
@@ -767,6 +950,8 @@ const DestinationModal = ({
 						</div>
 					</div>
 				);
+			case "apple_push":
+				return <ApplePushFields config={config} updateConfig={updateConfig} />;
 			default:
 				return null;
 		}
@@ -800,7 +985,7 @@ const DestinationModal = ({
 
 				<div className="px-6 py-5">
 					{step === 1 && !editingDest && (
-						<div className="grid grid-cols-3 gap-4">
+						<div className="grid grid-cols-2 gap-4">
 							{CHANNEL_TYPES.filter((ct) => ct.value !== "internal").map(
 								(ct) => {
 									const Icon = ct.icon;
@@ -1052,11 +1237,13 @@ const RouteModal = ({
 							onChange={(e) => upd("destination_id", e.target.value)}
 						>
 							<option value="">Select destination...</option>
-							{destinations.map((d) => (
-								<option key={d.id} value={d.id}>
-									{d.display_name} ({d.channel_type})
-								</option>
-							))}
+							{destinations
+								.filter((d) => REPORT_CHANNELS.has(d.channel_type))
+								.map((d) => (
+									<option key={d.id} value={d.id}>
+										{d.display_name} ({d.channel_type})
+									</option>
+								))}
 						</select>
 					</div>
 

@@ -1,5 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, Copy, Eye, EyeOff, Key, Plus, X } from "lucide-react";
+import {
+	AlertCircle,
+	Copy,
+	Eye,
+	EyeOff,
+	Key,
+	Plus,
+	QrCode,
+	X,
+} from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useAuth } from "../../contexts/AuthContext";
 import { useConfirm } from "../../contexts/ConfirmContext";
@@ -207,6 +216,7 @@ const CreateTokenModal = ({ onClose, onCreated }) => {
 const NewTokenModal = ({ token, onClose }) => {
 	const toast = useToast();
 	const [visible, setVisible] = useState(false);
+	const [showQR, setShowQR] = useState(false);
 	const tokenId = useId();
 	const exampleId = useId();
 	const example = `curl -H "Authorization: Bearer <token>" ${window.location.origin}/api/v1/hosts`;
@@ -261,6 +271,34 @@ const NewTokenModal = ({ token, onClose }) => {
 					<Copy className="h-4 w-4" />
 				</button>
 			</div>
+			{token.connect_qr?.startsWith("data:image/png;base64,") && (
+				<div className="mb-4">
+					{showQR ? (
+						<figure className="flex flex-col items-center gap-2">
+							<img
+								src={token.connect_qr}
+								alt="QR code that signs the PatchMon app in with this token"
+								width={192}
+								height={192}
+								className="rounded bg-white p-2"
+							/>
+							<figcaption className="text-xs text-center text-secondary-500 dark:text-secondary-400">
+								Scan with the iPhone or iPad camera to sign in to the PatchMon
+								app. Anyone who sees this code can use the token.
+							</figcaption>
+						</figure>
+					) : (
+						<button
+							type="button"
+							onClick={() => setShowQR(true)}
+							className="btn-outline w-full flex items-center justify-center gap-2"
+						>
+							<QrCode className="h-4 w-4" />
+							Show QR code for the PatchMon app
+						</button>
+					)}
+				</div>
+			)}
 			<label htmlFor={exampleId} className={LABEL}>
 				Example (needs View Hosts)
 			</label>
