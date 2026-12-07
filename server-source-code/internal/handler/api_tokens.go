@@ -2,10 +2,12 @@ package handler
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/skip2/go-qrcode"
 )
 
 const (
@@ -31,12 +34,51 @@ type UserApiTokenHandler struct {
 	tokens      *store.UserApiTokenStore
 	permissions *store.PermissionsStore
 	audit       *store.AuditLogsStore
+	settings    *store.SettingsStore
 	log         *slog.Logger
 }
 
 // NewUserApiTokenHandler creates a user API token handler.
 func NewUserApiTokenHandler(tokens *store.UserApiTokenStore, permissions *store.PermissionsStore, audit *store.AuditLogsStore, log *slog.Logger) *UserApiTokenHandler {
 	return &UserApiTokenHandler{tokens: tokens, permissions: permissions, audit: audit, log: log}
+}
+
+// WithSettings lets Create return a QR code the PatchMon apps scan to sign in.
+func (h *UserApiTokenHandler) WithSettings(settings *store.SettingsStore) *UserApiTokenHandler {
+	h.settings = settings
+	return h
+}
+
+// connectLink is the patchmon://connect link the apps open to sign in, or ""
+// when serverURL is not an http(s) URL they could reach.
+func connectLink(serverURL, rawToken string) string {
+	server, err := url.Parse(strings.TrimRight(strings.TrimSpace(serverURL), "/"))
+	if err != nil || (server.Scheme != "https" && server.Scheme != "http") || server.Host == "" {
+		return ""
+	}
+	return "patchmon://connect?" + url.Values{"server": {server.String()}, "token": {rawToken}}.Encode()
+}
+
+// connectQR returns a PNG data URL of patchmon://connect carrying the server URL
+// and token, or "" when no server URL is configured for the apps to reach.
+func (h *UserApiTokenHandler) connectQR(r *http.Request, rawToken string) string {
+	if h.settings == nil {
+		return ""
+	}
+	s, err := h.settings.GetFirst(r.Context())
+	if err != nil || s == nil {
+		return ""
+	}
+	link := connectLink(s.ServerURL, rawToken)
+	if link == "" {
+		return ""
+	}
+	png, err := qrcode.Encode(link, qrcode.Medium, 256)
+	if err != nil {
+		h.logError("api token qr code failed", err, "")
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
 }
 
 func generateUserApiToken() (string, error) {
@@ -174,8 +216,9 @@ func (h *UserApiTokenHandler) Create(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	JSON(w, http.StatusCreated, struct {
 		store.UserApiTokenListItem
-		Token string `json:"token"`
-	}{item, rawToken})
+		Token     string `json:"token"`
+		ConnectQR string `json:"connect_qr,omitempty"`
+	}{item, rawToken, h.connectQR(r, rawToken)})
 }
 
 // Delete handles DELETE /api-tokens/{id} and revokes one of the caller's tokens.

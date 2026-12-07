@@ -1194,3 +1194,19 @@ CREATE TABLE IF NOT EXISTS host_security_configs (
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (host_id, path)
 );
+
+-- Apple devices registered for push notifications (apple_push destinations).
+CREATE TABLE IF NOT EXISTS mobile_devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    api_token_id TEXT NOT NULL REFERENCES user_api_tokens(id) ON DELETE CASCADE,
+    device_token TEXT NOT NULL UNIQUE,
+    platform TEXT NOT NULL CHECK (platform IN ('ios', 'ipados', 'watchos')),
+    apns_environment TEXT NOT NULL CHECK (apns_environment IN ('sandbox', 'production')),
+    bundle_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_mobile_devices_user ON mobile_devices (user_id);
+CREATE INDEX IF NOT EXISTS idx_mobile_devices_bundle ON mobile_devices (bundle_id);

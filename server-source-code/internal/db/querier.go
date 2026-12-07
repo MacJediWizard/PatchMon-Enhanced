@@ -155,6 +155,7 @@ type Querier interface {
 	CountHostsForList(ctx context.Context, arg CountHostsForListParams) (int32, error)
 	CountHostsForPackage(ctx context.Context, arg CountHostsForPackageParams) (int32, error)
 	CountImages(ctx context.Context, arg CountImagesParams) (int32, error)
+	CountMobileDevicesForOtherTokens(ctx context.Context, arg CountMobileDevicesForOtherTokensParams) (int64, error)
 	CountNetworks(ctx context.Context, arg CountNetworksParams) (int32, error)
 	CountNetworksByHostID(ctx context.Context, hostID string) (int32, error)
 	CountPatchRuns(ctx context.Context, arg CountPatchRunsParams) (int64, error)
@@ -223,6 +224,8 @@ type Querier interface {
 	DeleteHostsByIDs(ctx context.Context, dollar_1 []string) error
 	DeleteImageByID(ctx context.Context, id string) error
 	DeleteImagesByIDs(ctx context.Context, dollar_1 []string) error
+	DeleteMobileDeviceByToken(ctx context.Context, deviceToken string) error
+	DeleteMobileDeviceForUser(ctx context.Context, arg DeleteMobileDeviceForUserParams) (int64, error)
 	DeleteNetwork(ctx context.Context, id string) error
 	DeleteNotificationDestination(ctx context.Context, id string) error
 	DeleteNotificationRoute(ctx context.Context, id string) error
@@ -635,6 +638,7 @@ type Querier interface {
 	ListJobHistoryByApiID(ctx context.Context, arg ListJobHistoryByApiIDParams) ([]JobHistory, error)
 	// Learned hosts that reported since the given time, with their latest report.
 	ListLearnedSecurityHostsForReview(ctx context.Context, since pgtype.Timestamp) ([]ListLearnedSecurityHostsForReviewRow, error)
+	ListMobileDevicesForUser(ctx context.Context, userID string) ([]ListMobileDevicesForUserRow, error)
 	ListNeedingUpdates(ctx context.Context) ([]ListNeedingUpdatesRow, error)
 	ListNetworks(ctx context.Context, arg ListNetworksParams) ([]DockerNetwork, error)
 	ListNotificationDeliveryLog(ctx context.Context, arg ListNotificationDeliveryLogParams) ([]NotificationDeliveryLog, error)
@@ -673,6 +677,10 @@ type Querier interface {
 	ListPatchRunsOrderByStatus(ctx context.Context, arg ListPatchRunsOrderByStatusParams) ([]ListPatchRunsOrderByStatusRow, error)
 	ListPatchRunsOrderByStatusDesc(ctx context.Context, arg ListPatchRunsOrderByStatusDescParams) ([]ListPatchRunsOrderByStatusDescRow, error)
 	ListPendingPatchRunItems(ctx context.Context, patchRunID string) ([]PatchRunItem, error)
+	// Devices under the app's bundle ID or its watch app's, of active users whose role
+	// and registering token (unexpired) both still grant can_view_hosts: alerts name
+	// hosts. An empty user list means every user.
+	ListPushDevicesForBundle(ctx context.Context, arg ListPushDevicesForBundleParams) ([]ListPushDevicesForBundleRow, error)
 	ListRecentPatchRuns(ctx context.Context, arg ListRecentPatchRunsParams) ([]ListRecentPatchRunsRow, error)
 	ListRepositories(ctx context.Context, arg ListRepositoriesParams) ([]ListRepositoriesRow, error)
 	ListRoles(ctx context.Context) ([]RolePermission, error)
@@ -699,6 +707,7 @@ type Querier interface {
 	LockHostForSecurityIngest(ctx context.Context, id string) (string, error)
 	LockPatchRunStatus(ctx context.Context, arg LockPatchRunStatusParams) (LockPatchRunStatusRow, error)
 	LockUserForApiTokens(ctx context.Context, id string) (string, error)
+	LockUserForMobileDevices(ctx context.Context, id string) (string, error)
 	// User-initiated cancel from StopRun. Deliberately does NOT touch shell_output
 	// so progress chunks the agent appended between our read and write are preserved.
 	// Same status guard as UpdatePatchRunCancelled.
@@ -906,6 +915,7 @@ type Querier interface {
 	UpsertHostSecurityHourly(ctx context.Context, arg UpsertHostSecurityHourlyParams) error
 	UpsertHostSecuritySalt(ctx context.Context, arg UpsertHostSecuritySaltParams) (HostSecuritySalt, error)
 	UpsertHostSecurityState(ctx context.Context, arg UpsertHostSecurityStateParams) error
+	UpsertMobileDevice(ctx context.Context, arg UpsertMobileDeviceParams) (UpsertMobileDeviceRow, error)
 	UpsertPatchRunItemsFromAgent(ctx context.Context, arg UpsertPatchRunItemsFromAgentParams) error
 	UpsertPendingConfig(ctx context.Context, arg UpsertPendingConfigParams) error
 	// Records when each pending update was first seen. An update that was already

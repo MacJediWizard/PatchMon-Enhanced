@@ -88,6 +88,8 @@ func (h *NotificationDeliverHandler) ProcessTask(ctx context.Context, t *asynq.T
 		err = h.sendEmail(ctx, plain, p)
 	case "ntfy":
 		err = h.sendNtfy(ctx, plain, p)
+	case "apple_push":
+		err = h.sendApplePush(ctx, d, plain, p)
 	case "internal":
 		err = h.sendInternal(ctx, d, p)
 	default:
