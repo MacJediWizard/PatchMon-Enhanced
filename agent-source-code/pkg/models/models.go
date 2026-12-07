@@ -64,6 +64,10 @@ type DiskInfo struct {
 	Name       string `json:"name"`
 	Size       string `json:"size"`
 	MountPoint string `json:"mountpoint"`
+	// TotalBytes and UsedBytes are the exact sizes Size describes, for the
+	// server's disk fill forecast.
+	TotalBytes uint64 `json:"totalBytes,omitempty"`
+	UsedBytes  uint64 `json:"usedBytes,omitempty"`
 }
 
 // NetworkInfo represents network information

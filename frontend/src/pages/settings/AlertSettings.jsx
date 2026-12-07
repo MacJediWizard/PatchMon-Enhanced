@@ -4,6 +4,7 @@ import {
 	Check,
 	ChevronDown,
 	ChevronRight,
+	HeartPulse,
 	Loader2,
 	RefreshCw,
 	Save,
@@ -56,11 +57,28 @@ const SELECT_SM =
 const INPUT_SM =
 	"w-20 px-2 py-1 text-sm border border-secondary-300 dark:border-secondary-600 rounded-md bg-white dark:bg-secondary-900 text-secondary-900 dark:text-white disabled:opacity-50";
 
+// Host health checks (host_health monitor). Each threshold has its own unit,
+// and the default is the value each check uses when none is set.
+const HOST_HEALTH_CHECKS = {
+	host_patch_sla_breached: { unit: "days", default: 14, recommended: true },
+	host_reboot_overdue: { unit: "days", default: 7, recommended: true },
+	host_disk_filling: { unit: "days", default: 14, recommended: true },
+	host_inventory_stale: { unit: "days", default: 3, recommended: true },
+	container_restart_loop: { unit: "restarts", default: 3, recommended: true },
+	compliance_score_dropped: { unit: "points", default: 5, recommended: true },
+	host_group_drift: { unit: "items", default: 5, recommended: false },
+};
+const HOST_HEALTH_ALERT_TYPES = Object.keys(HOST_HEALTH_CHECKS);
+const RECOMMENDED_HEALTH_ALERT_TYPES = HOST_HEALTH_ALERT_TYPES.filter(
+	(t) => HOST_HEALTH_CHECKS[t].recommended,
+);
+
 const THRESHOLD_ALERT_TYPES = [
 	"host_security_updates_exceeded",
 	"host_pending_updates_exceeded",
 	"host_down",
 	"security_brute_force",
+	...HOST_HEALTH_ALERT_TYPES,
 ];
 
 // Alert types whose threshold is expressed in seconds (rather than count).
@@ -69,6 +87,8 @@ const SECONDS_THRESHOLD_ALERT_TYPES = ["host_down"];
 const getThresholdPlaceholder = (alertType) => {
 	if (alertType === "host_down") return "30";
 	if (alertType === "security_brute_force") return "5";
+	if (HOST_HEALTH_CHECKS[alertType])
+		return String(HOST_HEALTH_CHECKS[alertType].default);
 	return "-";
 };
 
@@ -90,12 +110,14 @@ const PERIODIC_ALERT_TYPES = [
 	"host_security_updates_exceeded",
 	"host_pending_updates_exceeded",
 	...SECURITY_MONITOR_ALERT_TYPES,
+	...HOST_HEALTH_ALERT_TYPES,
 ];
 
 const REMINDER_ALERT_TYPES = [
 	"host_security_updates_exceeded",
 	"host_pending_updates_exceeded",
 	...SECURITY_MONITOR_ALERT_TYPES,
+	...HOST_HEALTH_ALERT_TYPES,
 ];
 
 const getThreshold = (c) => {
@@ -351,6 +373,21 @@ const AlertSettings = () => {
 		[configs],
 	);
 
+	// Turns on the recommended host health checks that are off. The change is
+	// saved with Apply, like any other edit on this page.
+	const recommendedOff = configs.filter(
+		(c) =>
+			RECOMMENDED_HEALTH_ALERT_TYPES.includes(c.alert_type) && !c.is_enabled,
+	);
+	const enableRecommended = () => {
+		for (const c of recommendedOff) {
+			handleFieldChange(c.alert_type, "is_enabled", true);
+		}
+		toast.info(
+			`Turned on ${recommendedOff.length} host health check${recommendedOff.length === 1 ? "" : "s"}. Select Apply to save.`,
+		);
+	};
+
 	const toggleCategory = (cat) => {
 		setCollapsedCategories((prev) => ({ ...prev, [cat]: !prev[cat] }));
 	};
@@ -426,13 +463,27 @@ const AlertSettings = () => {
 						<h2 className="text-lg font-semibold text-secondary-900 dark:text-white">
 							Alert type configurations
 						</h2>
-						<button
-							type="button"
-							onClick={() => refetch()}
-							className="btn-outline flex items-center gap-1 text-sm"
-						>
-							<RefreshCw className="h-3.5 w-3.5" /> Refresh
-						</button>
+						<div className="flex items-center gap-2">
+							{recommendedOff.length > 0 && (
+								<button
+									type="button"
+									onClick={enableRecommended}
+									disabled={bulkUpdateMutation.isPending}
+									className="btn-outline flex items-center gap-1 text-sm"
+									title="Turns on the host health checks most people want: security updates waiting too long, reboot overdue, disk filling up, package list out of date, container restarting and compliance score dropped."
+								>
+									<HeartPulse className="h-3.5 w-3.5" /> Enable recommended
+									health checks
+								</button>
+							)}
+							<button
+								type="button"
+								onClick={() => refetch()}
+								className="btn-outline flex items-center gap-1 text-sm"
+							>
+								<RefreshCw className="h-3.5 w-3.5" /> Refresh
+							</button>
+						</div>
 					</div>
 
 					<div className="overflow-x-auto">
@@ -675,6 +726,11 @@ const AlertSettings = () => {
 																		) && (
 																			<span className="text-xs text-secondary-400">
 																				sec
+																			</span>
+																		)}
+																		{HOST_HEALTH_CHECKS[c.alert_type] && (
+																			<span className="text-xs text-secondary-400">
+																				{HOST_HEALTH_CHECKS[c.alert_type].unit}
 																			</span>
 																		)}
 																	</div>

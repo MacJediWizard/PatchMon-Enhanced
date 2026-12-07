@@ -19,6 +19,7 @@ import {
 } from "../../utils/api";
 import { HostAiHistory } from "./AiInsights";
 import { AUDIT_RULES, AUDIT_RULES_PATH } from "./auditRules";
+import { HostHealthCard } from "./HostHealthCard";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	CHECK_STATUS,
@@ -766,6 +767,8 @@ export default function SecurityTab({ hostId, canManage }) {
 				saving={settingsMutation.isPending}
 				onSave={(s) => settingsMutation.mutate(s)}
 			/>
+
+			<HostHealthCard hostId={hostId} />
 
 			{(overview.settings.enabled || overview.state) && (
 				<>

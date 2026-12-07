@@ -177,6 +177,18 @@ type ComplianceScan struct {
 	UpdatedAt     pgtype.Timestamp `json:"updated_at"`
 }
 
+type ComplianceScoreHistory struct {
+	ID          string           `json:"id"`
+	HostID      string           `json:"host_id"`
+	ProfileID   string           `json:"profile_id"`
+	ScanID      *string          `json:"scan_id"`
+	Score       float64          `json:"score"`
+	Passed      int32            `json:"passed"`
+	Failed      int32            `json:"failed"`
+	TotalRules  int32            `json:"total_rules"`
+	CompletedAt pgtype.Timestamp `json:"completed_at"`
+}
+
 type DashboardLayout struct {
 	UserID        string           `json:"user_id"`
 	StatsColumns  int32            `json:"stats_columns"`
@@ -196,24 +208,27 @@ type DashboardPreference struct {
 }
 
 type DockerContainer struct {
-	ID           string           `json:"id"`
-	HostID       string           `json:"host_id"`
-	ContainerID  string           `json:"container_id"`
-	Name         string           `json:"name"`
-	ImageID      *string          `json:"image_id"`
-	ImageName    string           `json:"image_name"`
-	ImageTag     string           `json:"image_tag"`
-	Status       string           `json:"status"`
-	State        *string          `json:"state"`
-	Ports        []byte           `json:"ports"`
-	Labels       []byte           `json:"labels"`
-	CreatedAt    pgtype.Timestamp `json:"created_at"`
-	StartedAt    pgtype.Timestamp `json:"started_at"`
-	UpdatedAt    pgtype.Timestamp `json:"updated_at"`
-	LastChecked  pgtype.Timestamp `json:"last_checked"`
-	ImageStale   bool             `json:"image_stale"`
-	RestartCount int32            `json:"restart_count"`
-	ImageDigest  *string          `json:"image_digest"`
+	ID                        string           `json:"id"`
+	HostID                    string           `json:"host_id"`
+	ContainerID               string           `json:"container_id"`
+	Name                      string           `json:"name"`
+	ImageID                   *string          `json:"image_id"`
+	ImageName                 string           `json:"image_name"`
+	ImageTag                  string           `json:"image_tag"`
+	Status                    string           `json:"status"`
+	State                     *string          `json:"state"`
+	Ports                     []byte           `json:"ports"`
+	Labels                    []byte           `json:"labels"`
+	CreatedAt                 pgtype.Timestamp `json:"created_at"`
+	StartedAt                 pgtype.Timestamp `json:"started_at"`
+	UpdatedAt                 pgtype.Timestamp `json:"updated_at"`
+	LastChecked               pgtype.Timestamp `json:"last_checked"`
+	ImageStale                bool             `json:"image_stale"`
+	RestartCount              int32            `json:"restart_count"`
+	ImageDigest               *string          `json:"image_digest"`
+	RestartBaseline           int32            `json:"restart_baseline"`
+	RestartWindowStart        pgtype.Timestamp `json:"restart_window_start"`
+	RestartPrevWindowRestarts int32            `json:"restart_prev_window_restarts"`
 }
 
 type DockerHostImage struct {
@@ -334,6 +349,7 @@ type Host struct {
 	Notes                        *string            `json:"notes"`
 	NeedsReboot                  *bool              `json:"needs_reboot"`
 	RebootReason                 *string            `json:"reboot_reason"`
+	NeedsRebootSince             pgtype.Timestamptz `json:"needs_reboot_since"`
 	PatchRebootPendingBootTime   pgtype.Timestamptz `json:"patch_reboot_pending_boot_time"`
 	DockerEnabled                bool               `json:"docker_enabled"`
 	ComplianceEnabled            bool               `json:"compliance_enabled"`
@@ -366,6 +382,14 @@ type Host struct {
 	EnrolmentMachineID           *string            `json:"enrolment_machine_id"`
 	SecurityEnabled              bool               `json:"security_enabled"`
 	SecurityCollectors           []byte             `json:"security_collectors"`
+}
+
+type HostDiskSample struct {
+	HostID     string             `json:"host_id"`
+	Mountpoint string             `json:"mountpoint"`
+	SampledAt  pgtype.Timestamptz `json:"sampled_at"`
+	TotalBytes int64              `json:"total_bytes"`
+	UsedBytes  int64              `json:"used_bytes"`
 }
 
 type HostGroup struct {
@@ -407,6 +431,13 @@ type HostPackage struct {
 	WingetStoreApp     *bool            `json:"winget_store_app"`
 	WuaBrowseOnly      *bool            `json:"wua_browse_only"`
 	WuaUpdateType      *string          `json:"wua_update_type"`
+}
+
+type HostPackagePendingSince struct {
+	HostID           string           `json:"host_id"`
+	PackageID        string           `json:"package_id"`
+	IsSecurity       bool             `json:"is_security"`
+	FirstSeenPending pgtype.Timestamp `json:"first_seen_pending"`
 }
 
 type HostPendingConfig struct {
@@ -455,6 +486,13 @@ type HostSecurityBaselineKey struct {
 	FirstSeen        pgtype.Timestamp `json:"first_seen"`
 	LastSeen         pgtype.Timestamp `json:"last_seen"`
 	AcceptedByUserID *string          `json:"accepted_by_user_id"`
+}
+
+type HostSecurityConfig struct {
+	HostID    string           `json:"host_id"`
+	Path      string           `json:"path"`
+	Sha256    string           `json:"sha256"`
+	UpdatedAt pgtype.Timestamp `json:"updated_at"`
 }
 
 type HostSecurityEvent struct {

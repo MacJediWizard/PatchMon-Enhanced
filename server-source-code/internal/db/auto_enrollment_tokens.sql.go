@@ -194,12 +194,14 @@ func (q *Queries) GetAutoEnrollmentTokenRaw(ctx context.Context, id string) (Aut
 
 const incrementAutoEnrollmentHostsCreated = `-- name: IncrementAutoEnrollmentHostsCreated :exec
 UPDATE auto_enrollment_tokens SET
-    hosts_created_today = CASE WHEN last_reset_date::date < CURRENT_DATE THEN 1 ELSE hosts_created_today + 1 END,
-    last_reset_date = CASE WHEN last_reset_date::date < CURRENT_DATE THEN CURRENT_DATE ELSE last_reset_date END,
+    hosts_created_today = CASE WHEN last_reset_date::date < (now() AT TIME ZONE 'UTC')::date THEN 1 ELSE hosts_created_today + 1 END,
+    last_reset_date = CASE WHEN last_reset_date::date < (now() AT TIME ZONE 'UTC')::date THEN (now() AT TIME ZONE 'UTC')::date ELSE last_reset_date END,
     last_used_at = NOW()
 WHERE id = $1
 `
 
+// The day rolls over at midnight UTC, the same clock the enroll handler uses,
+// whatever the database TimeZone setting is.
 func (q *Queries) IncrementAutoEnrollmentHostsCreated(ctx context.Context, id string) error {
 	_, err := q.db.Exec(ctx, incrementAutoEnrollmentHostsCreated, id)
 	return err

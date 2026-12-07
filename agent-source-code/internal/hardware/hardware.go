@@ -161,6 +161,8 @@ func (m *Manager) getDiskDetails() []models.DiskInfo {
 				float64(usage.Free)/(1024*1024*1024),
 				usage.UsedPercent),
 			MountPoint: partition.Mountpoint,
+			TotalBytes: usage.Total,
+			UsedBytes:  usage.Used,
 		}
 
 		disks = append(disks, diskInfo)

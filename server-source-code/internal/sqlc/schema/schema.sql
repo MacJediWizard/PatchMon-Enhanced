@@ -246,6 +246,9 @@ CREATE TABLE IF NOT EXISTS hosts (
     notes TEXT,
     needs_reboot BOOLEAN DEFAULT false,
     reboot_reason TEXT,
+    -- Set by trigger trg_hosts_needs_reboot_since (migration 000072): when
+    -- needs_reboot last turned on, restarted after a reboot that left it on.
+    needs_reboot_since TIMESTAMPTZ,
     patch_reboot_pending_boot_time TIMESTAMPTZ,
     docker_enabled BOOLEAN NOT NULL DEFAULT false,
     compliance_enabled BOOLEAN NOT NULL DEFAULT false,
@@ -517,6 +520,11 @@ CREATE TABLE IF NOT EXISTS docker_containers (
     image_stale BOOLEAN NOT NULL DEFAULT false,
     restart_count INTEGER NOT NULL DEFAULT 0,
     image_digest TEXT,
+    -- restart_count at the start of the current 30-minute window, and the
+    -- restarts seen in the window before it (container restart alerts).
+    restart_baseline INTEGER NOT NULL DEFAULT 0,
+    restart_window_start TIMESTAMP(3),
+    restart_prev_window_restarts INTEGER NOT NULL DEFAULT 0,
     UNIQUE(host_id, container_id)
 );
 
@@ -1138,3 +1146,51 @@ SELECT
 FROM host_packages hp
 GROUP BY hp.package_id;
 CREATE UNIQUE INDEX IF NOT EXISTS mv_package_stats_pkey ON mv_package_stats (package_id);
+
+-- Host health checks (migration 000072).
+
+-- When each pending update was first seen on a host (patch SLA).
+CREATE TABLE IF NOT EXISTS host_package_pending_since (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    package_id TEXT NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    is_security BOOLEAN NOT NULL DEFAULT false,
+    first_seen_pending TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (host_id, package_id)
+);
+CREATE INDEX IF NOT EXISTS idx_host_package_pending_since_security
+    ON host_package_pending_since (host_id, first_seen_pending) WHERE is_security;
+
+-- Disk use per mount, at most one row per hour (disk fill forecast).
+CREATE TABLE IF NOT EXISTS host_disk_samples (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    mountpoint TEXT NOT NULL,
+    sampled_at TIMESTAMPTZ NOT NULL,
+    total_bytes BIGINT NOT NULL,
+    used_bytes BIGINT NOT NULL,
+    PRIMARY KEY (host_id, mountpoint, sampled_at)
+);
+CREATE INDEX IF NOT EXISTS idx_host_disk_samples_sampled_at ON host_disk_samples (sampled_at);
+
+-- Compliance scores over time (compliance regression).
+CREATE TABLE IF NOT EXISTS compliance_score_history (
+    id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    profile_id TEXT NOT NULL REFERENCES compliance_profiles(id) ON DELETE CASCADE,
+    scan_id TEXT,
+    score DOUBLE PRECISION NOT NULL,
+    passed INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    total_rules INTEGER NOT NULL DEFAULT 0,
+    completed_at TIMESTAMP(3) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compliance_score_history_host_profile
+    ON compliance_score_history (host_id, profile_id, completed_at DESC);
+
+-- Current sha256 of each config file the watchdog reads (group drift).
+CREATE TABLE IF NOT EXISTS host_security_configs (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (host_id, path)
+);

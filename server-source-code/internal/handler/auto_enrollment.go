@@ -481,8 +481,10 @@ func (h *AutoEnrollmentHandler) Enroll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Rate limit: effective hosts_created_today (reset if new day)
-	today := time.Now().Format("2006-01-02")
+	// Rate limit: effective hosts_created_today (reset if new day). Days are
+	// UTC, matching IncrementAutoEnrollmentHostsCreated, so a server outside
+	// UTC does not skip the limit for part of each day.
+	today := time.Now().UTC().Format("2006-01-02")
 	tokenResetDate := ""
 	if token.LastResetDate.Valid {
 		tokenResetDate = token.LastResetDate.Time.Format("2006-01-02")

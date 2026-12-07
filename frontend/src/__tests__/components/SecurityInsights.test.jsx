@@ -25,9 +25,10 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		briefNow: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
+	hostHealthAPI: { getReport: vi.fn() },
 }));
 
-import { aiAPI, securityAPI } from "../../utils/api";
+import { aiAPI, hostHealthAPI, securityAPI } from "../../utils/api";
 
 function aiRun(over = {}) {
 	return {
@@ -134,6 +135,7 @@ describe("SecurityInsights", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		securityAPI.getSummary.mockResolvedValue({ data: summary() });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
 		mockAi();
 	});
 
@@ -318,6 +320,7 @@ describe("SecurityInsights AI notes", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		securityAPI.getSummary.mockResolvedValue({ data: summary() });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
 	});
 
 	it("shows AI observations, past summaries and the AI warning", async () => {

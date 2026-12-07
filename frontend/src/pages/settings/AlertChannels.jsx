@@ -121,6 +121,51 @@ const EVENT_TYPES = [
 		value: "security_collector_degraded_resolved",
 		label: "Security check not working cleared",
 	},
+	{
+		value: "security_fleet_attacker",
+		label: "Address attacking several hosts",
+	},
+	{
+		value: "security_fleet_attacker_resolved",
+		label: "Address attacking several hosts cleared",
+	},
+	{ value: "security_incident", label: "Same problem on several hosts" },
+	{
+		value: "security_incident_resolved",
+		label: "Same problem on several hosts cleared",
+	},
+	{
+		value: "host_patch_sla_breached",
+		label: "Security updates waiting too long",
+	},
+	{
+		value: "host_patch_sla_breached_resolved",
+		label: "Security updates waiting too long cleared",
+	},
+	{ value: "host_reboot_overdue", label: "Reboot overdue" },
+	{ value: "host_reboot_overdue_resolved", label: "Reboot overdue cleared" },
+	{ value: "host_disk_filling", label: "Disk filling up" },
+	{ value: "host_disk_filling_resolved", label: "Disk filling up cleared" },
+	{ value: "host_inventory_stale", label: "Package list out of date" },
+	{
+		value: "host_inventory_stale_resolved",
+		label: "Package list out of date cleared",
+	},
+	{ value: "container_restart_loop", label: "Container restarting" },
+	{
+		value: "container_restart_loop_resolved",
+		label: "Container restarting cleared",
+	},
+	{ value: "compliance_score_dropped", label: "Compliance score dropped" },
+	{
+		value: "compliance_score_dropped_resolved",
+		label: "Compliance score dropped cleared",
+	},
+	{ value: "host_group_drift", label: "Different from its group" },
+	{
+		value: "host_group_drift_resolved",
+		label: "Different from its group cleared",
+	},
 	{ value: "user_login", label: "User login" },
 	{ value: "user_login_failed", label: "Failed login attempt" },
 	{ value: "account_locked", label: "Account locked" },

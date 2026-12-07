@@ -83,6 +83,7 @@ func NewServer(opts asynq.RedisClientOpt, registry *agentregistry.Registry, db *
 			QueueSSGUpdateCheck:              1,
 			QueueUpdateThresholdMonitor:      1,
 			QueueSecurityMonitor:             1,
+			QueueHostHealthMonitor:           1,
 			QueueAI:                          1,
 			QueueCompliance:                  2,
 			QueuePatching:                    2,
@@ -136,6 +137,7 @@ func Mux(opts MuxOpts) *asynq.ServeMux {
 	mux.Handle(TypeHostStatusMonitor, wrap(TypeHostStatusMonitor, NewHostStatusMonitorHandler(db, opts.PoolCache, registry, opts.Emit, log)))
 	mux.Handle(TypeUpdateThresholdMonitor, wrap(TypeUpdateThresholdMonitor, NewUpdateThresholdMonitorHandler(db, opts.PoolCache, opts.Emit, log)))
 	mux.Handle(TypeSecurityMonitor, wrap(TypeSecurityMonitor, NewSecurityMonitorHandler(db, opts.PoolCache, opts.Emit, log, aiInsights)))
+	mux.Handle(TypeHostHealthMonitor, wrap(TypeHostHealthMonitor, NewHostHealthMonitorHandler(db, opts.PoolCache, opts.Emit, log)))
 	mux.Handle(TypeAITriage, wrap(TypeAITriage, &AITriageHandler{ai: aiInsights}))
 	mux.Handle(TypeAICorrelate, wrap(TypeAICorrelate, &AICorrelateHandler{ai: aiInsights}))
 	mux.Handle(TypeAIReview, wrap(TypeAIReview, &AIReviewHandler{ai: aiInsights}))
@@ -326,6 +328,17 @@ func NewScheduler(opts asynq.RedisClientOpt, db *database.DB, log *slog.Logger) 
 	securityMonitorTask := asynq.NewTask(TypeSecurityMonitor, nil)
 	if _, err := scheduler.Register("* * * * *", securityMonitorTask,
 		asynq.Queue(QueueSecurityMonitor),
+		asynq.Unique(updateThresholdUniqueWindow),
+		asynq.MaxRetry(0),
+		asynq.Retention(updateThresholdRetention)); err != nil {
+		return nil, err
+	}
+
+	// Host health checks work the same way: each type keeps its own
+	// interval, and the tick also prunes old disk samples.
+	hostHealthTask := asynq.NewTask(TypeHostHealthMonitor, nil)
+	if _, err := scheduler.Register("* * * * *", hostHealthTask,
+		asynq.Queue(QueueHostHealthMonitor),
 		asynq.Unique(updateThresholdUniqueWindow),
 		asynq.MaxRetry(0),
 		asynq.Retention(updateThresholdRetention)); err != nil {

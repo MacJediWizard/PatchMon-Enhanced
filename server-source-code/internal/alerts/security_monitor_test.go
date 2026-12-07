@@ -137,6 +137,16 @@ func (e *monitorEnv) sql(query string, args ...any) {
 // the way the delivery worker does.
 func (e *monitorEnv) run(offset time.Duration) []notifications.NotificationDeliverPayload {
 	e.t.Helper()
+	return e.runMonitor(func() error {
+		_, err := processSecurityMonitor(e.ctx, e.d, "", e.emit, e.log, e.tr, e.start.Add(offset))
+		return err
+	})
+}
+
+// runMonitor runs one monitor pass and returns what it queued for the test
+// destination, as run describes.
+func (e *monitorEnv) runMonitor(pass func() error) []notifications.NotificationDeliverPayload {
+	e.t.Helper()
 	// The emitter's dedup and rate limit bucket on wall-clock time; simulated
 	// runs are minutes apart, so expire them as real time would.
 	for _, k := range e.mr.Keys() {
@@ -144,7 +154,7 @@ func (e *monitorEnv) run(offset time.Duration) []notifications.NotificationDeliv
 			e.mr.Del(k)
 		}
 	}
-	if _, err := processSecurityMonitor(e.ctx, e.d, "", e.emit, e.log, e.tr, e.start.Add(offset)); err != nil {
+	if err := pass(); err != nil {
 		e.t.Fatal(err)
 	}
 	tasks, err := e.insp.ListPendingTasks(notifications.QueueNotifications)
