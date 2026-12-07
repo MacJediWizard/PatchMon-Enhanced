@@ -331,6 +331,45 @@ jobs:
             go test -c -o /dev/null "$pkg" || exit 1
           done
 
+  # The same hole for every other target the server image ships: nothing
+  # behind //go:build freebsd compiled before docker build, and 32-bit targets
+  # (386, arm) have int32 fields that amd64 never shows. Same list as the
+  # Makefile's build-linux and build-freebsd targets.
+  agent-crosscompile:
+    name: Agent Cross-Compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: "386" }
+          - { goos: linux, goarch: arm64 }
+          - { goos: linux, goarch: arm }
+          - { goos: freebsd, goarch: amd64 }
+          - { goos: freebsd, goarch: "386" }
+          - { goos: freebsd, goarch: arm64 }
+          - { goos: freebsd, goarch: arm }
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Set up Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417
+        with:
+          go-version-file: "agent-source-code/go.mod"
+          cache-dependency-path: "agent-source-code/go.sum"
+
+      - name: Build and vet
+        working-directory: agent-source-code
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: "6"
+          CGO_ENABLED: 0
+        run: |
+          go build -buildvcs=false -o /dev/null ./cmd/patchmon-agent
+          go vet ./...
+
   agent-windows-lint:
     name: Agent Lint (windows build tags)
     runs-on: ubuntu-latest

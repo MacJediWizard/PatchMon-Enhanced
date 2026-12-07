@@ -162,6 +162,13 @@ const configsEqual = (a, b) => {
 	return true;
 };
 
+// True when local holds edits: both lists exist and differ.
+const listsDiffer = (local, server) =>
+	Boolean(local) &&
+	Array.isArray(server) &&
+	(local.length !== server.length ||
+		local.some((lc, i) => !configsEqual(lc, server[i])));
+
 const CATEGORY_ORDER = [
 	"host",
 	"patching",
@@ -291,17 +298,20 @@ const AlertSettings = () => {
 			toast.error(err.response?.data?.error || "Failed to apply"),
 	});
 
-	const isDirty =
-		localConfigs &&
-		alertConfigs &&
-		(localConfigs.length !== alertConfigs.length ||
-			localConfigs.some((lc, i) => !configsEqual(lc, alertConfigs[i])));
+	const isDirty = listsDiffer(localConfigs, alertConfigs);
 
 	// Never hydrate over unsaved edits: a refetch would otherwise discard them.
+	// Decided inside the updater, against the latest local state: an edit made
+	// before this effect first runs is queued ahead of it, and a dirty flag
+	// read from the render would not see that edit and would overwrite it.
 	useEffect(() => {
-		if (!alertConfigs || !Array.isArray(alertConfigs) || isDirty) return;
-		setLocalConfigs(alertConfigs.map((c) => ({ ...c })));
-	}, [alertConfigs, isDirty]);
+		if (!Array.isArray(alertConfigs)) return;
+		setLocalConfigs((prev) =>
+			listsDiffer(prev, alertConfigs)
+				? prev
+				: alertConfigs.map((c) => ({ ...c })),
+		);
+	}, [alertConfigs]);
 
 	useEffect(() => {
 		if (!isDirty) return;
@@ -326,12 +336,17 @@ const AlertSettings = () => {
 		) {
 			v = null;
 		}
-		setLocalConfigs(
-			(prev) =>
-				prev?.map((c) =>
+		// Before the hydration effect has run, the page already shows
+		// alertConfigs but local state is still null; edit a copy of those
+		// rather than dropping the change.
+		setLocalConfigs((prev) => {
+			const base = prev ?? (Array.isArray(alertConfigs) ? alertConfigs : null);
+			return (
+				base?.map((c) =>
 					c.alert_type === alertType ? { ...c, [field]: v } : c,
-				) ?? prev,
-		);
+				) ?? prev
+			);
+		});
 	};
 
 	const handleApply = async () => {

@@ -17,7 +17,7 @@ func statFile(path string) (fileID, error) {
 	}
 	id := fileID{ino: st.Ino, size: st.Size}
 	if st.Btim.Sec > 0 {
-		id.born = st.Btim.Sec*1e9 + st.Btim.Nsec
+		id.born = st.Btim.Nano() // int64 on every arch; 32-bit FreeBSD has int32 fields
 	}
 	return id, nil
 }
