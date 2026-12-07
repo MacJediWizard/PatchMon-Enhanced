@@ -28,6 +28,25 @@ export const ALERT_LABEL_OVERRIDES = {
 	security_report_stale_resolved: "Security reports stopped cleared",
 	security_collector_degraded: "Security check not working",
 	security_collector_degraded_resolved: "Security check not working cleared",
+	security_fleet_attacker: "Address attacking several hosts",
+	security_fleet_attacker_resolved: "Address attacking several hosts cleared",
+	security_incident: "Same problem on several hosts",
+	security_incident_resolved: "Same problem on several hosts cleared",
+	// Host health checks
+	host_patch_sla_breached: "Security updates waiting too long",
+	host_patch_sla_breached_resolved: "Security updates waiting too long cleared",
+	host_reboot_overdue: "Reboot overdue",
+	host_reboot_overdue_resolved: "Reboot overdue cleared",
+	host_disk_filling: "Disk filling up",
+	host_disk_filling_resolved: "Disk filling up cleared",
+	host_inventory_stale: "Package list out of date",
+	host_inventory_stale_resolved: "Package list out of date cleared",
+	container_restart_loop: "Container restarting",
+	container_restart_loop_resolved: "Container restarting cleared",
+	compliance_score_dropped: "Compliance score dropped",
+	compliance_score_dropped_resolved: "Compliance score dropped cleared",
+	host_group_drift: "Different from its group",
+	host_group_drift_resolved: "Different from its group cleared",
 	// Add future overrides here.
 };
 

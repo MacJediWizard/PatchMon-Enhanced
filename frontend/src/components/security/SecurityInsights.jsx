@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { formatError, formatRelativeTime, securityAPI } from "../../utils/api";
 import { AiWarning, SecurityAiCard } from "./AiInsights";
+import { HostHealthCard } from "./HostHealthCard";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	describeEvent,
@@ -480,6 +481,8 @@ export default function SecurityInsights({ canManage = false }) {
 			>
 				<HostTable hosts={data.hosts} />
 			</Card>
+
+			<HostHealthCard />
 
 			<Card title="Same problem on several hosts">
 				<p className="mb-2 text-xs text-secondary-500 dark:text-secondary-300">

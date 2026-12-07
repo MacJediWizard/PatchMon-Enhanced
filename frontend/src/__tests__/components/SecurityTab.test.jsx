@@ -28,9 +28,10 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		installAuditRules: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
+	hostHealthAPI: { getReport: vi.fn() },
 }));
 
-import { adminHostsAPI, aiAPI } from "../../utils/api";
+import { adminHostsAPI, aiAPI, hostHealthAPI } from "../../utils/api";
 
 const now = new Date().toISOString();
 const RECOMMENDED = ["auth", "listeners", "configs", "processes"];
@@ -171,6 +172,7 @@ describe("SecurityTab", () => {
 		vi.clearAllMocks();
 		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: overview() });
 		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
 		for (const fn of [
 			"updateSecuritySettings",
 			"acceptSecurityEvent",

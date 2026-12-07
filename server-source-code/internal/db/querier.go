@@ -199,6 +199,10 @@ type Querier interface {
 	DeleteAlertsByIDs(ctx context.Context, dollar_1 []string) error
 	DeleteAllUserApiTokens(ctx context.Context, userID string) error
 	DeleteAutoEnrollmentToken(ctx context.Context, id string) error
+	// Host health checks (migration 000072). Read by the host health monitor and
+	// the host health report; the ingest queries keep the tracking tables current.
+	// Forgets pending updates the host no longer reports as pending.
+	DeleteClearedPendingSince(ctx context.Context, hostID string) error
 	DeleteComplianceResultsByScan(ctx context.Context, scanID string) error
 	DeleteContainer(ctx context.Context, id string) error
 	DeleteContainersByIDs(ctx context.Context, dollar_1 []string) error
@@ -206,6 +210,7 @@ type Querier interface {
 	DeleteExpiredSessions(ctx context.Context) error
 	DeleteExpiredTrustedDevices(ctx context.Context) error
 	DeleteHost(ctx context.Context, id string) error
+	DeleteHostDiskSamplesBefore(ctx context.Context, cutoff pgtype.Timestamptz) error
 	DeleteHostGroup(ctx context.Context, id string) error
 	DeleteHostGroupMemberships(ctx context.Context, hostID string) error
 	DeleteHostPackagesByHostID(ctx context.Context, hostID string) error
@@ -213,6 +218,8 @@ type Querier interface {
 	DeleteHostRepositoriesByHostID(ctx context.Context, hostID string) error
 	DeleteHostSecurityBaselineKey(ctx context.Context, arg DeleteHostSecurityBaselineKeyParams) (int64, error)
 	DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg DeleteHostSecurityBaselineKeysByKindParams) error
+	// Drops config files the host no longer reports.
+	DeleteHostSecurityConfigsNotIn(ctx context.Context, arg DeleteHostSecurityConfigsNotInParams) error
 	DeleteHostsByIDs(ctx context.Context, dollar_1 []string) error
 	DeleteImageByID(ctx context.Context, id string) error
 	DeleteImagesByIDs(ctx context.Context, dollar_1 []string) error
@@ -503,12 +510,19 @@ type Querier interface {
 	HostHasActivePatchRun(ctx context.Context, hostID string) (bool, error)
 	HostHasJobHistory(ctx context.Context, arg HostHasJobHistoryParams) (bool, error)
 	HostInHostGroup(ctx context.Context, arg HostInHostGroupParams) (bool, error)
+	// The day rolls over at midnight UTC, the same clock the enroll handler uses,
+	// whatever the database TimeZone setting is.
 	IncrementAutoEnrollmentHostsCreated(ctx context.Context, id string) error
 	InsertAIRun(ctx context.Context, arg InsertAIRunParams) error
 	InsertAlertHistory(ctx context.Context, arg InsertAlertHistoryParams) (AlertHistory, error)
 	InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) error
+	InsertComplianceScoreHistory(ctx context.Context, arg InsertComplianceScoreHistoryParams) error
 	InsertDashboardPreference(ctx context.Context, arg InsertDashboardPreferenceParams) error
 	InsertDockerImageFromContainer(ctx context.Context, arg InsertDockerImageFromContainerParams) (string, error)
+	// Adds one disk sample per mount (samples: [{mountpoint, total_bytes,
+	// used_bytes}]), skipping mounts sampled in the last 55
+	// minutes so a host that checks in every minute keeps about one row an hour.
+	InsertHostDiskSamples(ctx context.Context, arg InsertHostDiskSamplesParams) error
 	// ON CONFLICT: callers may pass the same group id twice, and the delete has
 	// already run by then.
 	InsertHostGroupMembership(ctx context.Context, arg InsertHostGroupMembershipParams) error
@@ -548,8 +562,19 @@ type Querier interface {
 	ListComplianceRulesByProfile(ctx context.Context, profileID string) ([]ComplianceRule, error)
 	ListComplianceScansByHost(ctx context.Context, arg ListComplianceScansByHostParams) ([]ListComplianceScansByHostRow, error)
 	ListComplianceScansHistory(ctx context.Context, arg ListComplianceScansHistoryParams) ([]ListComplianceScansHistoryRow, error)
+	// The latest two scores for each host and profile.
+	ListComplianceScorePairs(ctx context.Context, hostID *string) ([]ListComplianceScorePairsRow, error)
+	// Containers that restarted at least min_restarts times in a recent
+	// 30-minute window: the current one while the container was reported since
+	// fresh_since, or the one before it while the current one began since
+	// fresh_since. A loop that stops therefore clears within about 30 minutes,
+	// even if the host sends nothing more.
+	ListContainerRestartWindows(ctx context.Context, arg ListContainerRestartWindowsParams) ([]ListContainerRestartWindowsRow, error)
 	ListContainers(ctx context.Context, arg ListContainersParams) ([]DockerContainer, error)
 	ListDashboardPreferencesByUserID(ctx context.Context, userID string) ([]DashboardPreference, error)
+	// A straight line through each mount's disk use since the cutoff: growth in
+	// bytes per second, how well the line fits (r2, 0 to 1), and the latest sample.
+	ListDiskFillTrends(ctx context.Context, arg ListDiskFillTrendsParams) ([]ListDiskFillTrendsRow, error)
 	ListDockerHostAPIIDs(ctx context.Context) ([]ListDockerHostAPIIDsRow, error)
 	ListDockerHostsPaginated(ctx context.Context, arg ListDockerHostsPaginatedParams) ([]ListDockerHostsPaginatedRow, error)
 	ListDockerImageChecksByHost(ctx context.Context, hostID string) ([]ListDockerImageChecksByHostRow, error)
@@ -567,10 +592,24 @@ type Querier interface {
 	ListFleetSecurityHosts(ctx context.Context) ([]ListFleetSecurityHostsRow, error)
 	// Risk and activity across every host, in hour or day buckets.
 	ListFleetSecurityTrend(ctx context.Context, arg ListFleetSecurityTrendParams) ([]ListFleetSecurityTrendRow, error)
+	// For each group with at least 3 active hosts of one OS: per host, the
+	// config files whose content differs from the version most of those hosts
+	// have. A file counts only when at least 3 hosts report it and more than half
+	// of them share one version.
+	ListGroupConfigDrift(ctx context.Context, hostID *string) ([]ListGroupConfigDriftRow, error)
+	// For each group with at least 3 active hosts of one OS: per host, how many
+	// packages that 75% or more of those hosts have are missing, and how many it
+	// has at a version other than the one most of them run. Windows Update and
+	// winget entries are left out.
+	ListGroupPackageDrift(ctx context.Context, hostID *string) ([]ListGroupPackageDriftRow, error)
 	ListHostContainerPorts(ctx context.Context, hostID string) ([][]byte, error)
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
 	ListHostIDsWithPendingAutoPatchRuns(ctx context.Context) ([]string, error)
+	// When each active host last sent or confirmed its package list: a full
+	// report, or a check-in that said the list had not changed. Hosts that never
+	// did fall back to when they were added.
+	ListHostInventoryFreshness(ctx context.Context, hostID *string) ([]ListHostInventoryFreshnessRow, error)
 	// Every host name and friendly name, so AI prompts can replace them.
 	ListHostNamesForAliasing(ctx context.Context) ([]ListHostNamesForAliasingRow, error)
 	ListHostOptions(ctx context.Context, arg ListHostOptionsParams) ([]ListHostOptionsRow, error)
@@ -588,6 +627,10 @@ type Querier interface {
 	ListHostsForComplianceDashboard(ctx context.Context) ([]ListHostsForComplianceDashboardRow, error)
 	ListHostsForPackage(ctx context.Context, arg ListHostsForPackageParams) ([]ListHostsForPackageRow, error)
 	ListHostsPaginated(ctx context.Context, arg ListHostsPaginatedParams) ([]ListHostsPaginatedRow, error)
+	// Hosts that have needed a reboot since before the cutoff.
+	ListHostsRebootOverdue(ctx context.Context, arg ListHostsRebootOverdueParams) ([]ListHostsRebootOverdueRow, error)
+	// Hosts with security updates first seen pending before the cutoff.
+	ListHostsSecurityPendingSince(ctx context.Context, arg ListHostsSecurityPendingSinceParams) ([]ListHostsSecurityPendingSinceRow, error)
 	ListImages(ctx context.Context, arg ListImagesParams) ([]DockerImage, error)
 	ListJobHistoryByApiID(ctx context.Context, arg ListJobHistoryByApiIDParams) ([]JobHistory, error)
 	// Learned hosts that reported since the given time, with their latest report.
@@ -678,6 +721,8 @@ type Querier interface {
 	// only one of them updates a row here, and the loser must be told so rather
 	// than going on to create a second patch run and enqueue a second task.
 	MarkValidationApproved(ctx context.Context, arg MarkValidationApprovedParams) (int64, error)
+	// Keeps the newest 50 scores per host and profile.
+	PruneComplianceScoreHistory(ctx context.Context, arg PruneComplianceScoreHistoryParams) error
 	RefreshHostSecurityBaselineKey(ctx context.Context, arg RefreshHostSecurityBaselineKeyParams) (int64, error)
 	ReissueHostApiKey(ctx context.Context, arg ReissueHostApiKeyParams) (int64, error)
 	RemoveHostGroupMemberships(ctx context.Context, arg RemoveHostGroupMembershipsParams) error
@@ -837,6 +882,11 @@ type Querier interface {
 	// INSERT arm supplies a rule_ref fallback, which EXCLUDED would already hold.
 	UpsertComplianceRule(ctx context.Context, arg UpsertComplianceRuleParams) (string, error)
 	UpsertDashboardLayout(ctx context.Context, arg UpsertDashboardLayoutParams) error
+	// restart_baseline and restart_window_start describe the current 30-minute
+	// restart window (container restart alerts). A window ends after 30 minutes,
+	// or early when the restart count went down (the container was recreated);
+	// the restarts it saw move to restart_prev_window_restarts. All CASE arms
+	// read the row as it was before this update.
 	UpsertDockerContainer(ctx context.Context, arg UpsertDockerContainerParams) error
 	UpsertDockerHostImage(ctx context.Context, arg UpsertDockerHostImageParams) error
 	UpsertDockerImage(ctx context.Context, arg UpsertDockerImageParams) (string, error)
@@ -848,6 +898,9 @@ type Querier interface {
 	// the current wave of attempts, not every attempt in the last 30 days.
 	UpsertHostSecurityAttackIP(ctx context.Context, arg UpsertHostSecurityAttackIPParams) error
 	UpsertHostSecurityBaseline(ctx context.Context, arg UpsertHostSecurityBaselineParams) error
+	// Records the current version of each reported config file (configs:
+	// [{path, sha256}]). updated_at moves only when the content changed.
+	UpsertHostSecurityConfigs(ctx context.Context, arg UpsertHostSecurityConfigsParams) error
 	// Opens an event, or bumps the open event with the same condition_key.
 	UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error)
 	UpsertHostSecurityHourly(ctx context.Context, arg UpsertHostSecurityHourlyParams) error
@@ -855,6 +908,9 @@ type Querier interface {
 	UpsertHostSecurityState(ctx context.Context, arg UpsertHostSecurityStateParams) error
 	UpsertPatchRunItemsFromAgent(ctx context.Context, arg UpsertPatchRunItemsFromAgentParams) error
 	UpsertPendingConfig(ctx context.Context, arg UpsertPendingConfigParams) error
+	// Records when each pending update was first seen. An update that was already
+	// pending keeps its first-seen time; only its security flag follows the report.
+	UpsertPendingSince(ctx context.Context, hostID string) error
 	// Replaces the previous GetRepositoryByURLDistComponents + InsertRepository
 	// SELECT-then-INSERT pattern. Migration 000040 added a UNIQUE constraint on
 	// (url, distribution, components), making this a true upsert and closing

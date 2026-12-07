@@ -58,6 +58,8 @@ const (
 	QueueUpdateThresholdMonitor  = "update-threshold-monitor"
 	TypeSecurityMonitor          = "security-monitor"
 	QueueSecurityMonitor         = "security-monitor"
+	TypeHostHealthMonitor        = "host-health-monitor"
+	QueueHostHealthMonitor       = "host-health-monitor"
 	TypePatchRunCleanup          = "patch-run-cleanup"
 	QueuePatchRunCleanup         = "patch-run-cleanup"
 	TypeMetricsSend              = "metrics-send"

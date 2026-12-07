@@ -306,6 +306,20 @@ func (s *ComplianceStore) SubmitScan(ctx context.Context, hostID string, opensca
 		if err != nil {
 			return nil, err
 		}
+		// compliance_scans keeps only the latest scan, so the score is also
+		// added to the history the compliance drop check compares.
+		if status == "completed" && score != nil {
+			if err := q.InsertComplianceScoreHistory(ctx, db.InsertComplianceScoreHistoryParams{
+				HostID: hostID, ProfileID: profile.ID, ScanID: &scan.ID, Score: *score,
+				Passed: int32(stats["passed"]), Failed: int32(stats["failed"]), TotalRules: int32(stats["total_rules"]),
+				CompletedAt: pgtime.From(completedAt),
+			}); err != nil {
+				return nil, fmt.Errorf("InsertComplianceScoreHistory: %w", err)
+			}
+			if err := q.PruneComplianceScoreHistory(ctx, db.PruneComplianceScoreHistoryParams{HostID: hostID, ProfileID: profile.ID}); err != nil {
+				return nil, fmt.Errorf("PruneComplianceScoreHistory: %w", err)
+			}
+		}
 		// Deduplicate and create rules + results
 		resultsStored := 0
 		if len(scanData.Results) > 0 {

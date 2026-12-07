@@ -743,6 +743,17 @@ func (s *ReportStore) ProcessReport(ctx context.Context, hostID string, payload 
 		}
 	}
 
+	if sections.Packages {
+		if err := syncPendingSince(ctx, q, hostID); err != nil {
+			return nil, err
+		}
+	}
+	if diskDetails != nil {
+		if err := recordDiskSamples(ctx, q, hostID, diskDetails); err != nil {
+			return nil, fmt.Errorf("recordDiskSamples: %w", err)
+		}
+	}
+
 	totalPkg := int32(len(payload.Packages) + keptTotal)
 	execTime := payload.ExecutionTime
 	// Discriminate full vs partial for the Agent Activity feed: a payload

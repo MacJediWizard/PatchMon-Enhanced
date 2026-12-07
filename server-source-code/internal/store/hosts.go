@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
@@ -551,7 +552,7 @@ type HostMetricsParams struct {
 // ping that omits a metric leaves the stored value alone.
 func (s *HostsStore) UpdateMetrics(ctx context.Context, id string, m HostMetricsParams) error {
 	d := s.db.DB(ctx)
-	return d.Queries.UpdateHostMetrics(ctx, db.UpdateHostMetricsParams{
+	err := d.Queries.UpdateHostMetrics(ctx, db.UpdateHostMetricsParams{
 		CpuCores:       m.CPUCores,
 		CpuModel:       m.CPUModel,
 		RamInstalled:   m.RAMInstalled,
@@ -567,6 +568,15 @@ func (s *HostsStore) UpdateMetrics(ctx context.Context, id string, m HostMetrics
 		ReportedHostID: m.ReportedHostID,
 		ID:             id,
 	})
+	if err != nil {
+		return err
+	}
+	// The disk forecast's samples are a side record: a failure to store one
+	// must not fail the check-in.
+	if err := recordDiskSamples(ctx, d.Queries, id, m.DiskDetails); err != nil {
+		slog.Warn("recording disk samples failed", "host_id", id, "error", err)
+	}
+	return nil
 }
 
 // UpdateDockerHash sets docker_hash on the host. Called from the docker

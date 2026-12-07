@@ -310,6 +310,41 @@ func (h *SecurityMonitorHandler) ProcessTask(ctx context.Context, _ *asynq.Task)
 	return nil
 }
 
+// HostHealthMonitorHandler handles host-health-monitor jobs: it runs the
+// host health checks (patch age, reboots, disks, package lists, containers,
+// compliance scores, group drift) for every context.
+type HostHealthMonitorHandler struct {
+	defaultDB *database.DB
+	poolCache *hostctx.PoolCache
+	emit      *notifications.Emitter
+	log       *slog.Logger
+}
+
+// NewHostHealthMonitorHandler creates a host health monitor handler.
+func NewHostHealthMonitorHandler(defaultDB *database.DB, poolCache *hostctx.PoolCache, emit *notifications.Emitter, log *slog.Logger) *HostHealthMonitorHandler {
+	return &HostHealthMonitorHandler{defaultDB: defaultDB, poolCache: poolCache, emit: emit, log: log}
+}
+
+// ProcessTask implements asynq.Handler. A failure in one context is logged
+// and does not stop the others.
+func (h *HostHealthMonitorHandler) ProcessTask(ctx context.Context, _ *asynq.Task) error {
+	var created int
+	forEachDB(ctx, h.defaultDB, h.poolCache, func(ctx context.Context, d *database.DB, tenantHost string) {
+		n, err := alerts.ProcessHostHealthMonitor(ctx, d, tenantHost, h.emit, h.log)
+		if err != nil {
+			h.log.Warn("host health monitor failed", "tenant_host", tenantHost, "error", err)
+			return
+		}
+		created += n
+	})
+	level := slog.LevelDebug
+	if created > 0 {
+		level = slog.LevelInfo
+	}
+	h.log.Log(ctx, level, "host health monitor completed", "alerts_created", created)
+	return nil
+}
+
 // SessionCleanupHandler handles session-cleanup jobs.
 type SessionCleanupHandler struct {
 	defaultDB *database.DB

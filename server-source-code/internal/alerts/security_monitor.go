@@ -541,12 +541,35 @@ func decideSecurity(hasAlert, silenced, entered, reminderDue bool) securityDecis
 	}
 }
 
+// conditionRun is one alert type's evaluation: what to raise, what to send
+// when a condition clears, and the type's configuration.
+type conditionRun struct {
+	alertType, resolvedType string
+	label                   string
+	defaultSeverity         string
+	resolvedReason          string
+	referenceType           string
+	cfg                     *store.AlertConfigWithUser
+}
+
 func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, tr Triager, chk dueSecurityCheck, data securityData, now time.Time) (int, bool, error) {
 	active, err := activeAlertsByCondition(ctx, d, chk.alertType)
 	if err != nil {
 		return 0, false, err
 	}
-	conds := chk.conditions(data, active)
+	run := conditionRun{
+		alertType: chk.alertType, resolvedType: chk.resolvedType, label: chk.label,
+		defaultSeverity: chk.defaultSeverity, resolvedReason: chk.resolvedReason,
+		referenceType: SecurityReferenceType, cfg: chk.cfg,
+	}
+	return evaluateConditions(ctx, d, tenantHost, emit, tr, run, chk.conditions(data, active), active, now)
+}
+
+// evaluateConditions raises an alert for each new condition, sends due
+// reminders, and resolves active alerts whose condition is gone. It reports
+// how many alerts it sent and whether some failed to send, so the caller
+// retries the check soon.
+func evaluateConditions(ctx context.Context, d *database.DB, tenantHost string, emit *notifications.Emitter, tr Triager, chk conditionRun, conds []securityCondition, active map[string]activeSecurityAlert, now time.Time) (int, bool, error) {
 	slices.SortFunc(conds, func(a, b securityCondition) int {
 		switch {
 		case a.ref < b.ref:
@@ -613,7 +636,7 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 		}
 		ev := notifications.Event{
 			Type: chk.alertType, Severity: severity, Title: title, Message: c.message,
-			ReferenceType: SecurityReferenceType, ReferenceID: c.ref, Metadata: meta,
+			ReferenceType: chk.referenceType, ReferenceID: c.ref, Metadata: meta,
 		}
 		// A new alert about one host may wait for AI triage; the triager
 		// sends it. Reminders and alerts across hosts go out at once.
@@ -652,7 +675,7 @@ func evaluateSecurityCheck(ctx context.Context, d *database.DB, tenantHost strin
 				Severity:      ResolveSeverity(ctx, d, chk.resolvedType, "informational"),
 				Title:         fmt.Sprintf("%s cleared on %s", chk.label, a.hostName),
 				Message:       fmt.Sprintf("%s on %s has cleared: %s.", chk.label, a.hostName, chk.resolvedReason),
-				ReferenceType: SecurityReferenceType,
+				ReferenceType: chk.referenceType,
 				ReferenceID:   ref,
 				Metadata:      a.resolvedMeta(ref),
 			})
@@ -669,6 +692,7 @@ type activeSecurityAlert struct {
 	hostIDs  []string // an alert about several hosts
 	hostName string
 	silenced bool
+	meta     map[string]interface{} // the alert's metadata, for checks that keep state in it
 }
 
 // resolvedMeta is the metadata for the event that says an alert cleared, with
@@ -700,7 +724,9 @@ func activeAlertsByCondition(ctx context.Context, d *database.DB, alertType stri
 		if len(a.Metadata) == 0 || json.Unmarshal(a.Metadata, &meta) != nil || meta.ConditionKey == "" {
 			continue
 		}
-		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostIDs: meta.HostIDs, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action)}
+		var raw map[string]interface{}
+		_ = json.Unmarshal(a.Metadata, &raw)
+		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostIDs: meta.HostIDs, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action), meta: raw}
 	}
 	return m, nil
 }

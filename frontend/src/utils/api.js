@@ -179,6 +179,14 @@ export const securityAPI = {
 	briefNow: (hours = 24) => api.post("/security/ai-brief", { hours }),
 };
 
+// Host health checks: what each check finds now, for all hosts or one host.
+export const hostHealthAPI = {
+	getReport: (hostId) =>
+		api.get("/reports/host-health", {
+			params: hostId ? { host_id: hostId } : {},
+		}),
+};
+
 // Admin Hosts API (for management interface)
 export const adminHostsAPI = {
 	create: (data) => api.post("/hosts/create", data),

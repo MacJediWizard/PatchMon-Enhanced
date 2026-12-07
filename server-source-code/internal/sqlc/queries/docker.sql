@@ -361,9 +361,33 @@ WHERE host_id = $1;
 SELECT host_id, image_id, status FROM docker_image_checks WHERE image_id = ANY($1::text[]);
 
 -- name: UpsertDockerContainer :exec
-INSERT INTO docker_containers (id, host_id, container_id, name, image_id, image_name, image_tag, status, state, ports, labels, created_at, started_at, updated_at, last_checked, image_stale, restart_count, image_digest)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+-- restart_baseline and restart_window_start describe the current 30-minute
+-- restart window (container restart alerts). A window ends after 30 minutes,
+-- or early when the restart count went down (the container was recreated);
+-- the restarts it saw move to restart_prev_window_restarts. All CASE arms
+-- read the row as it was before this update.
+INSERT INTO docker_containers (id, host_id, container_id, name, image_id, image_name, image_tag, status, state, ports, labels, created_at, started_at, updated_at, last_checked, image_stale, restart_count, image_digest, restart_baseline, restart_window_start)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $17, $15)
 ON CONFLICT (host_id, container_id) DO UPDATE SET
+  restart_prev_window_restarts = CASE
+    WHEN docker_containers.restart_window_start IS NULL THEN 0
+    WHEN EXCLUDED.restart_count < docker_containers.restart_count
+      THEN GREATEST(docker_containers.restart_count - docker_containers.restart_baseline, 0)
+    WHEN docker_containers.restart_window_start <= EXCLUDED.last_checked - INTERVAL '30 minutes'
+      THEN GREATEST(EXCLUDED.restart_count - docker_containers.restart_baseline, 0)
+    ELSE docker_containers.restart_prev_window_restarts END,
+  restart_baseline = CASE
+    WHEN docker_containers.restart_window_start IS NULL
+      OR EXCLUDED.restart_count < docker_containers.restart_count
+      OR docker_containers.restart_window_start <= EXCLUDED.last_checked - INTERVAL '30 minutes'
+      THEN EXCLUDED.restart_count
+    ELSE docker_containers.restart_baseline END,
+  restart_window_start = CASE
+    WHEN docker_containers.restart_window_start IS NULL
+      OR EXCLUDED.restart_count < docker_containers.restart_count
+      OR docker_containers.restart_window_start <= EXCLUDED.last_checked - INTERVAL '30 minutes'
+      THEN EXCLUDED.last_checked
+    ELSE docker_containers.restart_window_start END,
   image_stale = EXCLUDED.image_stale,
   image_digest = EXCLUDED.image_digest,
   restart_count = EXCLUDED.restart_count,

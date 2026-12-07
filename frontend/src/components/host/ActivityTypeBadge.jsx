@@ -38,6 +38,7 @@ const JOB_LABELS = {
 	"scheduled-report-run": "Scheduled Report Run",
 	"update-threshold-monitor": "Update Threshold Monitor",
 	"security-monitor": "Security Monitor",
+	"host-health-monitor": "Host Health Monitor",
 	"host-status-monitor": "Host Status Monitor",
 	"metrics-send": "Metrics Send",
 	"agent-reports-cleanup": "Agent Reports Cleanup",

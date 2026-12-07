@@ -213,6 +213,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	complianceHandler := handler.NewComplianceHandler(complianceStore, hostsStore, registry, queueClient, queueInspector, integrationStatusStore, cfg.SSGContentDir, notifyEmit, reportStore).WithJobHistory(store.NewJobHistoryStore(dbProvider))
 	securityStore := store.NewSecurityStore(dbProvider)
 	securityHandler := handler.NewSecurityHandler(securityStore, hostsStore, reportStore).WithAuditLog(auditLogsStore)
+	hostHealthHandler := handler.NewHostHealthHandler(dbProvider, hostsStore)
 	var auditRulesService *auditrules.Service
 	if integrationStatusStore != nil {
 		auditRulesService = auditrules.New(securityStore, registry, integrationStatusStore)
@@ -600,6 +601,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/events/{eventId}/resolve", securityHandler.ResolveEvent)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/baseline", securityHandler.ChangeBaseline)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/summary", securityHandler.GetFleetSummary)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/reports/host-health", hostHealthHandler.Report)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}", hostsHandler.GetByID)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/create", hostsHandler.Create)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/groups", hostsHandler.UpdateGroups)

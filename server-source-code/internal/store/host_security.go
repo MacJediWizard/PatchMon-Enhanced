@@ -812,6 +812,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					events = append(events, secEvent{"password_change", "warning", "pw:" + hostID, map[string]any{"path": cf.Path}})
 				}
 			}
+			if err := syncHostSecurityConfigs(ctx, q, hostID, cs); err != nil {
+				return nil, err
+			}
 		case CollectorProcesses:
 			var p secProcessData
 			if err := decode(name, c.Data, &p); err != nil {
@@ -890,6 +893,13 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		}
 	}
 
+	if !enabled[CollectorConfigs] {
+		// Without the configs check the stored versions go stale, so the
+		// group drift check stops comparing this host's config files.
+		if err := syncHostSecurityConfigs(ctx, q, hostID, nil); err != nil {
+			return nil, err
+		}
+	}
 	if err := resolveQuietEvents(ctx, q, hostID, enabled, observed, interval); err != nil {
 		return nil, err
 	}

@@ -41,6 +41,10 @@ type DiskInfo struct {
 	Name       string `json:"name"`
 	Size       string `json:"size"`
 	MountPoint string `json:"mountpoint"`
+	// TotalBytes and UsedBytes are sent by newer agents. Older agents only
+	// send Size, which the disk fill forecast parses instead.
+	TotalBytes uint64 `json:"totalBytes,omitempty"`
+	UsedBytes  uint64 `json:"usedBytes,omitempty"`
 }
 
 // PingRequest is the agent's check-in body. All fields are optional — an
