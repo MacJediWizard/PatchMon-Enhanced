@@ -510,6 +510,87 @@ func (q *Queries) ListNotificationRoutesForEvent(ctx context.Context, dollar_1 s
 	return items, nil
 }
 
+const listNotificationRoutesForResolution = `-- name: ListNotificationRoutesForResolution :many
+SELECT
+    r.id, r.destination_id, r.event_types, r.min_severity, r.host_group_ids, r.host_ids, r.match_rules, r.enabled AS route_enabled,
+    r.created_at, r.updated_at,
+    d.channel_type, d.display_name AS destination_display_name, d.config_encrypted, d.enabled AS destination_enabled
+FROM notification_routes r
+JOIN notification_destinations d ON d.id = r.destination_id
+WHERE r.enabled = true AND d.enabled = true
+  AND (
+    r.event_types @> to_jsonb($1::text)
+    OR r.event_types @> '["*"]'::jsonb
+    OR (
+      r.event_types @> to_jsonb($2::text)
+      AND COALESCE(r.match_rules->'include_resolved', 'true'::jsonb) <> 'false'::jsonb
+      AND d.channel_type <> 'internal'
+    )
+  )
+ORDER BY r.id
+`
+
+type ListNotificationRoutesForResolutionParams struct {
+	ResolvedType string `json:"resolved_type"`
+	FiringType   string `json:"firing_type"`
+}
+
+type ListNotificationRoutesForResolutionRow struct {
+	ID                     string           `json:"id"`
+	DestinationID          string           `json:"destination_id"`
+	EventTypes             []byte           `json:"event_types"`
+	MinSeverity            string           `json:"min_severity"`
+	HostGroupIds           []byte           `json:"host_group_ids"`
+	HostIds                []byte           `json:"host_ids"`
+	MatchRules             []byte           `json:"match_rules"`
+	RouteEnabled           bool             `json:"route_enabled"`
+	CreatedAt              pgtype.Timestamp `json:"created_at"`
+	UpdatedAt              pgtype.Timestamp `json:"updated_at"`
+	ChannelType            string           `json:"channel_type"`
+	DestinationDisplayName string           `json:"destination_display_name"`
+	ConfigEncrypted        string           `json:"config_encrypted"`
+	DestinationEnabled     bool             `json:"destination_enabled"`
+}
+
+// Routes for a resolution event: those listing the resolution type or "*", as
+// for any event, plus routes listing the firing type it clears unless their
+// match_rules set include_resolved to false. Internal Alerts destinations are
+// never matched through the firing type, so a clear cannot open a new alert.
+func (q *Queries) ListNotificationRoutesForResolution(ctx context.Context, arg ListNotificationRoutesForResolutionParams) ([]ListNotificationRoutesForResolutionRow, error) {
+	rows, err := q.db.Query(ctx, listNotificationRoutesForResolution, arg.ResolvedType, arg.FiringType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListNotificationRoutesForResolutionRow
+	for rows.Next() {
+		var i ListNotificationRoutesForResolutionRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DestinationID,
+			&i.EventTypes,
+			&i.MinSeverity,
+			&i.HostGroupIds,
+			&i.HostIds,
+			&i.MatchRules,
+			&i.RouteEnabled,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ChannelType,
+			&i.DestinationDisplayName,
+			&i.ConfigEncrypted,
+			&i.DestinationEnabled,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listScheduledReports = `-- name: ListScheduledReports :many
 SELECT id, name, cron_expr, enabled, definition, destination_ids, timezone, next_run_at, last_run_at, created_at, updated_at FROM scheduled_reports ORDER BY name
 `

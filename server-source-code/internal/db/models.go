@@ -557,6 +557,7 @@ type HostSecurityState struct {
 	ExpectedSaltID  *string          `json:"expected_salt_id"`
 	LastFactors     []byte           `json:"last_factors"`
 	UpdatedAt       pgtype.Timestamp `json:"updated_at"`
+	LatestDetail    []byte           `json:"latest_detail"`
 }
 
 type InstallState struct {

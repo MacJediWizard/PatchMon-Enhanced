@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ds:data-stream-collection xmlns:ds="http://scap.nist.gov/schema/scap/source/1.2" xmlns:xccdf-1.2="http://checklists.nist.gov/xccdf/1.2" xmlns:oval="http://oval.mitre.org/XMLSchema/oval-definitions-5">
+  <ds:component id="scap_org.open-scap_comp_ssg-mini-xccdf.xml">
+    <xccdf-1.2:Benchmark id="xccdf_org.ssgproject.content_benchmark_MINI">
+      <xccdf-1.2:title>Guide to the Secure Configuration of Mini</xccdf-1.2:title>
+      <xccdf-1.2:front-matter><p>Front matter with an undefined entity: &nbsp;&copy;</p></xccdf-1.2:front-matter>
+      <xccdf-1.2:version update="https://github.com/ComplianceAsCode/content/releases">0.1.79</xccdf-1.2:version>
+      <xccdf-1.2:Group id="xccdf_org.ssgproject.content_group_accounts">
+        <xccdf-1.2:title>Account Settings</xccdf-1.2:title>
+        <xccdf-1.2:Group id="xccdf_org.ssgproject.content_group_password_expiration">
+          <xccdf-1.2:title>Password Expiration</xccdf-1.2:title>
+          <xccdf-1.2:Rule id="xccdf_org.ssgproject.content_rule_accounts_maximum_age_login_defs" selected="false" severity="medium">
+            <xccdf-1.2:title>Set Password Maximum Age</xccdf-1.2:title>
+            <xccdf-1.2:description>Edit <html:code xmlns:html="http://www.w3.org/1999/xhtml">/etc/login.defs</html:code> with <xccdf-1.2:sub idref="xccdf_org.ssgproject.content_value_var_x"/>.</xccdf-1.2:description>
+            <xccdf-1.2:reference href="https://www.cisecurity.org/controls/">5</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="https://www.fbi.gov/file-repository/cjis-security-policy-v5_5_20160601-2-1.pdf">5.6.2.1</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-171.pdf">3.5.6</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="https://csrc.nist.gov/pubs/sp/800/171/r3/final/NIST.SP.800-171r3.pdf">03.05.07</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">IA-5(f)</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">IA-5(1)(d)</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">CM-6(a)</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="https://www.pcisecuritystandards.org/documents/PCI_DSS_v3-2-1.pdf">Req-8.2.4</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="https://docs-prv.pcisecuritystandards.org/PCI%20DSS/Standard/PCI-DSS-v4_0.pdf">8.3.9</xccdf-1.2:reference>
+            <xccdf-1.2:reference href="https://nvlpubs.nist.gov/nistpubs/CSWP/NIST.CSWP.04162018.pdf">PR.AC-1</xccdf-1.2:reference>
+            <xccdf-1.2:ident system="https://ncp.nist.gov/cce">CCE-83606-8</xccdf-1.2:ident>
+          </xccdf-1.2:Rule>
+        </xccdf-1.2:Group>
+      </xccdf-1.2:Group>
+      <xccdf-1.2:Group id="xccdf_org.ssgproject.content_group_ssh">
+        <xccdf-1.2:title>SSH Server</xccdf-1.2:title>
+        <xccdf-1.2:Rule id="xccdf_org.ssgproject.content_rule_sshd_disable_empty_passwords" selected="false" severity="high">
+          <xccdf-1.2:title>Disable SSH Access via Empty Passwords</xccdf-1.2:title>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">AC-17(a)</xccdf-1.2:reference>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">CM-7(b)</xccdf-1.2:reference>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">CM-6(a)</xccdf-1.2:reference>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">AU-8(1)</xccdf-1.2:reference>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">AC-2(10)</xccdf-1.2:reference>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r4.pdf">ac-17 (2)</xccdf-1.2:reference>
+          <xccdf-1.2:reference href="http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-171.pdf">3.1.12</xccdf-1.2:reference>
+        </xccdf-1.2:Rule>
+      </xccdf-1.2:Group>
+    </xccdf-1.2:Benchmark>
+  </ds:component>
+  <ds:component id="scap_org.open-scap_comp_ssg-mini-oval.xml">
+    <oval:oval_definitions>
+      <oval:definitions>
+        <oval:definition id="oval:ssg-accounts_maximum_age_login_defs:def:1" class="compliance">
+          <oval:metadata>
+            <oval:title>Set Password Maximum Age</oval:title>
+            <oval:reference source="ssg" ref_id="accounts_maximum_age_login_defs"/>
+            <oval:reference source="NIST" ref_id="AC-99"/>
+          </oval:metadata>
+        </oval:definition>
+      </oval:definitions>
+    </oval:oval_definitions>
+  </ds:component>
+</ds:data-stream-collection>

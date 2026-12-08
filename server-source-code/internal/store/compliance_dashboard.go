@@ -92,6 +92,7 @@ func invalidateDashboardCache(ctx context.Context) {
 	dashboardCacheMu.Lock()
 	delete(dashboardCache, hostctx.TenantHostKey(ctx))
 	dashboardCacheMu.Unlock()
+	invalidateFrameworkInputs(ctx)
 }
 
 // ComplianceDashboard is the dashboard response structure (matches legacy/frontend).

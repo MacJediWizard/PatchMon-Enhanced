@@ -260,7 +260,7 @@ func (q *Queries) GetHostSecuritySettings(ctx context.Context, id string) (GetHo
 }
 
 const getHostSecurityState = `-- name: GetHostSecurityState :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at FROM host_security_state WHERE host_id = $1
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail FROM host_security_state WHERE host_id = $1
 `
 
 func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -279,12 +279,13 @@ func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (Host
 		&i.ExpectedSaltID,
 		&i.LastFactors,
 		&i.UpdatedAt,
+		&i.LatestDetail,
 	)
 	return i, err
 }
 
 const getHostSecurityStateForUpdate = `-- name: GetHostSecurityStateForUpdate :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at FROM host_security_state WHERE host_id = $1 FOR UPDATE
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail FROM host_security_state WHERE host_id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -303,6 +304,7 @@ func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID stri
 		&i.ExpectedSaltID,
 		&i.LastFactors,
 		&i.UpdatedAt,
+		&i.LatestDetail,
 	)
 	return i, err
 }
@@ -1004,7 +1006,7 @@ func (q *Queries) ListHostSecurityReports(ctx context.Context, arg ListHostSecur
 }
 
 const listHostSecurityStates = `-- name: ListHostSecurityStates :many
-SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, h.friendly_name, h.hostname
+SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, h.friendly_name, h.hostname
 FROM host_security_state s
 JOIN hosts h ON h.id = s.host_id
 WHERE h.security_enabled
@@ -1024,6 +1026,7 @@ type ListHostSecurityStatesRow struct {
 	ExpectedSaltID  *string          `json:"expected_salt_id"`
 	LastFactors     []byte           `json:"last_factors"`
 	UpdatedAt       pgtype.Timestamp `json:"updated_at"`
+	LatestDetail    []byte           `json:"latest_detail"`
 	FriendlyName    string           `json:"friendly_name"`
 	Hostname        *string          `json:"hostname"`
 }
@@ -1050,6 +1053,7 @@ func (q *Queries) ListHostSecurityStates(ctx context.Context) ([]ListHostSecurit
 			&i.ExpectedSaltID,
 			&i.LastFactors,
 			&i.UpdatedAt,
+			&i.LatestDetail,
 			&i.FriendlyName,
 			&i.Hostname,
 		); err != nil {
@@ -1412,6 +1416,20 @@ func (q *Queries) SetHostSecurityBaselineKeySource(ctx context.Context, arg SetH
 		arg.Source,
 		arg.AcceptedByUserID,
 	)
+	return err
+}
+
+const setHostSecurityLatestDetail = `-- name: SetHostSecurityLatestDetail :exec
+UPDATE host_security_state SET latest_detail = $2 WHERE host_id = $1
+`
+
+type SetHostSecurityLatestDetailParams struct {
+	HostID       string `json:"host_id"`
+	LatestDetail []byte `json:"latest_detail"`
+}
+
+func (q *Queries) SetHostSecurityLatestDetail(ctx context.Context, arg SetHostSecurityLatestDetailParams) error {
+	_, err := q.db.Exec(ctx, setHostSecurityLatestDetail, arg.HostID, arg.LatestDetail)
 	return err
 }
 

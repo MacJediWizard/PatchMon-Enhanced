@@ -39,6 +39,10 @@ var alertListSeverities = map[string]bool{
 	"critical":      true,
 }
 
+// maxConditionKeyLen bounds the condition_key filter. Every real key fits a
+// btree index row (under 2.7 KB), so nothing longer can match.
+const maxConditionKeyLen = 4096
+
 var alertListStatuses = map[string]bool{
 	"open":          true,
 	"acknowledged":  true,
@@ -65,6 +69,13 @@ func (h *AlertsHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	if alertType := q.Get("type"); alertType != "" && alertType != "all" {
 		params.Type = alertType
+	}
+	if ck := q.Get("condition_key"); ck != "" {
+		if len(ck) > maxConditionKeyLen {
+			Error(w, http.StatusBadRequest, "condition_key is too long")
+			return
+		}
+		params.ConditionKey = ck
 	}
 	if search := q.Get("search"); search != "" {
 		if len(search) > 200 {

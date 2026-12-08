@@ -402,6 +402,9 @@ func (s *ComplianceStore) SubmitScan(ctx context.Context, hostID string, opensca
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit: %w", err)
 	}
+	// New results change the dashboard and framework rollups; drop the
+	// cached copies so they show without waiting for the cache to expire.
+	invalidateDashboardCache(ctx)
 	return processed, nil
 }
 

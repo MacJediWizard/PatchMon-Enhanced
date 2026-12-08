@@ -172,7 +172,7 @@ func TestSecurityTabEndpoints(t *testing.T) {
 	if c := got.Overview.Latest.Checks["file_access"]; c.Status != "unavailable" || c.Reason != "auditd is not running" {
 		t.Fatalf("check reason not shown: %+v", got.Overview.Latest.Checks)
 	}
-	if len(got.Available) != 7 || len(got.Recommended) == 0 {
+	if len(got.Available) != len(store.SecurityCollectors) || len(got.Recommended) == 0 {
 		t.Fatalf("available %v recommended %v", got.Available, got.Recommended)
 	}
 	var listenerEvent string

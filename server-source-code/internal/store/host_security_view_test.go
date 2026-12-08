@@ -71,7 +71,7 @@ func TestSecurityOverviewBeforeAndAfterReports(t *testing.T) {
 		t.Fatalf("state: %+v", ov.State)
 	}
 	l := ov.Latest
-	if l == nil || l.CoverageOK != 5 || l.CoverageTotal != 7 {
+	if l == nil || l.CoverageOK != 5 || l.CoverageTotal != 9 {
 		t.Fatalf("latest: %+v", l)
 	}
 	if c := l.Checks[CollectorFileAccess]; c.Status != "unavailable" || c.Reason != "auditd is not running" {
@@ -83,7 +83,7 @@ func TestSecurityOverviewBeforeAndAfterReports(t *testing.T) {
 	if c := l.Checks[CollectorListeners]; c.Status != "ok" || c.Reason != "" {
 		t.Fatalf("listeners check: %+v", c)
 	}
-	if len(ov.Trend) != 1 || ov.Trend[0].CoverageTotal != 7 {
+	if len(ov.Trend) != 1 || ov.Trend[0].CoverageTotal != 9 {
 		t.Fatalf("trend: %+v", ov.Trend)
 	}
 	found := false

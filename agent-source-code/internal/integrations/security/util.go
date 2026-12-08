@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"time"
 )
 
 // Limits that keep a report inside the server's bounds.
@@ -18,6 +19,20 @@ const (
 	maxConfigs   = 1000
 	maxConfigLen = 16 << 20 // skip hashing files larger than 16 MiB
 	maxHighFD    = 50
+
+	// maxHighMem caps the processes check's high_mem list, and
+	// highMemFloor is the resident size that puts a process on it.
+	maxHighMem   = 20
+	highMemFloor = 1 << 30
+	// longRunningAge is how old a process must be to count as long-running.
+	longRunningAge = 30 * 24 * time.Hour
+
+	// maxProcMatches caps the process_tree matches, maxChain the names in a
+	// match's chain (the process plus its parents), and maxExeHash the
+	// size of a program file the agent will hash.
+	maxProcMatches = 100
+	maxChain       = 8
+	maxExeHash     = 64 << 20
 )
 
 func fileSHA256(p string) (string, error) {
@@ -66,3 +81,38 @@ func finishHighFD(hs []HighFD) []HighFD {
 	}
 	return hs
 }
+
+// fileSHA256Max hashes the regular file at p, or returns "" when it cannot
+// be opened, is not a regular file or is larger than limit. p may be a
+// /proc/<pid>/exe link, which still opens after the file was deleted.
+func fileSHA256Max(p string, limit int64) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > limit {
+		return ""
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, limit)); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// finishHighMem sorts processes by resident size, largest first, and caps
+// the list.
+func finishHighMem(hs []HighMem) []HighMem {
+	slices.SortFunc(hs, func(a, b HighMem) int {
+		return cmp.Or(cmp.Compare(b.RSSMB, a.RSSMB), cmp.Compare(a.Comm, b.Comm), cmp.Compare(a.Exe, b.Exe))
+	})
+	if len(hs) > maxHighMem {
+		hs = hs[:maxHighMem]
+	}
+	return hs
+}
+
+// rssMB converts a resident size in bytes to whole MiB.
+func rssMB(b uint64) int { return int(b >> 20) }

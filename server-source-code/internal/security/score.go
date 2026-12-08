@@ -2,6 +2,7 @@ package security
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -21,6 +22,11 @@ const (
 	CodePrivescAnomaly    = "PRIVESC_ANOMALY"
 	CodeHighFD            = "HIGH_FD"
 	CodeZombies           = "ZOMBIES"
+	CodeSuspiciousProcess = "SUSPICIOUS_PROCESS"
+	CodeStuckProcesses    = "STUCK_PROCESSES"
+	CodeHighMemory        = "HIGH_MEMORY"
+	CodeWorldWritable     = "WORLD_WRITABLE_CONFIG"
+	CodeAttackerContact   = "ATTACKER_CONTACT"
 	CodeCoverageGap       = "COVERAGE_GAP"
 	CodeDockerExpected    = "DOCKER_PUBLISHED_EXPECTED"
 	CodeDriftByUpdate     = "DRIFT_EXPLAINED_BY_UPDATE"
@@ -75,6 +81,28 @@ type ConfigChange struct {
 	Pkg  string // owning package, "" if unknown
 }
 
+// Suspicious-process severities.
+const (
+	ProcCritical = "critical"
+	ProcWarning  = "warning"
+)
+
+// ShellSurgeKey is the baseline-style key of the server-side shell_surge
+// pattern: more shells running than the host's learned normal.
+const ShellSurgeKey = "shell_surge:count"
+
+// shellSurgeMin is the fewest shells that can count as a surge, so a host
+// that normally runs none does not alert on a couple of logins.
+const shellSurgeMin = 5
+
+// SuspiciousProc is a suspicious-process match that is not in the host's
+// baseline.
+type SuspiciousProc struct {
+	Pattern  string
+	Severity string // ProcCritical or ProcWarning
+	Key      string // "<pattern>:<chain or exe>"
+}
+
 // Input is everything one report contributes to the score. Collections hold
 // only what is new or changed in this interval; the caller has already
 // compared set members against the baseline keys.
@@ -94,6 +122,18 @@ type Input struct {
 	PrivescStats   Stats
 	HighFDProcs    []string // names of processes above the FD threshold
 	Zombies        int
+	Stuck          int      // processes in uninterruptible wait on two ticks running
+	HighMem        []string // "<name> <rss> MB" for processes using 1 GiB or more
+
+	// WorldWritable lists watched config files anyone on the host can change.
+	WorldWritable []string
+	// AttackerContacts lists outbound connections to addresses that failed
+	// logins on a watched host: "<ip>:<port> <program>".
+	AttackerContacts []string
+
+	SuspiciousProcs []SuspiciousProc // process_tree matches not in the baseline
+	Shells          int              // shells running, from process_tree
+	ShellStats      Stats            // learned shell count
 
 	// Collectors maps each collector the operator enabled to its status.
 	Collectors map[string]string
@@ -250,6 +290,11 @@ func Score(in Input) (risk int, factors []Factor) {
 			plural(len(explained), "config change")+" explained by a package update", sorted(explained)...)
 	}
 
+	if ww := dedup(in.WorldWritable); len(ww) > 0 {
+		add(CodeWorldWritable, OriginCSentinel, min(10*len(ww), 20),
+			plural(len(ww), "watched config file")+" anyone can change", ww...)
+	}
+
 	if learned {
 		if n := in.PrivescStats.Excess(in.PrivescEvents); n > 0 {
 			add(CodePrivescAnomaly, OriginCSentinel, min(5*n, 15),
@@ -266,6 +311,42 @@ func Score(in Input) (risk int, factors []Factor) {
 		add(CodeZombies, OriginCSentinel, min(in.Zombies, 5), plural(in.Zombies, "zombie process"))
 	}
 
+	if in.Stuck > 0 {
+		add(CodeStuckProcesses, OriginCSentinel, min(3*in.Stuck, 9),
+			plural(in.Stuck, "process")+" stuck waiting on disk or network")
+	}
+
+	// Informational: a large program is worth knowing about, not a risk.
+	if mem := dedup(in.HighMem); len(mem) > 0 {
+		add(CodeHighMemory, OriginCSentinel, 0,
+			plural(len(mem), "process")+" using 1 GB or more of memory", mem...)
+	}
+
+	// Critical patterns (a web server starting a shell, a known miner) score
+	// like a program run from /tmp; warning patterns are weaker signals.
+	procKeys, procPoints, anyCriticalProc := map[string]bool{}, 0, false
+	for _, p := range in.SuspiciousProcs {
+		if procKeys[p.Key] {
+			continue
+		}
+		procKeys[p.Key] = true
+		if p.Severity == ProcCritical {
+			anyCriticalProc = true
+			procPoints += 15
+		} else {
+			procPoints += 5
+		}
+	}
+	if learned && !procKeys[ShellSurgeKey] && ShellSurge(in.Shells, in.ShellStats) {
+		procKeys[ShellSurgeKey] = true
+		procPoints += 5
+	}
+	if len(procKeys) > 0 {
+		keys := slices.Sorted(maps.Keys(procKeys))
+		add(CodeSuspiciousProcess, OriginCSentinel, min(procPoints, 30),
+			plural(len(keys), "suspicious program"), keys...)
+	}
+
 	var gaps []string
 	for name, st := range in.Collectors {
 		if st == CollectorError || st == CollectorUnavailable {
@@ -277,9 +358,9 @@ func Score(in Input) (risk int, factors []Factor) {
 			plural(len(gaps), "enabled check")+" not reporting", sorted(gaps)...)
 	}
 
-	if len(tmp) > 0 && (newListener || pwChanged) {
+	if (len(tmp) > 0 || anyCriticalProc) && (newListener || pwChanged) {
 		add(CodeLikelyCompromise, OriginPatchMon, 20,
-			"Program run from a temporary directory together with a new port or password change")
+			"Suspicious program or temp-folder run together with a new port or password change")
 	}
 
 	if len(attackerIPs) > 0 {
@@ -287,10 +368,32 @@ func Score(in Input) (risk int, factors []Factor) {
 			"Failed logins from an address attacking other hosts", sorted(attackerIPs)...)
 	}
 
+	if contacts := dedup(in.AttackerContacts); len(contacts) > 0 {
+		add(CodeAttackerContact, OriginPatchMon, 20,
+			"Connected to an address that tried to break into your hosts", contacts...)
+	}
+
 	for _, f := range factors {
 		risk += f.Points
 	}
 	return min(risk, MaxRisk), factors
+}
+
+// ShellSurge reports whether shells running is an anomaly against the host's
+// learned shell count: above the same AnomalySigmas threshold PRIVESC_ANOMALY
+// uses, and at least shellSurgeMin. It is false until the baseline is learned.
+func ShellSurge(shells int, st Stats) bool {
+	return shells >= shellSurgeMin && st.Excess(float64(shells)) > 0
+}
+
+// HasShellSurge reports whether the factors include a shell surge.
+func HasShellSurge(factors []Factor) bool {
+	for _, f := range factors {
+		if f.Code == CodeSuspiciousProcess && slices.Contains(f.Evidence, ShellSurgeKey) {
+			return true
+		}
+	}
+	return false
 }
 
 func plural(n int, noun string) string {

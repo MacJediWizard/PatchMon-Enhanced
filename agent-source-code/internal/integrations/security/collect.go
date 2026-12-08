@@ -29,13 +29,15 @@ const SchemaVersion = 1
 
 // Check names, matching the server.
 const (
-	Auth       = "auth"
-	Privesc    = "privesc"
-	FileAccess = "file_access"
-	TmpExec    = "tmp_exec"
-	Listeners  = "listeners"
-	Configs    = "configs"
-	Processes  = "processes"
+	Auth        = "auth"
+	Privesc     = "privesc"
+	FileAccess  = "file_access"
+	TmpExec     = "tmp_exec"
+	Listeners   = "listeners"
+	Configs     = "configs"
+	Processes   = "processes"
+	ProcessTree = "process_tree"
+	Connections = "connections"
 )
 
 // Check statuses, matching the server.
@@ -236,7 +238,7 @@ func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[st
 	return out
 }
 
-var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes}
+var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes, ProcessTree, Connections}
 
 func (r *Runner) send(ctx context.Context, cfg *models.SecurityConfig, results map[string]collected, full bool) (*models.SecurityReportResponse, error) {
 	rep := r.buildReport(cfg, results, full)
@@ -312,17 +314,82 @@ type Config struct {
 	PkgChangedAt *time.Time `json:"pkg_changed_at"`
 }
 
-// ProcessStats is the processes check payload.
+// ProcessStats is the processes check payload. Stuck, LongRunning and
+// HighMem are left out where the OS cannot report them (Stuck on Windows).
 type ProcessStats struct {
 	Total   int      `json:"total"`
 	Zombies int      `json:"zombies"`
 	HighFD  []HighFD `json:"high_fd"`
+	// Stuck counts processes in uninterruptible (disk) wait on this tick
+	// and the previous one.
+	Stuck int `json:"stuck,omitempty"`
+	// LongRunning counts non-kernel processes started more than 30 days ago.
+	LongRunning int `json:"long_running,omitempty"`
+	// HighMem lists processes using 1 GiB or more of RAM, largest first.
+	HighMem []HighMem `json:"high_mem,omitempty"`
 }
 
 // HighFD is a process with many open files.
 type HighFD struct {
 	Name string `json:"name"`
 	FDs  int    `json:"fds"`
+}
+
+// HighMem is a process with a large resident set. Exe has home-directory
+// names replaced; User is a HashUser pseudonym, empty without a salt.
+type HighMem struct {
+	Comm  string `json:"comm"`
+	Exe   string `json:"exe,omitempty"`
+	RSSMB int    `json:"rss_mb"`
+	User  string `json:"user,omitempty"`
+}
+
+// ProcessTreeStats is the process_tree check payload: processes whose name,
+// location or parent programs match a known-suspicious pattern. It holds
+// program names and paths only, never command lines or environments.
+type ProcessTreeStats struct {
+	Scanned   int            `json:"scanned"`
+	Shells    int            `json:"shells"`
+	Truncated bool           `json:"truncated,omitempty"`
+	Matches   []ProcessMatch `json:"matches"`
+}
+
+// ProcessMatch is one pattern hit, aggregated over processes with the same
+// pattern and key. Chain is child first: for the parent-based patterns it
+// ends at the matching parent, otherwise it is the ancestry (at most
+// maxChain names). ChainExes, when present, is parallel to Chain.
+type ProcessMatch struct {
+	Pattern   string   `json:"pattern"`
+	Severity  string   `json:"severity"` // critical or warning
+	Comm      string   `json:"comm"`
+	Exe       string   `json:"exe,omitempty"`
+	Chain     []string `json:"chain"`
+	ChainExes []string `json:"chain_exes,omitempty"`
+	User      string   `json:"user,omitempty"` // HashUser pseudonym
+	PID       int32    `json:"pid"`
+	AgeS      int64    `json:"age_s,omitempty"`
+	Count     int      `json:"count"`
+	SHA256    string   `json:"sha256,omitempty"`
+}
+
+// ConnectionStats is the connections check payload: established outbound
+// and inbound TCP connections, aggregated by program and remote endpoint.
+// Loopback peers are left out, and no usernames are sent.
+type ConnectionStats struct {
+	Total     int              `json:"total"`
+	Truncated bool             `json:"truncated"`
+	Peers     []ConnectionPeer `json:"peers"`
+}
+
+// ConnectionPeer is one (program, remote address, remote port) group.
+type ConnectionPeer struct {
+	Proto string `json:"proto"` // tcp or tcp6
+	RAddr string `json:"raddr"`
+	RPort int    `json:"rport"`
+	LPort int    `json:"lport"`
+	Comm  string `json:"comm"`
+	Exe   string `json:"exe"` // home-directory names replaced
+	Count int    `json:"count"`
 }
 
 // PrivescStats is the privesc check payload.

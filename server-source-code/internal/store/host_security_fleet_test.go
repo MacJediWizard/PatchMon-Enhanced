@@ -104,15 +104,15 @@ func TestFleetSummaryNeverRoundsUp(t *testing.T) {
 	}
 
 	r := fleetHost(t, sum, reporting)
-	if r == nil || r.Posture != security.PostureLearning || r.CoverageOK != 5 || r.CoverageTotal != 7 || r.SampleCount != 1 || r.LastReportAt == nil {
+	if r == nil || r.Posture != security.PostureLearning || r.CoverageOK != 5 || r.CoverageTotal != 9 || r.SampleCount != 1 || r.LastReportAt == nil {
 		t.Fatalf("reporting host: %+v", r)
 	}
 	w := fleetHost(t, sum, waiting)
-	if w == nil || w.Posture != PostureWaiting || w.CoverageOK != 0 || w.CoverageTotal != 7 || w.RiskScore != nil || w.LastReportAt != nil {
+	if w == nil || w.Posture != PostureWaiting || w.CoverageOK != 0 || w.CoverageTotal != 9 || w.RiskScore != nil || w.LastReportAt != nil {
 		t.Fatalf("waiting host: %+v", w)
 	}
 	st := fleetHost(t, sum, stale)
-	if st == nil || st.Posture != security.PostureStale || st.CoverageOK != 0 || st.CoverageTotal != 7 {
+	if st == nil || st.Posture != security.PostureStale || st.CoverageOK != 0 || st.CoverageTotal != 9 {
 		t.Fatalf("stale host: %+v", st)
 	}
 	u := fleetHost(t, sum, unsupported)

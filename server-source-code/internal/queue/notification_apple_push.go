@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,6 +86,14 @@ func (h *NotificationDeliverHandler) sendApplePush(ctx context.Context, d *datab
 	return err
 }
 
+// Limits that keep the optional userInfo keys from pushing the payload past
+// APNs' 4 KB limit, which it refuses outright (PayloadTooLarge, not retried).
+const (
+	maxPushDataString = 256 // longer optional strings are left out, not cut
+	maxPushHostIDs    = 10
+	maxCollapseID     = 64 // apns-collapse-id limit in bytes
+)
+
 func applePushNotification(p notifications.NotificationDeliverPayload) apns.Notification {
 	title := strings.TrimSpace(p.Title)
 	if title == "" {
@@ -99,17 +109,61 @@ func applePushNotification(p notifications.NotificationDeliverPayload) apns.Noti
 		"reference_id":   p.ReferenceID,
 		"host_id":        nocMetaStr(p.Metadata, "host_id"),
 		"app_link":       nocMetaStr(p.Metadata, "app_link"),
+		"condition_key":  nocMetaStr(p.Metadata, "condition_key"),
+		"event_id":       nocMetaStr(p.Metadata, "event_id"),
+		"host_name":      nocMetaStr(p.Metadata, "host_name"),
+		"resolves":       nocMetaStr(p.Metadata, "resolves"),
+		"alert_severity": nocMetaStr(p.Metadata, "alert_severity"),
 	} {
-		if v != "" {
+		if v != "" && len(v) <= maxPushDataString {
 			data[k] = v
 		}
+	}
+	if ids := pushHostIDs(p.Metadata); len(ids) > 0 {
+		data["host_ids"] = ids
+	}
+	threadID := p.EventType
+	if firing, ok := notifications.ResolutionOfEvent(p.EventType, p.Metadata); ok {
+		data["resolved"] = true
+		// A clear joins the thread of the alert it clears.
+		threadID = firing
+	}
+	if reminder, _ := p.Metadata["reminder"].(bool); reminder {
+		data["reminder"] = true
 	}
 	return apns.Notification{
 		Title:         title,
 		Body:          body,
-		ThreadID:      p.EventType,
-		CollapseID:    p.EventFingerprint,
+		ThreadID:      threadID,
+		CollapseID:    pushCollapseID(p.EventFingerprint),
 		TimeSensitive: strings.EqualFold(p.Severity, "critical"),
 		Data:          data,
 	}
+}
+
+// pushHostIDs returns the non-empty host_ids of an event about several hosts,
+// at most maxPushHostIDs of them.
+func pushHostIDs(meta map[string]interface{}) []string {
+	var ids []string
+	for _, id := range nocMetaStrSlice(meta, "host_ids") {
+		if id == "" || len(id) > maxPushDataString {
+			continue
+		}
+		ids = append(ids, id)
+		if len(ids) == maxPushHostIDs {
+			break
+		}
+	}
+	return ids
+}
+
+// pushCollapseID returns fp when it fits the 64-byte apns-collapse-id limit,
+// otherwise its SHA-256 in hex, so a long ID is never cut down to a prefix
+// that another notification could share.
+func pushCollapseID(fp string) string {
+	if len(fp) <= maxCollapseID {
+		return fp
+	}
+	sum := sha256.Sum256([]byte(fp))
+	return hex.EncodeToString(sum[:])
 }

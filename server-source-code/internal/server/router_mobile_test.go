@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"image/png"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -225,4 +226,105 @@ func TestApplePushDestinationKeepsItsKeySecret(t *testing.T) {
 		_, _ = e.d.Exec(context.Background(), `DELETE FROM scheduled_reports WHERE id = $1`, rep.ID)
 	})
 	e.want(e.do("PUT", "/notifications/scheduled-reports/"+rep.ID, as, report(dest.ID)), 400, "cannot receive scheduled reports")
+}
+
+// The mobile apps reach these routes with a user API token. Each must answer
+// the token (not refuse it as off the allowlist), while the routes that spend
+// money or call an AI provider stay closed.
+func TestMobileApiTokenRoutes(t *testing.T) {
+	e := newApiTokenEnv(t)
+	admin := e.user("superadmin")
+	tok := e.token(admin.ID, "can_view_hosts", "can_manage_hosts", "can_view_reports")
+	id := uuid.NewString()
+
+	rec := e.do("GET", "/security/ai-overview", tok, "")
+	e.want(rec, 200, `"available":true`)
+	var overview struct {
+		AI          map[string]any  `json:"ai"`
+		LatestBrief json.RawMessage `json:"latest_brief"`
+		Reviews     []any           `json:"reviews"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &overview); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"enabled", "configured", "insights_enabled", "triage_enabled", "brief_enabled", "correlation_enabled", "review_enabled"} {
+		if _, ok := overview.AI[k].(bool); !ok {
+			t.Errorf("ai.%s = %v, want a bool", k, overview.AI[k])
+		}
+	}
+	if len(overview.AI) != 8 {
+		t.Errorf("ai carries %d keys, want only the 8 flags: %v", len(overview.AI), overview.AI)
+	}
+	if overview.Reviews == nil {
+		t.Error("reviews is not an array")
+	}
+
+	for _, c := range []struct {
+		method, path, body string
+		code               int
+		contains           string
+	}{
+		{"GET", "/security/ai-reviews", "", 200, `"reviews"`},
+		{"POST", "/security/ai-reviews/" + id + "/dismiss", "", 404, "not found"},
+		{"POST", "/hosts/" + id + "/security/baseline", `{"kind":"listener","key":"tcp:22","action":"pin"}`, 404, ""},
+		{"GET", "/compliance/frameworks", "", 200, `"frameworks"`},
+		{"GET", "/compliance/frameworks/nist_800_171_r2", "", 200, `"disclaimer"`},
+		{"GET", "/compliance/frameworks/nist_800_171_r2/controls/3.1.1", "", 200, `3.1.1`},
+		{"GET", "/compliance/frameworks/nope", "", 404, ""},
+		{"GET", "/alerts?condition_key=none", "", 200, `"success":true`},
+	} {
+		rec := e.do(c.method, c.path, tok, c.body)
+		if rec.Code != c.code || !strings.Contains(rec.Body.String(), c.contains) {
+			t.Errorf("%s %s: got %d %.200s, want %d containing %q", c.method, c.path, rec.Code, rec.Body.String(), c.code, c.contains)
+		}
+	}
+
+	for _, r := range [][2]string{{"POST", "/security/ai-brief"}, {"GET", "/ai/status"}, {"GET", "/ai/runs"}, {"PUT", "/hosts/" + id + "/security"}, {"POST", "/hosts/" + id + "/security/audit-rules/install"}} {
+		e.want(e.do(r[0], r[1], tok, "{}"), 403, tokenRouteRefused)
+	}
+
+	// Each route still asks for its own permission.
+	viewHosts := e.token(admin.ID, "can_view_hosts")
+	e.want(e.do("GET", "/compliance/frameworks", viewHosts, ""), 403, tokenScopeRefused)
+	e.want(e.do("POST", "/hosts/"+id+"/security/baseline", viewHosts, `{"kind":"listener","key":"tcp:22","action":"pin"}`), 403, tokenScopeRefused)
+	e.want(e.do("GET", "/security/ai-overview", e.token(admin.ID, "can_view_reports"), ""), 403, tokenScopeRefused)
+}
+
+// A tapped push opens its alert with GET /alerts?condition_key=X&limit=1.
+func TestAlertsConditionKeyFilter(t *testing.T) {
+	e := newApiTokenEnv(t)
+	ctx := context.Background()
+	tok := e.token(e.user("superadmin").ID, "can_view_reports")
+
+	var indexed bool
+	if err := e.d.RawQueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = 'alerts' AND indexname = 'idx_alerts_condition_key')`).Scan(&indexed); err != nil {
+		t.Fatal(err)
+	}
+	if !indexed {
+		t.Error("idx_alerts_condition_key is missing; migration 000075 did not run")
+	}
+
+	key := "proc:" + uuid.NewString() + ":web_shell:sh>php-fpm>nginx"
+	want, other, plain := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	for _, a := range [][2]string{
+		{want, `{"condition_key":"` + key + `","host_name":"web1"}`},
+		{other, `{"condition_key":"` + key + `x"}`},
+		{plain, `{"host_name":"web1"}`},
+	} {
+		if _, err := e.d.Exec(ctx, `INSERT INTO alerts (id, type, severity, title, message, metadata, updated_at)
+			VALUES ($1, 'security_suspicious_process', 'critical', 't', 'm', $2::jsonb, NOW())`, a[0], a[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _, _ = e.d.Exec(ctx, `DELETE FROM alerts WHERE id = ANY($1)`, []string{want, other, plain}) })
+
+	for _, q := range []string{"?condition_key=", "?limit=1&condition_key="} {
+		rec := e.do("GET", "/alerts"+q+url.QueryEscape(key), tok, "")
+		e.want(rec, 200, want)
+		if body := rec.Body.String(); strings.Contains(body, other) || strings.Contains(body, plain) {
+			t.Errorf("%s matched more than the exact key: %s", q, body)
+		}
+	}
+	e.want(e.do("GET", "/alerts?condition_key="+url.QueryEscape(key+"x"), tok, ""), 200, other)
+	e.want(e.do("GET", "/alerts?condition_key="+strings.Repeat("k", 4097), tok, ""), 400, "too long")
 }

@@ -14,7 +14,7 @@ import {
 	POSTURES,
 	TONE_CLASSES,
 } from "./securityLabels";
-import { Badge, Card } from "./ui";
+import { Badge, Card, ProcessChain } from "./ui";
 
 const DAY_OPTIONS = [7, 30, 90];
 
@@ -182,6 +182,9 @@ function EventList({ events, openTotal }) {
 							<p className="text-sm text-secondary-600 dark:text-secondary-300">
 								{describeEvent(e.type, e.evidence)}
 							</p>
+							{e.type === "suspicious_process" && (
+								<ProcessChain evidence={e.evidence} />
+							)}
 						</div>
 						<span className="text-xs text-secondary-500 dark:text-secondary-300">
 							{e.count > 1 ? `${e.count} times, last ` : ""}

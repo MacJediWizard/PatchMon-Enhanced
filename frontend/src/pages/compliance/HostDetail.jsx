@@ -7,14 +7,95 @@ import {
 	Play,
 	RefreshCw,
 	Shield,
+	ShieldCheck,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import {
+	assessedControls,
+	frameworksKey,
+	StatusBar,
+} from "../../components/compliance/FrameworksTab";
 import HostComplianceDetail from "../../components/compliance/HostComplianceDetail";
 import { useAuth } from "../../contexts/AuthContext";
 import { useToast } from "../../contexts/ToastContext";
 import { dashboardAPI } from "../../utils/api";
 import { complianceAPI } from "../../utils/complianceApi";
+
+// Compact per-host framework roll-up. Hidden when the request fails (for
+// example on a server without the frameworks endpoints) so it never blocks the
+// rest of the page.
+export function HostFrameworksSection({ hostId }) {
+	const { data, isLoading, isError } = useQuery({
+		queryKey: frameworksKey(hostId),
+		queryFn: () => complianceAPI.getFrameworks({ host_id: hostId }),
+		enabled: !!hostId,
+		staleTime: 60 * 1000,
+		retry: false,
+	});
+
+	if (isError) return null;
+	const frameworks = data?.frameworks || [];
+	if (!isLoading && frameworks.length === 0) return null;
+
+	return (
+		<div className="card p-4">
+			<div className="flex items-center gap-2 mb-3">
+				<ShieldCheck className="h-5 w-5 text-primary-500" />
+				<h2 className="text-base font-semibold text-secondary-900 dark:text-white">
+					Frameworks
+				</h2>
+				{data?.index?.status && data.index.status !== "ready" && (
+					<span className="text-xs text-secondary-500 dark:text-secondary-300">
+						{data.index.status === "building"
+							? "Building framework index…"
+							: "Framework index unavailable"}
+					</span>
+				)}
+			</div>
+			{isLoading ? (
+				<div className="flex justify-center py-4">
+					<RefreshCw className="h-5 w-5 animate-spin text-secondary-400" />
+				</div>
+			) : (
+				<ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+					{frameworks.map((fw) => {
+						const summary = fw.summary || {};
+						return (
+							<li key={fw.id}>
+								<Link
+									to={`/compliance/frameworks/${encodeURIComponent(fw.id)}?host_id=${encodeURIComponent(hostId)}`}
+									className="block rounded-lg border border-secondary-200 dark:border-secondary-600 p-3 hover:border-primary-400 dark:hover:border-primary-500 transition-colors"
+								>
+									<p className="text-sm font-medium text-secondary-900 dark:text-white truncate">
+										{fw.name}
+									</p>
+									<p className="mt-0.5 text-xs text-secondary-600 dark:text-secondary-300">
+										<span className="text-red-600 dark:text-red-400 font-medium">
+											{summary.failing || 0} failing
+										</span>
+										{" · "}
+										<span className="text-green-600 dark:text-green-400 font-medium">
+											{summary.passing || 0} passing
+										</span>
+										{" · "}
+										{assessedControls(summary)} of {fw.controls_total ?? 0} with
+										evidence
+									</p>
+									<StatusBar
+										summary={summary}
+										total={fw.controls_total}
+										className="h-1.5 mt-2"
+									/>
+								</Link>
+							</li>
+						);
+					})}
+				</ul>
+			)}
+		</div>
+	);
+}
 
 const ComplianceHostDetail = () => {
 	const { id } = useParams();
@@ -349,6 +430,8 @@ const ComplianceHostDetail = () => {
 
 			{/* Compliance Content */}
 			<HostComplianceDetail hostId={id} />
+
+			<HostFrameworksSection hostId={id} />
 		</div>
 	);
 };

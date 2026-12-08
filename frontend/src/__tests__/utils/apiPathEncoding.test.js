@@ -31,3 +31,33 @@ describe("path params are encoded", () => {
 		]);
 	});
 });
+
+describe("compliance framework paths are encoded", () => {
+	it("escapes parentheses and slashes in control ids", async () => {
+		const { complianceAPI } = await import("../../utils/complianceApi");
+		const get = vi.spyOn(api, "get").mockResolvedValue({ data: {} });
+		await complianceAPI.getFrameworks({ host_id: "h1" });
+		await complianceAPI.getFramework("nist_800_53_r5", { status: "failing" });
+		await complianceAPI.getFrameworkControl("nist_800_53_r5", "AC-2(1)");
+		await complianceAPI.getFrameworkControl("cmmc_l2", "AC.L2-3.1.1", {
+			host_id: "h1",
+		});
+		await complianceAPI.getFrameworkControl("a/b", "x?y#z");
+		expect(get.mock.calls).toEqual([
+			["/compliance/frameworks", { params: { host_id: "h1" } }],
+			[
+				"/compliance/frameworks/nist_800_53_r5",
+				{ params: { status: "failing" } },
+			],
+			[
+				"/compliance/frameworks/nist_800_53_r5/controls/AC-2%281%29",
+				{ params: {} },
+			],
+			[
+				"/compliance/frameworks/cmmc_l2/controls/AC.L2-3.1.1",
+				{ params: { host_id: "h1" } },
+			],
+			["/compliance/frameworks/a%2Fb/controls/x%3Fy%23z", { params: {} }],
+		]);
+	});
+});

@@ -171,7 +171,7 @@ func TestSecurityIngestLearningLearnsKeysAndAcceptsHashes(t *testing.T) {
 		t.Fatalf("state after 2 reports: count=%d phase=%s", st.SampleCount, st.Phase)
 	}
 	reps, _ := d.Queries.ListHostSecurityReports(ctx, db.ListHostSecurityReportsParams{HostID: host, Limit: 10})
-	if len(reps) != 2 || reps[0].CoverageOk != 7 || reps[0].CoverageTotal != 7 {
+	if len(reps) != 2 || reps[0].CoverageOk != 7 || reps[0].CoverageTotal != 9 {
 		t.Fatalf("reports: %+v", reps)
 	}
 }
@@ -334,7 +334,7 @@ func TestSecurityIngestCoverageAndStatuses(t *testing.T) {
 	reps, _ := d.Queries.ListHostSecurityReports(ctx, db.ListHostSecurityReportsParams{HostID: host, Limit: 1})
 	var status map[string]string
 	_ = json.Unmarshal(reps[0].CollectorStatus, &status)
-	if reps[0].CoverageOk != 5 || reps[0].CoverageTotal != 7 || status[CollectorPrivesc] != "error" || status[CollectorFileAccess] != "unavailable" {
+	if reps[0].CoverageOk != 5 || reps[0].CoverageTotal != 9 || status[CollectorPrivesc] != "error" || status[CollectorFileAccess] != "unavailable" {
 		t.Fatalf("coverage %d/%d status %v", reps[0].CoverageOk, reps[0].CoverageTotal, status)
 	}
 }

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -33,6 +34,9 @@ type AIHandler struct {
 	security *store.SecurityStore
 	dbs      database.DBProvider
 	briefer  SecurityBriefer
+
+	// audit records command policy decisions; see WithAuditLog.
+	audit *store.AuditLogsStore
 }
 
 // NewAIHandler creates a new AI handler.
@@ -42,6 +46,70 @@ func NewAIHandler(settings *store.SettingsStore, aiSvc *ai.Service, enc *util.En
 		aiSvc:    aiSvc,
 		enc:      enc,
 		rdb:      rdb,
+	}
+}
+
+// WithAuditLog records the terminal assistant's command policy decisions
+// (every blocked or warning command) in the audit log. Without it the
+// handler falls back to an audit store on the AI Insights database provider.
+func (h *AIHandler) WithAuditLog(audit *store.AuditLogsStore) *AIHandler {
+	h.audit = audit
+	return h
+}
+
+// auditEventAICommandPolicy is the audit log event for an assistant reply
+// or completion that held a blocked or warning command.
+const auditEventAICommandPolicy = "ai_command_policy"
+
+// maxAuditedCommandLen caps each command stored in the audit record.
+const maxAuditedCommandLen = 500
+
+func (h *AIHandler) auditLog() *store.AuditLogsStore {
+	if h.audit == nil && h.dbs != nil {
+		h.audit = store.NewAuditLogsStore(h.dbs)
+	}
+	return h.audit
+}
+
+// recordCommandPolicy writes one audit record for the blocked and warning
+// commands in an assistant reply or completion. Safe commands are not
+// recorded. The record is marked unsuccessful when a command was blocked.
+// A client that went away must not lose the record, so it does not use the
+// request's cancellation.
+func (h *AIHandler) recordCommandPolicy(r *http.Request, endpoint string, cmds []ai.SuggestedCommand) {
+	var flagged []map[string]any
+	blocked, warned := 0, 0
+	for _, c := range cmds {
+		switch c.Policy.Verdict {
+		case ai.VerdictBlocked:
+			blocked++
+		case ai.VerdictWarning:
+			warned++
+		default:
+			continue
+		}
+		flagged = append(flagged, map[string]any{
+			"command": truncateForLog(c.Command, maxAuditedCommandLen),
+			"verdict": c.Policy.Verdict,
+			"reasons": c.Policy.Reasons,
+		})
+	}
+	audit := h.auditLog()
+	if len(flagged) == 0 || audit == nil {
+		return
+	}
+	actorID, _ := r.Context().Value(middleware.UserIDKey).(string)
+	meta := map[string]any{
+		"endpoint": endpoint,
+		"verdict":  ai.Worst(cmds),
+		"blocked":  blocked,
+		"warning":  warned,
+		"commands": flagged,
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	if err := audit.Record(ctx, newAuditEntry(r, auditEventAICommandPolicy, actorID, "", blocked == 0, meta)); err != nil {
+		slog.Error("ai: command policy audit write failed", "endpoint", endpoint, "error", err)
 	}
 }
 
@@ -408,7 +476,11 @@ func (h *AIHandler) Assist(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusInternalServerError, "AI request failed: "+err.Error())
 		return
 	}
-	JSON(w, http.StatusOK, map[string]interface{}{"response": response})
+	// Every command the reply offers carries its policy decision; the
+	// terminal must not offer a blocked one for insertion.
+	commands := ai.ReviewResponse(response)
+	h.recordCommandPolicy(r, "assist", commands)
+	JSON(w, http.StatusOK, map[string]interface{}{"response": response, "commands": commands})
 }
 
 // CompleteRequest is the body for POST /ai/complete.
@@ -458,5 +530,17 @@ func (h *AIHandler) Complete(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusInternalServerError, "Completion request failed: "+err.Error())
 		return
 	}
-	JSON(w, http.StatusOK, map[string]interface{}{"completion": completion})
+	if completion == "" {
+		JSON(w, http.StatusOK, map[string]interface{}{"completion": ""})
+		return
+	}
+	// The policy covers the whole line the completion would produce. A
+	// blocked completion is withheld; the policy says why.
+	line := req.Input + completion
+	policy := ai.ClassifyCommand(line)
+	h.recordCommandPolicy(r, "complete", []ai.SuggestedCommand{{Command: line, Policy: policy}})
+	if policy.Verdict == ai.VerdictBlocked {
+		completion = ""
+	}
+	JSON(w, http.StatusOK, map[string]interface{}{"completion": completion, "policy": policy})
 }

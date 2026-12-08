@@ -18,12 +18,15 @@ type ActiveAlertState struct {
 	ID       string
 	Metadata []byte
 	Action   string
+	// Severity is the alert's own severity, which its resolution reports so
+	// routes filtering on min_severity deliver the clear with the alert.
+	Severity string
 }
 
 // ActiveByTypeWithState returns the active alerts of a type with their current state, as the Alerts list derives it.
 func (s *AlertsStore) ActiveByTypeWithState(ctx context.Context, alertType string) ([]ActiveAlertState, error) {
 	d := s.db.DB(ctx)
-	rows, err := d.Raw(ctx, `SELECT a.id, a.metadata, COALESCE(h.action, '')
+	rows, err := d.Raw(ctx, `SELECT a.id, a.metadata, COALESCE(h.action, ''), a.severity
 FROM alerts a`+latestHistoryJoinSQL+`
 WHERE a.type = $1 AND a.is_active = true`, alertType)
 	if err != nil {
@@ -33,7 +36,7 @@ WHERE a.type = $1 AND a.is_active = true`, alertType)
 	var out []ActiveAlertState
 	for rows.Next() {
 		var a ActiveAlertState
-		if err := rows.Scan(&a.ID, &a.Metadata, &a.Action); err != nil {
+		if err := rows.Scan(&a.ID, &a.Metadata, &a.Action, &a.Severity); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

@@ -44,7 +44,7 @@ import {
 
 /* ───────────────────── Constants ───────────────────── */
 
-const EVENT_TYPES = [
+export const EVENT_TYPES = [
 	{ value: "*", label: "All events" },
 	{ value: "host_down", label: "Host Agent Down" },
 	{ value: "host_recovered", label: "Host Agent Recovered" },
@@ -112,6 +112,32 @@ const EVENT_TYPES = [
 	{
 		value: "security_privesc_anomaly_resolved",
 		label: "Unusual sudo or su use cleared",
+	},
+	{ value: "security_suspicious_process", label: "Suspicious program" },
+	{
+		value: "security_suspicious_process_resolved",
+		label: "Suspicious program cleared",
+	},
+	{
+		value: "security_config_world_writable",
+		label: "Config file anyone can change",
+	},
+	{
+		value: "security_config_world_writable_resolved",
+		label: "Config file anyone can change cleared",
+	},
+	{
+		value: "security_attacker_contact",
+		label: "Contact with an attacking address",
+	},
+	{
+		value: "security_attacker_contact_resolved",
+		label: "Contact with an attacking address cleared",
+	},
+	{ value: "security_new_outbound", label: "New outbound connection" },
+	{
+		value: "security_new_outbound_resolved",
+		label: "New outbound connection cleared",
 	},
 	{ value: "security_report_stale", label: "Security reports stopped" },
 	{
@@ -1125,7 +1151,23 @@ const DestinationModal = ({
 
 /* ───────────────── Route Modal ───────────────── */
 
-const RouteModal = ({
+// matchRules reads a route's match_rules, sent as an object (or, from older
+// servers, a JSON string). Anything else is treated as no rules.
+const matchRules = (raw) => {
+	let rules = raw;
+	if (typeof rules === "string") {
+		try {
+			rules = JSON.parse(rules);
+		} catch {
+			return {};
+		}
+	}
+	return rules && typeof rules === "object" && !Array.isArray(rules)
+		? rules
+		: {};
+};
+
+export const RouteModal = ({
 	isOpen,
 	onClose,
 	onSave,
@@ -1146,16 +1188,24 @@ const RouteModal = ({
 		host_group_ids: parseArr(editingRoute?.host_group_ids),
 		host_ids: parseArr(editingRoute?.host_ids),
 		enabled: editingRoute?.enabled !== false,
+		// Missing means true, the server default.
+		include_resolved:
+			matchRules(editingRoute?.match_rules).include_resolved !== false,
 	});
 	const toast = useToast();
 
 	if (!isOpen) return null;
+
+	const destination = destinations.find((d) => d.id === form.destination_id);
+	const isInternal = destination?.channel_type === "internal";
 
 	const handleSave = () => {
 		if (!form.destination_id) {
 			toast.warning("Choose a destination");
 			return;
 		}
+		// Keep any other rule keys the route already has.
+		const oldRules = matchRules(editingRoute?.match_rules);
 		onSave({
 			destination_id: form.destination_id,
 			event_types: form.event_types.length > 0 ? form.event_types : ["*"],
@@ -1163,6 +1213,7 @@ const RouteModal = ({
 			host_group_ids: form.host_group_ids,
 			host_ids: form.host_ids,
 			enabled: form.enabled,
+			match_rules: { ...oldRules, include_resolved: form.include_resolved },
 		});
 	};
 
@@ -1237,13 +1288,11 @@ const RouteModal = ({
 							onChange={(e) => upd("destination_id", e.target.value)}
 						>
 							<option value="">Select destination...</option>
-							{destinations
-								.filter((d) => REPORT_CHANNELS.has(d.channel_type))
-								.map((d) => (
-									<option key={d.id} value={d.id}>
-										{d.display_name} ({d.channel_type})
-									</option>
-								))}
+							{destinations.map((d) => (
+								<option key={d.id} value={d.id}>
+									{d.display_name} ({d.channel_type})
+								</option>
+							))}
 						</select>
 					</div>
 
@@ -1293,6 +1342,23 @@ const RouteModal = ({
 								</option>
 							))}
 						</select>
+					</div>
+
+					<div>
+						<label className="flex items-center gap-2 text-sm text-secondary-700 dark:text-white">
+							<input
+								type="checkbox"
+								checked={!isInternal && form.include_resolved}
+								disabled={isInternal}
+								onChange={(e) => upd("include_resolved", e.target.checked)}
+							/>
+							Also send when it clears
+						</label>
+						<p className="mt-1 pl-6 text-xs text-secondary-500">
+							{isInternal
+								? "Internal Alerts records clears on the original alert."
+								: "Sends a short notice when a ticked alert clears, even if its cleared event is not ticked above. Clears are sent only for alerts recorded in Internal Alerts."}
+						</p>
 					</div>
 
 					{hostGroups.length > 0 && (
@@ -1383,7 +1449,7 @@ const RouteModal = ({
 
 /* ───────────────── Report Modal ───────────────── */
 
-const ReportModal = ({
+export const ReportModal = ({
 	isOpen,
 	onClose,
 	onSave,
@@ -1446,6 +1512,11 @@ const ReportModal = ({
 
 	if (!isOpen) return null;
 
+	// The scheduled report worker sends only through these channel types.
+	const reportDestinations = destinations.filter((d) =>
+		REPORT_CHANNELS.has(d.channel_type),
+	);
+
 	const upd = (key, value) => setForm((p) => ({ ...p, [key]: value }));
 	const toggleArr = (key, id) =>
 		setForm((p) => ({
@@ -1476,6 +1547,12 @@ const ReportModal = ({
 			form.days,
 			form.monthDay,
 		);
+		// Drop destinations reports cannot use; the server refuses them.
+		const unreportable = new Set(
+			destinations
+				.filter((d) => !REPORT_CHANNELS.has(d.channel_type))
+				.map((d) => d.id),
+		);
 		onSave({
 			name: form.name.trim(),
 			cron_expr: cronExpr,
@@ -1486,7 +1563,9 @@ const ReportModal = ({
 				host_group_ids: form.host_group_ids,
 				limits: { top_hosts: Number(form.top_hosts) || 20 },
 			},
-			destination_ids: form.destination_ids,
+			destination_ids: form.destination_ids.filter(
+				(id) => !unreportable.has(id),
+			),
 		});
 	};
 
@@ -1641,13 +1720,14 @@ const ReportModal = ({
 						<label className="block text-sm font-medium text-secondary-700 dark:text-white mb-2">
 							Deliver to
 						</label>
-						{destinations.length === 0 ? (
+						{reportDestinations.length === 0 ? (
 							<p className="text-xs text-secondary-500">
-								Add a destination first.
+								Add a webhook, email or ntfy destination first. Reports cannot
+								be sent through other destination types.
 							</p>
 						) : (
 							<div className="space-y-1.5">
-								{destinations.map((d) => (
+								{reportDestinations.map((d) => (
 									<label
 										key={d.id}
 										className="flex items-center gap-2 text-sm text-secondary-700 dark:text-white"

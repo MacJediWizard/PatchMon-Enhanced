@@ -38,6 +38,29 @@ WHERE r.enabled = true AND d.enabled = true
   AND (r.event_types @> to_jsonb($1::text) OR r.event_types @> '["*"]'::jsonb)
 ORDER BY r.id;
 
+-- name: ListNotificationRoutesForResolution :many
+-- Routes for a resolution event: those listing the resolution type or "*", as
+-- for any event, plus routes listing the firing type it clears unless their
+-- match_rules set include_resolved to false. Internal Alerts destinations are
+-- never matched through the firing type, so a clear cannot open a new alert.
+SELECT
+    r.id, r.destination_id, r.event_types, r.min_severity, r.host_group_ids, r.host_ids, r.match_rules, r.enabled AS route_enabled,
+    r.created_at, r.updated_at,
+    d.channel_type, d.display_name AS destination_display_name, d.config_encrypted, d.enabled AS destination_enabled
+FROM notification_routes r
+JOIN notification_destinations d ON d.id = r.destination_id
+WHERE r.enabled = true AND d.enabled = true
+  AND (
+    r.event_types @> to_jsonb(sqlc.arg(resolved_type)::text)
+    OR r.event_types @> '["*"]'::jsonb
+    OR (
+      r.event_types @> to_jsonb(sqlc.arg(firing_type)::text)
+      AND COALESCE(r.match_rules->'include_resolved', 'true'::jsonb) <> 'false'::jsonb
+      AND d.channel_type <> 'internal'
+    )
+  )
+ORDER BY r.id;
+
 -- name: GetNotificationRouteByID :one
 SELECT * FROM notification_routes WHERE id = $1;
 

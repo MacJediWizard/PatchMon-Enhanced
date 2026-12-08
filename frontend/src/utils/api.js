@@ -774,7 +774,12 @@ export const aiAPI = {
 	getSettings: () => api.get("/ai/settings"), // Admin only
 	updateSettings: (data) => api.put("/ai/settings", data),
 	testConnection: () => api.post("/ai/test"),
+	// Returns { response, commands: [{ command, policy: { verdict, reasons } }] },
+	// verdict "safe" | "warning" | "blocked"; a blocked command must not be
+	// offered for insertion into the terminal.
 	assist: (data) => api.post("/ai/assist", data),
+	// Returns { completion, policy? }; a blocked completion comes back empty
+	// with the policy saying why.
 	complete: (data) => api.post("/ai/complete", data),
 	// AI Insights history; params: feature, subject_type, subject_id, status, limit.
 	getRuns: (params = {}) => api.get("/ai/runs", { params }),

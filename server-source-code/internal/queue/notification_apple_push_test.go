@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/apns"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtest"
 )
 
@@ -261,5 +263,164 @@ func TestApplePushNotification(t *testing.T) {
 	p.Title, p.Severity = "", "warning"
 	if n := applePushNotification(p); n.Title != "PatchMon" || n.TimeSensitive {
 		t.Errorf("notification %+v", n)
+	}
+}
+
+func TestApplePushNotificationResolutionKeys(t *testing.T) {
+	p := testPayload()
+	p.EventType, p.Severity = "security_brute_force_resolved", "informational"
+	p.Metadata = map[string]interface{}{
+		"host_id":        "abc-123",
+		"host_name":      "web-01",
+		"condition_key":  "auth:abc-123:203.0.113.9",
+		"resolves":       "security_brute_force",
+		"alert_severity": "warning",
+	}
+	n := applePushNotification(p)
+	for k, want := range map[string]any{
+		"event_type":     "security_brute_force_resolved",
+		"severity":       "informational",
+		"host_id":        "abc-123",
+		"host_name":      "web-01",
+		"condition_key":  "auth:abc-123:203.0.113.9",
+		"resolves":       "security_brute_force",
+		"alert_severity": "warning",
+		"resolved":       true,
+	} {
+		if n.Data[k] != want {
+			t.Errorf("data[%q] = %v, want %v", k, n.Data[k], want)
+		}
+	}
+	if n.ThreadID != "security_brute_force" {
+		t.Errorf("a clear should join its alert's thread, got %q", n.ThreadID)
+	}
+	for _, k := range []string{"reminder", "event_id", "host_ids"} {
+		if _, ok := n.Data[k]; ok {
+			t.Errorf("unset key %q sent: %v", k, n.Data[k])
+		}
+	}
+}
+
+func TestApplePushNotificationStandaloneRecovered(t *testing.T) {
+	p := testPayload()
+	p.EventType, p.Severity = "host_recovered", "informational"
+	p.Metadata = map[string]interface{}{"host_id": "abc-123", "host_name": "web-01", notifications.MetaStandalone: true}
+	n := applePushNotification(p)
+	if _, ok := n.Data["resolved"]; ok || n.ThreadID != "host_recovered" {
+		t.Errorf("standalone host_recovered sent as a clear: thread %q data %v", n.ThreadID, n.Data)
+	}
+}
+
+func TestApplePushNotificationFiringKeys(t *testing.T) {
+	p := testPayload()
+	p.EventType = "security_incident"
+	ids := []interface{}{"h1", "", "h2"}
+	for i := range 20 {
+		ids = append(ids, fmt.Sprintf("extra-%d", i))
+	}
+	p.Metadata = map[string]interface{}{
+		"event_id":      "ev-1",
+		"host_ids":      ids,
+		"reminder":      true,
+		"condition_key": strings.Repeat("k", maxPushDataString+1),
+	}
+	n := applePushNotification(p)
+	if n.ThreadID != "security_incident" {
+		t.Errorf("thread %q", n.ThreadID)
+	}
+	if n.Data["event_id"] != "ev-1" || n.Data["reminder"] != true {
+		t.Errorf("data %v", n.Data)
+	}
+	if _, ok := n.Data["resolved"]; ok {
+		t.Error("a firing alert was marked resolved")
+	}
+	if _, ok := n.Data["condition_key"]; ok {
+		t.Error("an oversized condition_key was sent")
+	}
+	got, _ := n.Data["host_ids"].([]string)
+	if len(got) != maxPushHostIDs || got[0] != "h1" || got[1] != "h2" {
+		t.Errorf("host_ids %v", got)
+	}
+	if b, err := json.Marshal(n.Data); err != nil || len(b) > 1024 {
+		t.Errorf("data is %d bytes (%v)", len(b), err)
+	}
+	// A reminder flag that did not survive as a bool is not sent.
+	p.Metadata = map[string]interface{}{"reminder": "yes"}
+	if _, ok := applePushNotification(p).Data["reminder"]; ok {
+		t.Error("non-bool reminder sent")
+	}
+}
+
+func TestPushCollapseID(t *testing.T) {
+	fp := strings.Repeat("a", 64)
+	if got := pushCollapseID(fp); got != fp {
+		t.Errorf("a 64-byte fingerprint was changed: %q", got)
+	}
+	long := strings.Repeat("b", 65)
+	got := pushCollapseID(long)
+	if len(got) != 64 || got == long[:64] {
+		t.Errorf("long id %q", got)
+	}
+	if pushCollapseID(long+"x") == got {
+		t.Error("two long ids sharing a prefix collapse together")
+	}
+	if pushCollapseID("") != "" {
+		t.Error("empty id should stay empty")
+	}
+}
+
+// TestSendInternalSkipsResolutions lives here with the other delivery tests:
+// a clear delivered to Internal Alerts must not open an active alert.
+func TestSendInternalSkipsResolutions(t *testing.T) {
+	d := pgtest.Open(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		`INSERT INTO settings (id, updated_at) SELECT 's1', now() WHERE NOT EXISTS (SELECT 1 FROM settings)`,
+		`UPDATE settings SET alerts_enabled = true`,
+	} {
+		if _, err := d.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &NotificationDeliverHandler{}
+	countAlerts := func(key string) int {
+		t.Helper()
+		var n int
+		if err := d.RawQueryRow(ctx, `SELECT count(*) FROM alerts WHERE metadata->>'condition_key' = $1`, key).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Control: the firing type does open an alert, so the check below can fail.
+	firingKey := "e3:" + uuid.NewString()
+	t.Cleanup(func() {
+		_, _ = d.Exec(context.Background(), `DELETE FROM alerts WHERE metadata->>'condition_key' = $1`, firingKey)
+	})
+	if err := h.sendInternal(ctx, d, notifications.NotificationDeliverPayload{
+		ChannelType: "internal", EventType: "security_brute_force", Severity: "warning", Title: "brute force",
+		Metadata: map[string]interface{}{"condition_key": firingKey},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countAlerts(firingKey); n != 1 {
+		t.Fatalf("firing alert opened %d alert(s), want 1", n)
+	}
+
+	for _, typ := range []string{"security_brute_force_resolved", "host_recovered", "host_disk_filling_resolved"} {
+		if _, ok := notifications.ResolutionOf(typ); !ok {
+			t.Fatalf("%s is not registered as a resolution", typ)
+		}
+		key := "e3:" + uuid.NewString()
+		p := notifications.NotificationDeliverPayload{
+			ChannelType: "internal", EventType: typ, Severity: "informational", Title: "cleared",
+			Metadata: map[string]interface{}{"condition_key": key},
+		}
+		if err := h.sendInternal(ctx, d, p); err != nil {
+			t.Fatalf("%s: %v", typ, err)
+		}
+		if n := countAlerts(key); n != 0 {
+			t.Errorf("%s opened %d alert(s)", typ, n)
+		}
 	}
 }
