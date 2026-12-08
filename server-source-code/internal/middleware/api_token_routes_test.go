@@ -1,0 +1,52 @@
+package middleware
+
+import (
+	"strings"
+	"testing"
+)
+
+// The mobile apps hold user API tokens, so every route they call must be on
+// the allowlist (the router test checks each entry is a real, gated route).
+func TestApiTokenAllowsMobileRoutes(t *testing.T) {
+	for _, r := range []string{
+		"POST /hosts/{hostId}/security/baseline",
+		"GET /security/ai-overview",
+		"GET /security/ai-reviews",
+		"POST /security/ai-reviews/{id}/dismiss",
+		"GET /compliance/frameworks",
+		"GET /compliance/frameworks/{frameworkId}",
+		"GET /compliance/frameworks/{frameworkId}/controls/{controlId}",
+		"GET /alerts",
+	} {
+		method, pattern, _ := strings.Cut(r, " ")
+		if !ApiTokenRouteAllowed(method, pattern) {
+			t.Errorf("%s is not allowed for API tokens", r)
+		}
+	}
+}
+
+// Routes that spend money, send data to an AI provider or change a host's
+// security setup stay closed to tokens.
+func TestApiTokenStillRefusesSensitiveRoutes(t *testing.T) {
+	for _, r := range []string{
+		"POST /security/ai-brief",
+		"GET /ai/status",
+		"GET /ai/runs",
+		"POST /ai/assist",
+		"POST /hosts/{hostId}/security/audit-rules/install",
+		"PUT /hosts/{hostId}/security",
+		// A read route must not open its write methods.
+		"POST /compliance/frameworks",
+		"DELETE /security/ai-reviews/{id}/dismiss",
+	} {
+		method, pattern, _ := strings.Cut(r, " ")
+		if ApiTokenRouteAllowed(method, pattern) {
+			t.Errorf("%s is allowed for API tokens", r)
+		}
+	}
+	for _, r := range ApiTokenRouteList() {
+		if strings.Contains(r, " /ai/") {
+			t.Errorf("allowlist entry %q opens /ai/*", r)
+		}
+	}
+}

@@ -29,7 +29,8 @@ var securityKeyCollector = map[string]string{
 	"config":   CollectorConfigs,
 	"ip":       CollectorAuth,
 	"user":     CollectorAuth,
-	"process":  CollectorProcesses,
+	"process":  CollectorProcessTree,
+	"outbound": CollectorConnections,
 }
 
 // Overview limits: enough for the tab, small enough to load fast.
@@ -81,6 +82,67 @@ type SecurityReportView struct {
 	Posture       string                       `json:"posture"`
 	Factors       []security.Factor            `json:"factors"`
 	Checks        map[string]SecurityCheckView `json:"checks"`
+	// Processes and Connections are the latest detail of those checks; nil
+	// when the check is off, failing, or the agent does not send it.
+	Processes   *SecurityProcessesView   `json:"processes,omitempty"`
+	Connections *SecurityConnectionsView `json:"connections,omitempty"`
+}
+
+// SecurityLatestDetail is stored on host_security_state.latest_detail.
+type SecurityLatestDetail struct {
+	Processes   *SecurityProcessesView   `json:"processes,omitempty"`
+	Connections *SecurityConnectionsView `json:"connections,omitempty"`
+}
+
+// SecurityProcessesView is the processes check's counts and big programs.
+// Users are HashUser codes; there are no command lines.
+type SecurityProcessesView struct {
+	Zombies     int                   `json:"zombies"`
+	Stuck       int                   `json:"stuck"`
+	LongRunning int                   `json:"long_running"`
+	HighMem     []SecurityHighMemView `json:"high_mem"`
+}
+
+// SecurityHighMemView is one process using 1 GiB or more of RAM.
+type SecurityHighMemView struct {
+	Comm  string `json:"comm"`
+	Exe   string `json:"exe"`
+	RssMB int    `json:"rss_mb"`
+	User  string `json:"user"`
+}
+
+// SecurityConnectionsView is the connections check's peers.
+type SecurityConnectionsView struct {
+	Total     int                `json:"total"`
+	Truncated bool               `json:"truncated"`
+	Peers     []SecurityPeerView `json:"peers"`
+}
+
+// SecurityPeerView is one group of established connections.
+type SecurityPeerView struct {
+	Proto string `json:"proto"`
+	Raddr string `json:"raddr"`
+	Rport int    `json:"rport"`
+	Lport int    `json:"lport"`
+	Comm  string `json:"comm"`
+	Exe   string `json:"exe"`
+	Count int    `json:"count"`
+}
+
+func processesView(p *secProcessData) *SecurityProcessesView {
+	v := &SecurityProcessesView{Zombies: max(p.Zombies, 0), Stuck: p.Stuck, LongRunning: p.LongRunning, HighMem: []SecurityHighMemView{}}
+	for _, h := range p.HighMem {
+		v.HighMem = append(v.HighMem, SecurityHighMemView{Comm: h.Comm, Exe: h.Exe, RssMB: h.RSSMB, User: h.User})
+	}
+	return v
+}
+
+func connectionsView(c *secConnectionsData) *SecurityConnectionsView {
+	v := &SecurityConnectionsView{Total: c.Total, Truncated: c.Truncated, Peers: []SecurityPeerView{}}
+	for _, p := range c.Peers {
+		v.Peers = append(v.Peers, SecurityPeerView{Proto: p.Proto, Raddr: p.RAddr, Rport: p.RPort, Lport: p.LPort, Comm: p.Comm, Exe: p.Exe, Count: p.Count})
+	}
+	return v
 }
 
 // SecurityEventView is one event.
@@ -155,6 +217,11 @@ func (s *SecurityStore) Overview(ctx context.Context, hostID string, now time.Ti
 		if err != nil {
 			return nil, err
 		}
+		var detail SecurityLatestDetail
+		if err := unmarshalIfSet(state.LatestDetail, &detail); err != nil {
+			return nil, fmt.Errorf("latest detail: %w", err)
+		}
+		view.Processes, view.Connections = detail.Processes, detail.Connections
 		out.Latest = view
 	}
 
@@ -166,7 +233,7 @@ func (s *SecurityStore) Overview(ctx context.Context, hostID string, now time.Ti
 		out.Events = append(out.Events, SecurityEventView{
 			ID: e.ID, Type: e.Type, Severity: e.Severity, Evidence: rawOrEmpty(e.Evidence),
 			FirstSeen: e.FirstSeen.Time, LastSeen: e.LastSeen.Time, Count: e.Count,
-			ResolvedAt: pgTimePtr(e.ResolvedAt), Acceptable: acceptableEvent(e.Type),
+			ResolvedAt: pgTimePtr(e.ResolvedAt), Acceptable: acceptableEvent(e.Type, e.Evidence),
 		})
 	}
 
@@ -234,10 +301,17 @@ func rawOrEmpty(b []byte) json.RawMessage {
 }
 
 // acceptableEvent reports whether Accept can add the event to the baseline.
-func acceptableEvent(typ string) bool {
+// A suspicious program can be accepted as normal for the host; a shell surge
+// cannot, because it is a count against the learned normal, not a key.
+func acceptableEvent(typ string, evidence []byte) bool {
 	switch typ {
-	case "new_listener", "new_auth_source", "config_drift", "password_change":
+	case "new_listener", "new_auth_source", "config_drift", "password_change", "new_outbound":
 		return true
+	case "suspicious_process":
+		var e struct {
+			Pattern string `json:"pattern"`
+		}
+		return json.Unmarshal(evidence, &e) == nil && agentProcessPatterns[e.Pattern]
 	}
 	return false
 }
@@ -315,11 +389,14 @@ func (s *SecurityStore) AcceptEvent(ctx context.Context, hostID, eventID, userID
 // same form ingest uses, so the next report finds it known.
 func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 	var e struct {
-		Proto  string `json:"proto"`
-		Port   int    `json:"port"`
-		IP     string `json:"ip"`
-		Path   string `json:"path"`
-		SHA256 string `json:"sha256"`
+		Proto   string `json:"proto"`
+		Port    int    `json:"port"`
+		IP      string `json:"ip"`
+		Path    string `json:"path"`
+		SHA256  string `json:"sha256"`
+		Pattern string `json:"pattern"`
+		Key     string `json:"key"`
+		Comm    string `json:"comm"`
 	}
 	if err := json.Unmarshal(ev.Evidence, &e); err != nil {
 		return "", "", ErrSecurityNotAcceptable
@@ -341,6 +418,19 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 			return "", "", ErrSecurityNotAcceptable
 		}
 		return "config", e.Path + "@" + e.SHA256, nil
+	case "suspicious_process":
+		// The key was built by ingest; check it still has that shape.
+		if !agentProcessPatterns[e.Pattern] || len(e.Key) > maxProcessKey ||
+			!strings.HasPrefix(e.Key, e.Pattern+":") || len(e.Key) == len(e.Pattern)+1 {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "process", e.Key, nil
+	case "new_outbound":
+		// Rebuilt from the program and port, never taken from the stored key.
+		if e.Port < 1 || e.Port > 65535 {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "outbound", outboundKey(e.Comm, e.Port), nil
 	}
 	return "", "", ErrSecurityNotAcceptable
 }

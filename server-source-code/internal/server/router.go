@@ -15,6 +15,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/auditrules"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/auth/oidc"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/clientip"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/compliancemap"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/config"
 	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
@@ -211,6 +212,12 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	integrationsHandler := handler.NewIntegrationsHandler(hostsStore, store.NewDockerStore(dbProvider), integrationStatusStore, dbProvider, notifyEmit, reportStore, store.NewJobHistoryStore(dbProvider)).WithScannerAutoInstall(queueClient, queueInspector)
 	complianceStore := store.NewComplianceStore(dbProvider)
 	complianceHandler := handler.NewComplianceHandler(complianceStore, hostsStore, registry, queueClient, queueInspector, integrationStatusStore, cfg.SSGContentDir, notifyEmit, reportStore).WithJobHistory(store.NewJobHistoryStore(dbProvider))
+	// The framework index parses the same SSG content the server hands to
+	// agents. It builds in the background; until then (or with no content)
+	// the framework pages report it as building or unavailable.
+	frameworkIndex := compliancemap.NewIndex(cfg.SSGContentDir)
+	frameworkIndex.Start(log)
+	complianceFrameworksHandler := handler.NewComplianceFrameworksHandler(complianceStore, frameworkIndex)
 	securityStore := store.NewSecurityStore(dbProvider)
 	securityHandler := handler.NewSecurityHandler(securityStore, hostsStore, reportStore).WithAuditLog(auditLogsStore)
 	hostHealthHandler := handler.NewHostHealthHandler(dbProvider, hostsStore)
@@ -317,6 +324,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 		aiBriefer = queue.NewAIInsights(db, poolCache, rdb, queueClient, notifyEmit, aiSvc, log)
 	}
 	aiHandler.WithInsights(store.NewAIInsightsStore(dbProvider), securityStore, dbProvider, aiBriefer)
+	aiHandler.WithAuditLog(auditLogsStore)
 	releaseNotesHandler := handler.NewReleaseNotesHandler()
 	releaseNotesAcceptanceHandler := handler.NewReleaseNotesAcceptanceHandler(releaseNotesAcceptanceStore, log)
 	marketingHandler := handler.NewMarketingHandler()
@@ -562,6 +570,8 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Get("/security/ai-reviews", aiHandler.ListSecurityReviews)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/security/ai-reviews/{id}/dismiss", aiHandler.DismissSecurityReview)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/security/ai-brief", aiHandler.BriefNow)
+			// No module gate: it answers available:false itself when the ai module is off.
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/ai-overview", aiHandler.AIOverview)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/search", searchHandler.HandleGlobalSearch)
 			r.Get("/dashboard-preferences/defaults", dashboardPrefsHandler.GetDefaults)
 			r.Get("/dashboard-preferences/layout", dashboardPrefsHandler.GetLayout)
@@ -683,6 +693,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_compliance", permissionsStore), hostctx.RequireModule("compliance")).Post("/compliance/upgrade-ssg/{hostId}", complianceHandler.UpgradeSSG)
 			r.With(middleware.RequirePermission("can_view_reports", permissionsStore), hostctx.RequireModule("compliance")).Get("/compliance/ssg-upgrade-job/{hostId}", complianceHandler.GetSSGUpgradeJobStatus)
 			r.With(middleware.RequirePermission("can_view_reports", permissionsStore), hostctx.RequireModule("compliance")).Get("/compliance/ssg-info", complianceHandler.SSGVersion)
+			r.With(middleware.RequirePermission("can_view_reports", permissionsStore), hostctx.RequireModule("compliance")).Get("/compliance/frameworks", complianceFrameworksHandler.List)
+			r.With(middleware.RequirePermission("can_view_reports", permissionsStore), hostctx.RequireModule("compliance")).Get("/compliance/frameworks/{frameworkId}", complianceFrameworksHandler.Get)
+			r.With(middleware.RequirePermission("can_view_reports", permissionsStore), hostctx.RequireModule("compliance")).Get("/compliance/frameworks/{frameworkId}/controls/{controlId}", complianceFrameworksHandler.GetControl)
 			r.With(middleware.RequirePermission("can_manage_compliance", permissionsStore), hostctx.RequireModule("compliance")).Post("/compliance/remediate/{hostId}", complianceHandler.RemediateRule)
 			r.With(middleware.RequirePermission("can_manage_compliance", permissionsStore), hostctx.RequireModule("compliance")).Post("/compliance/scans/cleanup", automationHandler.ComplianceScanCleanup)
 

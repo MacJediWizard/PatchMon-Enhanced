@@ -97,6 +97,19 @@ WHERE cr.scan_id = ANY($1::text[])
   AND (sqlc.narg('severity_filter')::text IS NULL OR crules.severity = sqlc.narg('severity_filter'))
 ORDER BY cr.rule_id;
 
+-- name: GetFrameworkResultsFromScans :many
+-- Latest results that carry a verdict, for the compliance framework rollup.
+-- Skipped and not-applicable rows cannot change a control's status, so they
+-- are filtered here to keep the row count near hosts x assessed rules.
+SELECT cs.host_id, crules.id AS rule_id, crules.rule_ref, crules.title, crules.severity, crules.section,
+       cp.type AS profile_type, cr.status
+FROM compliance_results cr
+JOIN compliance_rules crules ON crules.id = cr.rule_id
+JOIN compliance_scans cs ON cs.id = cr.scan_id
+JOIN compliance_profiles cp ON cp.id = cs.profile_id
+WHERE cr.scan_id = ANY(sqlc.arg('scan_ids')::text[])
+  AND cr.status IN ('pass', 'passed', 'fail', 'failed', 'failure', 'warn', 'warning', 'warned', 'error', 'informational');
+
 -- name: GetComplianceResultsForRuleFromScans :many
 SELECT cr.status, cr.finding, cr.actual, cr.expected, cr.remediation,
        cs.host_id, cs.completed_at,

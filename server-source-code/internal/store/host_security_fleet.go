@@ -205,7 +205,7 @@ func (s *SecurityStore) FleetSummary(ctx context.Context, days int, now time.Tim
 			SecurityEventView: SecurityEventView{
 				ID: e.ID, Type: e.Type, Severity: e.Severity, Evidence: rawOrEmpty(e.Evidence),
 				FirstSeen: e.FirstSeen.Time, LastSeen: e.LastSeen.Time, Count: e.Count,
-				Acceptable: acceptableEvent(e.Type),
+				Acceptable: acceptableEvent(e.Type, e.Evidence),
 			},
 			HostID: e.HostID, HostName: hostDisplayName(e.FriendlyName, e.Hostname),
 		})

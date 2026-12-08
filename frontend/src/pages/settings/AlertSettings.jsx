@@ -92,7 +92,7 @@ const getThresholdPlaceholder = (alertType) => {
 	return "-";
 };
 
-const SECURITY_MONITOR_ALERT_TYPES = [
+export const SECURITY_MONITOR_ALERT_TYPES = [
 	"security_risk_high",
 	"security_brute_force",
 	"security_tmp_exec",
@@ -101,6 +101,10 @@ const SECURITY_MONITOR_ALERT_TYPES = [
 	"security_new_auth_source",
 	"security_config_drift",
 	"security_privesc_anomaly",
+	"security_suspicious_process",
+	"security_config_world_writable",
+	"security_attacker_contact",
+	"security_new_outbound",
 	"security_report_stale",
 	"security_collector_degraded",
 ];

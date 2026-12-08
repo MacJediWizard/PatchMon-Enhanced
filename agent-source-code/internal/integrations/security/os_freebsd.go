@@ -19,14 +19,9 @@ import (
 	"patchmon-agent/pkg/models"
 )
 
-const reasonNoAuditd = "needs Linux auditd; FreeBSD's own audit system is not read yet"
-
-// unsupportedChecks: the audit checks read Linux auditd records.
-var unsupportedChecks = map[string]string{
-	Privesc:    reasonNoAuditd,
-	FileAccess: reasonNoAuditd,
-	TmpExec:    reasonNoAuditd,
-}
+// unsupportedChecks: every check runs on FreeBSD. The audit checks read
+// the BSM trail (audit_freebsd.go).
+var unsupportedChecks = map[string]string{}
 
 // configGlobs are the files watched for changes. FreeBSD keeps password
 // hashes in master.passwd and ports software (sudo, doas) under /usr/local.
@@ -44,19 +39,11 @@ var configGlobs = []string{
 // to download pkg, so it is never run.
 const pkgBin = "/usr/local/sbin/pkg"
 
-// auditState is empty: FreeBSD has no auditd reader.
-type auditState struct{} //nolint:unused // embedded in the shared procHost
-
 // NewHost returns the collector for this operating system. stateDir is where
 // log read positions are saved between agent restarts. SSH logins come from
 // /var/log/auth.log; FreeBSD has no journald.
 func NewHost(stateDir string) Host {
 	return newProcHost("/", freebsdPkgDB{}, nil, stateDir)
-}
-
-// audit is never reached: unsupportedChecks lists every audit check.
-func (h *procHost) audit(_ context.Context, check string, _ Env) Result {
-	return unsupported(unsupportedChecks[check])
 }
 
 func (h *procHost) System() *models.SecuritySystem { return gopsutilSystem(true) }
@@ -94,31 +81,159 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 	return finishListeners(ls), nil
 }
 
-func (h *procHost) processes(ctx context.Context) (*ProcessStats, error) {
-	procs, err := process.ProcessesWithContext(ctx)
+// FreeBSD process flags and states (sys/proc.h).
+const (
+	pSystem   = 0x200 // P_SYSTEM: system process
+	pKproc    = 0x4   // P_KPROC: kernel process
+	sSleep    = 3     // SSLEEP
+	sZomb     = 5     // SZOMB
+	tdfSintr  = 0x8   // TDF_SINTR: the sleep can be interrupted
+	exeMaxLen = 4096
+)
+
+// kproc is one process from kern.proc.proc.
+type kproc struct {
+	pid, ppid int32
+	uid       uint32
+	comm      string
+	stat      int64
+	flag      int64
+	tdflags   int64
+	startMS   int64 // wall-clock start, milliseconds since the epoch
+	rss       uint64
+}
+
+func (k kproc) kernel() bool   { return k.flag&(pSystem|pKproc) != 0 }
+func (k kproc) zombie() bool   { return k.stat == sZomb }
+func (k kproc) diskWait() bool { return k.stat == sSleep && k.tdflags&tdfSintr == 0 }
+func (k kproc) key() string    { return strconv.Itoa(int(k.pid)) + ":" + strconv.FormatInt(k.startMS, 10) }
+func (k kproc) ageS(now time.Time) int64 {
+	if k.startMS <= 0 {
+		return 0
+	}
+	return max((now.UnixMilli()-k.startMS)/1000, 0)
+}
+
+// listProcs reads every process in one kern.proc.proc call. gopsutil's
+// per-process name lookup is avoided: it reads the command line for long
+// names, which the agent never sends or reads.
+func listProcs() ([]kproc, error) {
+	b, err := unix.SysctlRaw("kern.proc.proc", 0)
 	if err != nil {
 		return nil, fmt.Errorf("list processes: %w", err)
 	}
-	ps := &ProcessStats{HighFD: []HighFD{}}
-	for _, p := range procs {
-		st, err := p.StatusWithContext(ctx)
-		if err != nil {
-			continue // exited
+	return parseKinfoProcs(b, os.Getpagesize())
+}
+
+// parseKinfoProcs decodes a kern.proc.proc buffer of kinfo_proc records.
+func parseKinfoProcs(b []byte, page int) ([]kproc, error) {
+	size := binary.Size(process.KinfoProc{})
+	if len(b) == 0 {
+		return nil, nil
+	}
+	if len(b) < 4 || int(int32(binary.LittleEndian.Uint32(b))) != size {
+		return nil, fmt.Errorf("list processes: unexpected kinfo_proc size")
+	}
+	if len(b)%size != 0 {
+		return nil, fmt.Errorf("list processes: truncated kinfo_proc list (%d bytes)", len(b))
+	}
+	out := make([]kproc, 0, len(b)/size)
+	for off := 0; off+size <= len(b); off += size {
+		var k process.KinfoProc
+		if err := binary.Read(bytes.NewReader(b[off:off+size]), binary.LittleEndian, &k); err != nil {
+			return nil, fmt.Errorf("list processes: %w", err)
 		}
+		comm := make([]byte, 0, len(k.Comm))
+		for _, c := range k.Comm {
+			if c == 0 {
+				break
+			}
+			comm = append(comm, byte(c))
+		}
+		out = append(out, kproc{
+			pid: k.Pid, ppid: k.Ppid, uid: k.Ruid, comm: cleanString(string(comm)),
+			stat: int64(k.Stat), flag: int64(k.Flag), tdflags: int64(k.Tdflags),
+			startMS: int64(k.Start.Sec)*1000 + int64(k.Start.Usec)/1000,
+			rss:     uint64(max(int64(k.Rssize), 0)) * uint64(page),
+		})
+	}
+	return out, nil
+}
+
+// exePath returns a process's executable from kern.proc.pathname, or "".
+func exePath(pid int32) string {
+	b, err := unix.SysctlRaw("kern.proc.pathname", int(pid))
+	if err != nil || len(b) > exeMaxLen {
+		return ""
+	}
+	return string(bytes.TrimRight(b, "\x00"))
+}
+
+func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) {
+	procs, err := listProcs()
+	if err != nil {
+		return nil, err
+	}
+	now := h.now()
+	ps := &ProcessStats{HighFD: []HighFD{}}
+	diskWait := map[string]bool{}
+	for _, k := range procs {
 		ps.Total++
-		if len(st) > 0 && st[0] == process.Zombie {
+		if k.zombie() {
 			ps.Zombies++
 			continue
 		}
-		n, ok := openFiles(p.Pid)
+		if !k.kernel() {
+			// Kernel threads idle in uninterruptible sleep ("DL" in ps) by design.
+			if k.diskWait() {
+				diskWait[k.key()] = true
+			}
+			if time.Duration(k.ageS(now))*time.Second >= longRunningAge {
+				ps.LongRunning++
+			}
+			if k.rss >= highMemFloor {
+				hm := HighMem{Comm: k.comm, RSSMB: rssMB(k.rss)}
+				if exe := exePath(k.pid); exe != "" {
+					hm.Exe = cleanString(aliasHome(exe, env.Salt))
+				}
+				if len(env.Salt) > 0 {
+					hm.User = HashUser(env.Salt, uidName(k.uid))
+				}
+				ps.HighMem = append(ps.HighMem, hm)
+			}
+		}
+		n, ok := openFiles(k.pid)
 		if !ok || n < highFDFloor {
 			continue
 		}
-		name, _ := p.NameWithContext(ctx)
-		ps.HighFD = append(ps.HighFD, HighFD{Name: cleanString(name), FDs: n})
+		ps.HighFD = append(ps.HighFD, HighFD{Name: k.comm, FDs: n})
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
+	ps.HighMem = finishHighMem(ps.HighMem)
+	ps.Stuck = h.countStuck(diskWait)
 	return ps, nil
+}
+
+// processTree applies the pattern table to every user-space process.
+func (h *procHost) processTree(_ context.Context, env Env) (*ProcessTreeStats, error) {
+	procs, err := listProcs()
+	if err != nil {
+		return nil, err
+	}
+	now := h.now()
+	nodes := make(map[int32]procNode, len(procs))
+	uids := make(map[int32]uint32, len(procs))
+	for _, k := range procs {
+		if k.zombie() || k.kernel() || k.pid <= 0 {
+			continue
+		}
+		nodes[k.pid] = procNode{PID: k.pid, PPID: k.ppid, Comm: k.comm, Exe: exePath(k.pid),
+			Start: k.startMS, AgeS: k.ageS(now)}
+		uids[k.pid] = k.uid
+	}
+	user := func(n procNode) string { return uidName(uids[n.PID]) }
+	hash := func(n procNode) string { return fileSHA256Max(n.Exe, maxExeHash) }
+	return classify(nodes, env, user, hash, false), nil
 }
 
 // openFiles counts a process's open file descriptors from kern.proc.filedesc,

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/agentregistry"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
 )
 
 // TestHostDownState_LiveWebsocketIsNeverDown is the core regression guard for
@@ -305,5 +306,20 @@ func TestResolvesHostDown_SilentHostAfterRestartStaysDown(t *testing.T) {
 		if got := hostDownSince([]byte(raw), created); !got.Equal(created) {
 			t.Fatalf("%s: want created_at fallback, got %v", raw, got)
 		}
+	}
+}
+
+// A host_recovered that clears a host_down alert is a resolution; the one sent
+// on connect with no alert open must not reach host_down routes as a clear.
+func TestHostRecoveredMetaResolution(t *testing.T) {
+	if firing, ok := notifications.ResolutionOfEvent("host_recovered", recoveredMeta("h1", "web-01", "critical")); !ok || firing != "host_down" {
+		t.Fatalf("clearing host_recovered: %q %v", firing, ok)
+	}
+	meta := standaloneRecoveredMeta("h1", "web-01")
+	if _, ok := notifications.ResolutionOfEvent("host_recovered", meta); ok {
+		t.Fatal("standalone host_recovered treated as a host_down resolution")
+	}
+	if _, ok := meta["resolves"]; ok {
+		t.Fatalf("standalone meta carries resolves: %v", meta)
 	}
 }

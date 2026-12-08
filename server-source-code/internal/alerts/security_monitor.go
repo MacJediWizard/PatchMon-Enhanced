@@ -98,10 +98,28 @@ var securityChecks = []securityCheck{
 			return fmt.Sprintf("Config file changed on %s", host),
 				fmt.Sprintf("%s changed on %s outside a package update.", ev.str("path"), host)
 		}),
+	eventCheckWithSeverity("suspicious_process", "critical", "Suspicious program", "The program stopped running and a day passed",
+		suspiciousProcessText),
 	eventCheck("privesc_anomaly", "warning", "Unusual sudo or su use", "sudo and su use is back to normal",
 		func(host string, ev evidence) (string, string) {
 			return fmt.Sprintf("Unusual sudo or su use on %s", host),
 				fmt.Sprintf("sudo, su or pkexec ran %s times on %s in one report; it usually runs about %s times.", ev.num("count"), host, ev.num("baseline"))
+		}),
+	eventCheck("config_world_writable", "warning", "Config file anyone can change", "The file is no longer writable by everyone",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Config file anyone can change on %s", host),
+				fmt.Sprintf("%s on %s has mode %s, so any user or program on the host can change it. Remove write access for others (chmod o-w).", ev.str("path"), host, ev.str("mode"))
+		}),
+	eventCheck("attacker_contact", "critical", "Connection to an attacking address", "The connection to that address ended",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("%s connected to an attacking address", host),
+				fmt.Sprintf("%s on %s has a connection open to %s port %s. That address has tried to log in to your hosts and failed, so this host may be under its control.",
+					connectionProgram(ev), host, ev.str("ip"), ev.num("port"))
+		}),
+	eventCheck("new_outbound", "warning", "New outbound connection", "The program stopped connecting there",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("New outbound connection from %s", host),
+				fmt.Sprintf("%s on %s connected to %s port %s, a port it has not used before.", connectionProgram(ev), host, ev.str("ip"), ev.num("port"))
 		}),
 	{
 		alertType: "security_risk_high", resolvedType: "security_risk_high_resolved",
@@ -150,8 +168,20 @@ func SecurityAlertTypes() []string {
 	return out
 }
 
-// eventCheck builds a check that raises one alert per open watchdog event.
+// eventCheck builds a check that raises one alert per open watchdog event,
+// at the alert type's configured severity.
 func eventCheck(eventType, severity, label, resolvedReason string, text func(host string, ev evidence) (string, string)) securityCheck {
+	return newEventCheck(eventType, severity, label, resolvedReason, false, text)
+}
+
+// eventCheckWithSeverity is eventCheck for event types whose events carry
+// their own severity (a web shell is critical, a cron download a warning):
+// each alert takes its event's severity instead of the configured one.
+func eventCheckWithSeverity(eventType, severity, label, resolvedReason string, text func(host string, ev evidence) (string, string)) securityCheck {
+	return newEventCheck(eventType, severity, label, resolvedReason, true, text)
+}
+
+func newEventCheck(eventType, severity, label, resolvedReason string, perEvent bool, text func(host string, ev evidence) (string, string)) securityCheck {
 	return securityCheck{
 		alertType:       "security_" + eventType,
 		resolvedType:    "security_" + eventType + "_resolved",
@@ -171,8 +201,12 @@ func eventCheck(eventType, severity, label, resolvedReason string, text func(hos
 				if e.Count > 1 {
 					msg += fmt.Sprintf(" Seen in %d reports since %s.", e.Count, e.FirstSeen.Time.UTC().Format(time.RFC3339))
 				}
+				sev := ""
+				if perEvent {
+					sev = eventAlertSeverity(e.Severity)
+				}
 				out = append(out, securityCondition{
-					ref: e.ConditionKey, hostID: e.HostID, hostName: host, title: title, message: msg,
+					ref: e.ConditionKey, hostID: e.HostID, hostName: host, severity: sev, title: title, message: msg,
 					meta: map[string]interface{}{
 						"event_id": e.ID, "event_type": e.Type, "evidence": map[string]interface{}(ev),
 						"first_seen": e.FirstSeen.Time.UTC().Format(time.RFC3339), "count": e.Count,
@@ -182,6 +216,73 @@ func eventCheck(eventType, severity, label, resolvedReason string, text func(hos
 			return out
 		},
 	}
+}
+
+// eventAlertSeverity maps a watchdog event severity to an alert severity;
+// empty for anything unknown, so the configured severity is used.
+func eventAlertSeverity(sev string) string {
+	switch sev {
+	case "critical", "error", "warning":
+		return sev
+	case "info", "informational":
+		return "informational"
+	}
+	return ""
+}
+
+// suspiciousProcessPatterns names each process_tree pattern in plain words.
+var suspiciousProcessPatterns = map[string]string{
+	"web_shell":        "Web server started a shell",
+	"db_shell":         "Database started a shell",
+	"cron_downloader":  "Scheduled job downloading",
+	"miner_name":       "Known crypto-miner",
+	"running_from_tmp": "Running from a temp folder",
+	"deleted_exe":      "Running a deleted program",
+	"shell_surge":      "Unusual number of shells",
+}
+
+func suspiciousProcessText(host string, ev evidence) (string, string) {
+	title := fmt.Sprintf("Suspicious program on %s", host)
+	pattern, _ := ev["pattern"].(string)
+	label, ok := suspiciousProcessPatterns[pattern]
+	if !ok {
+		label = "Suspicious program"
+	}
+	if pattern == "shell_surge" {
+		return title, fmt.Sprintf("%s shells are running on %s; it usually runs about %s (%s).", ev.num("count"), host, ev.num("baseline"), label)
+	}
+	name := ev.str("comm")
+	if exe, ok := ev["exe"].(string); ok && exe != "" {
+		name = exe
+	}
+	var parents []string
+	if chain, ok := ev["chain"].([]interface{}); ok && len(chain) > 1 {
+		for _, c := range chain[1:] {
+			if s, ok := c.(string); ok && s != "" {
+				parents = append(parents, s)
+			}
+		}
+	}
+	msg := fmt.Sprintf("%s is running on %s (%s).", name, host, label)
+	if len(parents) > 0 {
+		msg = fmt.Sprintf("%s was started by %s on %s (%s).", name, strings.Join(parents, " <- "), host, label)
+	}
+	if sha, ok := ev["sha256"].(string); ok && sha != "" {
+		msg += " sha256 " + sha + "."
+	}
+	return title, msg
+}
+
+// connectionProgram names the program behind a connection: its path when
+// known, else its name, else a placeholder.
+func connectionProgram(ev evidence) string {
+	if exe, ok := ev["exe"].(string); ok && exe != "" {
+		return exe
+	}
+	if comm, ok := ev["comm"].(string); ok && comm != "" {
+		return comm
+	}
+	return "A program"
 }
 
 // riskSeverity maps a risk score to an alert severity. While the alert is
@@ -670,15 +771,18 @@ func evaluateConditions(ctx context.Context, d *database.DB, tenantHost string, 
 			"system_action":   true,
 		})
 		if emit != nil {
-			emit.EmitEvent(ctx, d, tenantHost, notifications.Event{
+			// The alert row is already resolved; a lost clear is only logged.
+			if !emit.EmitEventChecked(ctx, d, tenantHost, notifications.Event{
 				Type:          chk.resolvedType,
 				Severity:      ResolveSeverity(ctx, d, chk.resolvedType, "informational"),
 				Title:         fmt.Sprintf("%s cleared on %s", chk.label, a.hostName),
 				Message:       fmt.Sprintf("%s on %s has cleared: %s.", chk.label, a.hostName, chk.resolvedReason),
 				ReferenceType: chk.referenceType,
 				ReferenceID:   ref,
-				Metadata:      a.resolvedMeta(ref),
-			})
+				Metadata:      a.resolvedMeta(ref, chk.alertType),
+			}) {
+				slog.Warn("security monitor: resolution notification not sent", "alert_type", chk.resolvedType, "resolves", chk.alertType, "ref", ref)
+			}
 		}
 	}
 	emit.ForgetConditions(ctx, tenantHost, chk.alertType, undelivered)
@@ -692,13 +796,19 @@ type activeSecurityAlert struct {
 	hostIDs  []string // an alert about several hosts
 	hostName string
 	silenced bool
+	severity string                 // the alert's own severity
 	meta     map[string]interface{} // the alert's metadata, for checks that keep state in it
 }
 
 // resolvedMeta is the metadata for the event that says an alert cleared, with
-// the same hosts as the alert so routes filtered by host still match.
-func (a activeSecurityAlert) resolvedMeta(ref string) map[string]interface{} {
-	meta := map[string]interface{}{"host_name": a.hostName, "condition_key": ref}
+// the same hosts as the alert so routes filtered by host still match. It names
+// the alert type it clears and that alert's severity, so a route's severity
+// floor delivers the clear wherever it delivered the alert.
+func (a activeSecurityAlert) resolvedMeta(ref, alertType string) map[string]interface{} {
+	meta := map[string]interface{}{"host_name": a.hostName, "condition_key": ref, "resolves": alertType}
+	if a.severity != "" {
+		meta["alert_severity"] = a.severity
+	}
 	if a.hostID != "" {
 		meta["host_id"] = a.hostID
 	} else if len(a.hostIDs) > 0 {
@@ -726,7 +836,7 @@ func activeAlertsByCondition(ctx context.Context, d *database.DB, alertType stri
 		}
 		var raw map[string]interface{}
 		_ = json.Unmarshal(a.Metadata, &raw)
-		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostIDs: meta.HostIDs, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action), meta: raw}
+		m[meta.ConditionKey] = activeSecurityAlert{id: a.ID, hostID: meta.HostID, hostIDs: meta.HostIDs, hostName: meta.HostName, silenced: store.IsSilencedState(a.Action), severity: a.Severity, meta: raw}
 	}
 	return m, nil
 }

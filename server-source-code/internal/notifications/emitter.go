@@ -107,7 +107,7 @@ func (e *Emitter) emit(ctx context.Context, d *database.DB, tenantHost string, e
 		}
 	}
 
-	routes, err := d.Queries.ListNotificationRoutesForEvent(ctx, ev.Type)
+	routes, err := listRoutes(ctx, d.Queries, ev.Type, ev.Metadata)
 	if err != nil {
 		if e.log != nil {
 			e.log.Debug("notifications: list routes failed", "error", err)
@@ -157,7 +157,7 @@ func (e *Emitter) emit(ctx context.Context, d *database.DB, tenantHost string, e
 	}
 
 	delivered := true
-	evSev := SeverityRank(ev.Severity)
+	evSev := eventSeverityRank(ev)
 	for _, row := range routes {
 		if !row.DestinationEnabled {
 			continue
@@ -255,6 +255,48 @@ func (e *Emitter) emit(ctx context.Context, d *database.DB, tenantHost string, e
 		}
 	}
 	return delivered
+}
+
+// routeLister is the part of db.Queries that listRoutes needs.
+type routeLister interface {
+	ListNotificationRoutesForEvent(ctx context.Context, eventType string) ([]db.ListNotificationRoutesForEventRow, error)
+	ListNotificationRoutesForResolution(ctx context.Context, arg db.ListNotificationRoutesForResolutionParams) ([]db.ListNotificationRoutesForResolutionRow, error)
+}
+
+// listRoutes returns the enabled routes for an event. A resolution event also
+// reaches the routes that cover the type it clears (unless a route opts out
+// with match_rules.include_resolved = false); Internal Alerts destinations
+// only get it when they list the resolution type itself.
+func listRoutes(ctx context.Context, q routeLister, eventType string, meta map[string]interface{}) ([]db.ListNotificationRoutesForEventRow, error) {
+	firing, ok := ResolutionOfEvent(eventType, meta)
+	if !ok {
+		return q.ListNotificationRoutesForEvent(ctx, eventType)
+	}
+	rows, err := q.ListNotificationRoutesForResolution(ctx, db.ListNotificationRoutesForResolutionParams{
+		ResolvedType: eventType,
+		FiringType:   firing,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]db.ListNotificationRoutesForEventRow, len(rows))
+	for i, r := range rows {
+		out[i] = db.ListNotificationRoutesForEventRow(r)
+	}
+	return out, nil
+}
+
+// eventSeverityRank is the rank routes' min_severity is compared against. A
+// resolution is ranked at least as high as the alert it clears (metadata
+// alert_severity), so a route that received the alert also receives its clear.
+func eventSeverityRank(ev Event) int {
+	rank := SeverityRank(ev.Severity)
+	if _, ok := ResolutionOfEvent(ev.Type, ev.Metadata); ok {
+		if orig := metadataString(ev.Metadata, "alert_severity"); orig != "" {
+			rank = max(rank, SeverityRank(orig))
+		}
+	}
+	return rank
 }
 
 // EnqueueToDestination sends one delivery to a destination without a notification route (e.g. UI test).
@@ -523,6 +565,35 @@ func cancelTarget(eventType string) (string, bool) {
 	defer cancelPairsMu.RUnlock()
 	t, ok := cancelPairs[eventType]
 	return t, ok
+}
+
+// notResolutions lists cancel pairs that are a state change rather than the
+// clearing of an alert, so they are not delivered as a resolution.
+var notResolutions = map[string]bool{"container_started": true}
+
+// ResolutionOf returns the firing event type that eventType reports the
+// clearing of, such as host_down for host_recovered or security_brute_force
+// for security_brute_force_resolved. It reads the pairs registered with
+// RegisterCancelPair.
+func ResolutionOf(eventType string) (string, bool) {
+	if notResolutions[eventType] {
+		return "", false
+	}
+	return cancelTarget(eventType)
+}
+
+// MetaStandalone marks an event of a resolution type that clears no alert,
+// such as host_recovered on a connect with no host_down open. It goes only to
+// routes that list its own type and is not delivered as a resolution.
+const MetaStandalone = "standalone"
+
+// ResolutionOfEvent is ResolutionOf for one event: an event marked
+// MetaStandalone is not a resolution.
+func ResolutionOfEvent(eventType string, meta map[string]interface{}) (string, bool) {
+	if standalone, _ := meta[MetaStandalone].(bool); standalone {
+		return "", false
+	}
+	return ResolutionOf(eventType)
 }
 
 const pendingGrace = 24 * time.Hour

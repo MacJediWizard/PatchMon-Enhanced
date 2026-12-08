@@ -22,6 +22,7 @@ import { AUDIT_RULES, AUDIT_RULES_PATH } from "./auditRules";
 import { HostHealthCard } from "./HostHealthCard";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
+	AGENT_UPDATE_REASON,
 	CHECK_STATUS,
 	COLLECTORS,
 	describeEvent,
@@ -32,7 +33,7 @@ import {
 	POSTURES,
 	TONE_CLASSES,
 } from "./securityLabels";
-import { Badge, Card } from "./ui";
+import { Badge, Card, ProcessChain } from "./ui";
 
 const AUDIT_COLLECTORS = ["privesc", "file_access", "tmp_exec"];
 
@@ -73,7 +74,15 @@ function checkStatus(settings, latest, name) {
 			reason: "Starts with the agent's next security report.",
 		};
 	}
-	const s = CHECK_STATUS[check.status] ?? {
+	// An agent older than the server reports new checks as unsupported with
+	// a reason asking for an update; that is fixable, so say so.
+	const needsUpdate =
+		check.status === "unsupported" &&
+		typeof check.reason === "string" &&
+		check.reason.includes(AGENT_UPDATE_REASON);
+	const s = (needsUpdate
+		? CHECK_STATUS.agent_update
+		: CHECK_STATUS[check.status]) ?? {
 		label: check.status,
 		tone: "muted",
 	};
@@ -335,6 +344,9 @@ function EventRow({ event, canManage, busy, onAccept, onResolve }) {
 				<p className="mt-1 break-all text-sm text-secondary-700 dark:text-secondary-200">
 					{describeEvent(event.type, event.evidence)}
 				</p>
+				{event.type === "suspicious_process" && (
+					<ProcessChain evidence={event.evidence} />
+				)}
 				<p className="mt-1 text-xs text-secondary-500 dark:text-secondary-400">
 					First seen {formatRelativeTime(event.first_seen)}
 					{event.count > 1 &&
@@ -561,6 +573,177 @@ function BaselineCard({ keys, canManage, busy, onChange }) {
 	);
 }
 
+const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+// ActivityCard shows what the latest report saw in running programs and
+// network connections. Both parts are optional: older agents and servers send
+// neither, and the card then stays hidden.
+export function ActivityCard({ latest }) {
+	const procs =
+		latest?.processes && typeof latest.processes === "object"
+			? latest.processes
+			: null;
+	const conns =
+		latest?.connections && typeof latest.connections === "object"
+			? latest.connections
+			: null;
+	if (!procs && !conns) return null;
+
+	const highMem = Array.isArray(procs?.high_mem) ? procs.high_mem : [];
+	const peers = Array.isArray(conns?.peers) ? conns.peers : [];
+	const counts = procs
+		? [
+				[
+					"Stuck",
+					num(procs.stuck),
+					"Waiting on the disk or network for over a minute",
+				],
+				[
+					"Zombies",
+					num(procs.zombies),
+					"Finished but not cleaned up by their parent",
+				],
+				[
+					"Running over 30 days",
+					num(procs.long_running),
+					"Long-running programs",
+				],
+				["Using over 1 GB", highMem.length, "Programs using a lot of memory"],
+			].filter(([, v]) => v !== null)
+		: [];
+
+	return (
+		<Card title="Programs and connections">
+			{counts.length > 0 && (
+				<dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+					{counts.map(([label, value, help]) => (
+						<div
+							key={label}
+							title={help}
+							className="rounded border border-secondary-200 p-2 dark:border-secondary-600"
+						>
+							<dt className="text-xs text-secondary-500 dark:text-secondary-400">
+								{label}
+							</dt>
+							<dd
+								className={`text-lg font-semibold ${
+									label === "Stuck" && value > 0
+										? "text-warning-700 dark:text-warning-300"
+										: "text-secondary-900 dark:text-white"
+								}`}
+							>
+								{value}
+							</dd>
+						</div>
+					))}
+				</dl>
+			)}
+
+			{highMem.length > 0 && (
+				<div className="mt-4">
+					<h4 className="text-sm font-medium text-secondary-900 dark:text-white">
+						Using a lot of memory
+					</h4>
+					<div className="mt-2 overflow-x-auto">
+						<table className="min-w-full text-sm">
+							<thead>
+								<tr className="text-left text-xs text-secondary-500 dark:text-secondary-400">
+									<th className="py-1 pr-4 font-medium">Program</th>
+									<th className="py-1 pr-4 font-medium">Memory</th>
+									<th className="py-1 font-medium">User code</th>
+								</tr>
+							</thead>
+							<tbody className="divide-y divide-secondary-100 dark:divide-secondary-700">
+								{highMem.map((p, i) => (
+									<tr
+										// biome-ignore lint/suspicious/noArrayIndexKey: rows have no id
+										key={i}
+										className="text-secondary-700 dark:text-secondary-200"
+									>
+										<td className="py-1 pr-4">
+											<span className="font-mono">{p.comm ?? "?"}</span>
+											{p.exe && p.exe !== p.comm && (
+												<span className="ml-2 break-all text-xs text-secondary-500">
+													{p.exe}
+												</span>
+											)}
+										</td>
+										<td className="py-1 pr-4 whitespace-nowrap">
+											{num(p.rss_mb) !== null
+												? `${Math.round(p.rss_mb).toLocaleString()} MB`
+												: "?"}
+										</td>
+										<td className="py-1 font-mono text-xs">{p.user ?? ""}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			)}
+
+			{conns && (
+				<div className={counts.length > 0 || highMem.length > 0 ? "mt-4" : ""}>
+					<h4 className="text-sm font-medium text-secondary-900 dark:text-white">
+						Outbound connections
+						{num(conns.total) !== null && (
+							<span className="ml-2 font-normal text-secondary-500">
+								{conns.total} open
+							</span>
+						)}
+					</h4>
+					{peers.length === 0 ? (
+						<p className="mt-1 text-sm text-secondary-500 dark:text-secondary-400">
+							No outbound connections in the last report.
+						</p>
+					) : (
+						<div className="mt-2 overflow-x-auto">
+							<table className="min-w-full text-sm">
+								<thead>
+									<tr className="text-left text-xs text-secondary-500 dark:text-secondary-400">
+										<th className="py-1 pr-4 font-medium">Program</th>
+										<th className="py-1 pr-4 font-medium">Remote address</th>
+										<th className="py-1 pr-4 font-medium">Protocol</th>
+										<th className="py-1 font-medium">Count</th>
+									</tr>
+								</thead>
+								<tbody className="divide-y divide-secondary-100 dark:divide-secondary-700">
+									{peers.map((c, i) => (
+										<tr
+											// biome-ignore lint/suspicious/noArrayIndexKey: rows have no id
+											key={i}
+											className="text-secondary-700 dark:text-secondary-200"
+										>
+											<td className="py-1 pr-4 font-mono">
+												{c.comm || "unknown"}
+											</td>
+											<td className="py-1 pr-4 break-all font-mono">
+												{String(c.raddr ?? "").includes(":")
+													? `[${c.raddr}]`
+													: (c.raddr ?? "?")}
+												{c.rport !== undefined && c.rport !== null
+													? `:${c.rport}`
+													: ""}
+											</td>
+											<td className="py-1 pr-4 uppercase">{c.proto ?? ""}</td>
+											<td className="py-1">{c.count ?? 1}</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
+					)}
+					{conns.truncated && (
+						<p className="mt-2 text-xs text-secondary-500 dark:text-secondary-400">
+							Only the busiest connections are shown; the host had more.
+						</p>
+					)}
+				</div>
+			)}
+		</Card>
+	);
+}
+
 function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 	const toast = useToast();
 	const { settings, latest } = overview;
@@ -609,11 +792,21 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 		>
 			<p className="text-sm text-secondary-600 dark:text-secondary-300">
 				"Admin command use", "Sensitive file changes" and "Programs run from
-				temp folders" read the Linux audit log. They need auditd and these
-				rules, saved as <code className="font-mono">{AUDIT_RULES_PATH}</code>.
-				Install them with one click (the agent uses its own built-in copy, never
-				one sent by the server), or copy them and install by hand with{" "}
-				<code className="font-mono">sudo augenrules --load</code>. Linux only.
+				temp folders" read the system audit log. On Linux they need auditd and
+				these rules, saved as{" "}
+				<code className="font-mono">{AUDIT_RULES_PATH}</code>. Install them with
+				one click (the agent uses its own built-in copy, never one sent by the
+				server), or copy them and install by hand with{" "}
+				<code className="font-mono">sudo augenrules --load</code>.
+			</p>
+			<p className="mt-2 text-sm text-secondary-600 dark:text-secondary-300">
+				On FreeBSD they read the BSM audit trail instead. Turn on auditd (
+				<code className="font-mono">sysrc auditd_enable=YES</code> and{" "}
+				<code className="font-mono">service auditd start</code>) and make sure
+				the <code className="font-mono">flags</code> line in{" "}
+				<code className="font-mono">/etc/security/audit_control</code> includes{" "}
+				<code className="font-mono">lo,ex,fw,fm</code>. One-click install is
+				Linux only. Other systems do not have these checks.
 			</p>
 			{reasons.length > 0 && (
 				<div className="mt-3 flex items-start gap-2 text-sm text-warning-800 dark:text-warning-200">
@@ -788,6 +981,7 @@ export default function SecurityTab({ hostId, canManage }) {
 						onAccept={(id) => acceptMutation.mutate(id)}
 						onResolve={(id) => resolveMutation.mutate(id)}
 					/>
+					<ActivityCard latest={overview.latest} />
 					<HostAiHistory hostId={hostId} />
 					<BaselineCard
 						keys={overview.baseline_keys ?? []}

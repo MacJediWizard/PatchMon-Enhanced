@@ -35,6 +35,7 @@ import {
 	YAxis,
 } from "recharts";
 import ComplianceSettings from "../components/compliance/ComplianceSettings";
+import FrameworksTab from "../components/compliance/FrameworksTab";
 import ScanHistoryTab from "../components/compliance/ScanHistoryTab";
 import ScanResultsTab from "../components/compliance/ScanResultsTab";
 import {
@@ -118,6 +119,7 @@ const COMPLIANCE_TABS = [
 	{ id: "overview", label: "Overview", icon: BarChart3 },
 	{ id: "hosts", label: "Hosts", icon: Users },
 	{ id: "scan-results", label: "Scan Results", icon: ListChecks },
+	{ id: "frameworks", label: "Frameworks", icon: ShieldCheck },
 	{ id: "history", label: "History", icon: History },
 	{ id: "settings", label: "Settings", icon: Settings },
 ];
@@ -2095,6 +2097,9 @@ const Compliance = () => {
 					initialFilters={scanResultsFilters}
 				/>
 			)}
+
+			{/* ==================== FRAMEWORKS TAB ==================== */}
+			{activeTab === "frameworks" && <FrameworksTab />}
 
 			{/* ==================== HISTORY TAB ==================== */}
 			{activeTab === "history" && (

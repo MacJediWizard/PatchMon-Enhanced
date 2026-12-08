@@ -627,3 +627,178 @@ func TestSendHeldAlert_SkipsWhenTypeDisabled(t *testing.T) {
 		t.Fatal("a held alert whose type was turned off must not be sent")
 	}
 }
+
+func TestEventAlertSeverity(t *testing.T) {
+	for in, want := range map[string]string{
+		"critical": "critical", "error": "error", "warning": "warning",
+		"info": "informational", "informational": "informational", "": "", "bogus": "",
+	} {
+		if got := eventAlertSeverity(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSuspiciousProcessText(t *testing.T) {
+	cases := []struct {
+		name, evidence, want string
+	}{
+		{"started by a parent chain", `{"pattern":"web_shell","comm":"sh","exe":"/usr/bin/dash","chain":["sh","php-fpm8.2","nginx"]}`,
+			"/usr/bin/dash was started by php-fpm8.2 <- nginx on web1 (Web server started a shell)."},
+		{"no parents", `{"pattern":"miner_name","comm":"xmrig","chain":["xmrig"],"sha256":"abc"}`,
+			"xmrig is running on web1 (Known crypto-miner). sha256 abc."},
+		{"shell surge", `{"pattern":"shell_surge","count":12,"baseline":1.5}`,
+			"12 shells are running on web1; it usually runs about 1.5 (Unusual number of shells)."},
+		{"unknown pattern", `{"pattern":"new_thing","comm":"x"}`,
+			"x is running on web1 (Suspicious program)."},
+	}
+	for _, c := range cases {
+		title, msg := suspiciousProcessText("web1", parseEvidence([]byte(c.evidence)))
+		if title != "Suspicious program on web1" || msg != c.want {
+			t.Errorf("%s: %q / %q", c.name, title, msg)
+		}
+	}
+}
+
+func TestResolvedMeta(t *testing.T) {
+	a := activeSecurityAlert{hostID: "h1", hostName: "web1", severity: "critical"}
+	m := a.resolvedMeta("ref1", "security_suspicious_process")
+	if m["resolves"] != "security_suspicious_process" || m["alert_severity"] != "critical" ||
+		m["host_id"] != "h1" || m["condition_key"] != "ref1" || m["host_name"] != "web1" {
+		t.Fatalf("meta %v", m)
+	}
+	fleet := activeSecurityAlert{hostIDs: []string{"a", "b"}, hostName: "a, b"}.resolvedMeta("ref2", "security_incident")
+	if _, ok := fleet["alert_severity"]; ok || fleet["resolves"] != "security_incident" || len(fleet["host_ids"].([]string)) != 2 {
+		t.Fatalf("an unknown severity must be left out: %v", fleet)
+	}
+}
+
+func TestSuspiciousProcessCheckRegistered(t *testing.T) {
+	if !slices.Contains(SecurityAlertTypes(), "security_suspicious_process") {
+		t.Fatal("security_suspicious_process is not a security alert type")
+	}
+	for _, chk := range securityChecks {
+		if chk.alertType == "security_suspicious_process" &&
+			(chk.resolvedType != "security_suspicious_process_resolved" || chk.eventType != "suspicious_process" || chk.defaultSeverity != "critical") {
+			t.Fatalf("check %+v", chk)
+		}
+	}
+}
+
+func TestSecurityMonitor_SuspiciousProcessSeverityAndResolve(t *testing.T) {
+	e := newMonitorEnv(t)
+	web := "proc:" + e.host + ":web_shell:sh>php-fpm"
+	cron := "proc:" + e.host + ":cron_downloader:curl>sh>cron"
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence) VALUES
+		('evw', $1, 'suspicious_process', 'critical', $2, '{"pattern":"web_shell","comm":"sh","chain":["sh","php-fpm","nginx"]}'),
+		('evc', $1, 'suspicious_process', 'warning', $3, '{"pattern":"cron_downloader","comm":"curl","chain":["curl","sh","cron"]}')`,
+		e.host, web, cron)
+
+	got := e.run(0)
+	if len(got) != 2 {
+		t.Fatalf("want two notifications, got %v", eventTypes(got))
+	}
+	sev := map[string]string{}
+	for _, p := range got {
+		if p.EventType != "security_suspicious_process" || p.Title != "Suspicious program on web1" {
+			t.Fatalf("payload %s %q", p.EventType, p.Title)
+		}
+		sev[p.ReferenceID] = p.Severity
+	}
+	if sev[web] != "critical" || sev[cron] != "warning" {
+		t.Fatalf("each alert takes its event's severity: %v", sev)
+	}
+
+	e.sql(`UPDATE host_security_events SET resolved_at = now() WHERE id = 'evc'`)
+	got = e.run(time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_suspicious_process_resolved" || got[0].ReferenceID != cron {
+		t.Fatalf("resolve run: %v", eventTypes(got))
+	}
+	m := got[0].Metadata
+	if m["resolves"] != "security_suspicious_process" || m["alert_severity"] != "warning" || m["host_id"] != e.host {
+		t.Fatalf("resolution metadata %v", m)
+	}
+	if n := e.activeAlerts("security_suspicious_process"); n != 1 {
+		t.Fatalf("active alerts %d, want the web shell only", n)
+	}
+}
+
+func TestGapChecksRegistered(t *testing.T) {
+	want := map[string]string{
+		"config_world_writable": "warning",
+		"attacker_contact":      "critical",
+		"new_outbound":          "warning",
+	}
+	types := SecurityAlertTypes()
+	for ev, sev := range want {
+		found := false
+		for _, chk := range securityChecks {
+			if chk.eventType != ev {
+				continue
+			}
+			found = true
+			if chk.alertType != "security_"+ev || chk.resolvedType != "security_"+ev+"_resolved" || chk.defaultSeverity != sev || chk.label == "" || chk.resolvedReason == "" {
+				t.Errorf("check %+v", chk)
+			}
+		}
+		if !found || !slices.Contains(types, "security_"+ev) {
+			t.Errorf("%s is not registered", ev)
+		}
+	}
+}
+
+func TestConnectionProgram(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"comm":"bash","exe":"/usr/bin/bash"}`: "/usr/bin/bash",
+		`{"comm":"bash"}`:                       "bash",
+		`{}`:                                    "A program",
+	} {
+		if got := connectionProgram(parseEvidence([]byte(in))); got != want {
+			t.Errorf("%s: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSecurityMonitor_GapAlerts(t *testing.T) {
+	e := newMonitorEnv(t)
+	ww := "ww:" + e.host + ":/etc/ssh/sshd_config"
+	atk := "atk:" + e.host + ":203.0.113.66"
+	out := "out:" + e.host + ":nc:4444"
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence) VALUES
+		('evww', $1, 'config_world_writable', 'warning', $2, '{"path":"/etc/ssh/sshd_config","mode":"0646","owner":"root"}'),
+		('evatk', $1, 'attacker_contact', 'critical', $3, '{"ip":"203.0.113.66","port":4444,"proto":"tcp","comm":"bash","exe":"/usr/bin/bash","count":1}'),
+		('evout', $1, 'new_outbound', 'warning', $4, '{"key":"nc:4444","ip":"93.184.216.34","port":4444,"proto":"tcp","comm":"nc","count":1}')`,
+		e.host, ww, atk, out)
+
+	got := e.run(0)
+	byType := map[string]string{}
+	for _, p := range got {
+		byType[p.EventType] = p.Title + " | " + p.Message + " | " + p.Severity
+	}
+	if len(got) != 2 {
+		t.Fatalf("new_outbound is off by default; got %v", eventTypes(got))
+	}
+	if g := byType["security_config_world_writable"]; g != "Config file anyone can change on web1 | /etc/ssh/sshd_config on web1 has mode 0646, so any user or program on the host can change it. Remove write access for others (chmod o-w). | warning" {
+		t.Fatalf("world-writable alert %q", g)
+	}
+	if g := byType["security_attacker_contact"]; g != "web1 connected to an attacking address | /usr/bin/bash on web1 has a connection open to 203.0.113.66 port 4444. That address has tried to log in to your hosts and failed, so this host may be under its control. | critical" {
+		t.Fatalf("attacker contact alert %q", g)
+	}
+
+	e.sql(`UPDATE alert_config SET is_enabled = true WHERE alert_type = 'security_new_outbound'`)
+	got = e.run(time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_new_outbound" || got[0].Title != "New outbound connection from web1" ||
+		got[0].Message != "nc on web1 connected to 93.184.216.34 port 4444, a port it has not used before." {
+		t.Fatalf("new outbound alert %+v", got)
+	}
+
+	e.sql(`UPDATE host_security_events SET resolved_at = now() WHERE id IN ('evww', 'evatk')`)
+	got = e.run(2 * time.Minute)
+	resolved := map[string]string{}
+	for _, p := range got {
+		resolved[p.EventType] = p.ReferenceID
+	}
+	if len(got) != 2 || resolved["security_config_world_writable_resolved"] != ww || resolved["security_attacker_contact_resolved"] != atk {
+		t.Fatalf("resolve run: %v", eventTypes(got))
+	}
+}

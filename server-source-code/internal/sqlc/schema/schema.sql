@@ -836,7 +836,8 @@ CREATE TABLE IF NOT EXISTS host_security_state (
     accepted_hashes JSONB NOT NULL DEFAULT '{}',
     expected_salt_id TEXT,
     last_factors JSONB NOT NULL DEFAULT '[]',
-    updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    latest_detail JSONB
 );
 
 -- Welford (n <= 50) then EWMA running statistics per numeric metric.
@@ -856,7 +857,7 @@ CREATE TABLE IF NOT EXISTS host_security_baselines (
 -- source: learned (auto, only while calibrating), accepted, pinned.
 CREATE TABLE IF NOT EXISTS host_security_baseline_keys (
     host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('listener', 'config', 'process', 'ip', 'user')),
+    kind TEXT NOT NULL CHECK (kind IN ('listener', 'config', 'process', 'ip', 'user', 'outbound')),
     key TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'learned' CHECK (source IN ('learned', 'accepted', 'pinned')),
     first_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

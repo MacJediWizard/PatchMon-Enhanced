@@ -1,5 +1,11 @@
 import api from "./api";
 
+// encodeURIComponent leaves ( ) unescaped; NIST 800-53 control ids such as
+// "AC-2(1)" carry them, and the server PathUnescapes the segment, so escape them
+// too and send the same bytes the Apple apps do.
+const pathSegment = (value) =>
+	encodeURIComponent(value).replace(/\(/g, "%28").replace(/\)/g, "%29");
+
 export const complianceAPI = {
 	// Get all compliance profiles
 	getProfiles: () => api.get("/compliance/profiles"),
@@ -120,4 +126,23 @@ export const complianceAPI = {
 	// Get detailed rule info plus affected hosts
 	getRuleDetail: (ruleId) =>
 		api.get(`/compliance/rules/${ruleId}`).then((res) => res.data),
+
+	// Framework roll-ups (CMMC, NIST, FedRAMP, CIS Docker). params: {host_id}
+	getFrameworks: (params = {}) =>
+		api.get("/compliance/frameworks", { params }).then((res) => res.data),
+
+	// One framework with its families and controls. params: {host_id, status, family}
+	getFramework: (frameworkId, params = {}) =>
+		api
+			.get(`/compliance/frameworks/${pathSegment(frameworkId)}`, { params })
+			.then((res) => res.data),
+
+	// One control with its mapped rules and per-host status. params: {host_id}
+	getFrameworkControl: (frameworkId, controlId, params = {}) =>
+		api
+			.get(
+				`/compliance/frameworks/${pathSegment(frameworkId)}/controls/${pathSegment(controlId)}`,
+				{ params },
+			)
+			.then((res) => res.data),
 };

@@ -1162,6 +1162,15 @@ func (h *NotificationDeliverHandler) sendInternal(ctx context.Context, d *databa
 	if d == nil {
 		return fmt.Errorf("no database available")
 	}
+	// A resolution is recorded as history on the alert it clears; opening an
+	// active alert for it (a "*" route, or one listing a _resolved type) would
+	// leave a bogus open alert for every clear.
+	if firing, ok := notifications.ResolutionOf(p.EventType); ok {
+		if h.log != nil {
+			h.log.Debug("internal alerts: resolution not recorded as a new alert", "event_type", p.EventType, "resolves", firing)
+		}
+		return nil
+	}
 	// Check if alerts are globally enabled.
 	settings, err := d.Queries.GetFirstSettings(ctx)
 	if err != nil {

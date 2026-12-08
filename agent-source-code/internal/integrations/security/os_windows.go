@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/process"
@@ -18,7 +19,6 @@ import (
 )
 
 const (
-	reasonNoAuthWindows  = "reading Windows logon events is not supported yet"
 	reasonNoAuditWindows = "needs Linux auditd; not available on Windows"
 
 	// windowsHandleFloor is the smallest handle count reported. Windows
@@ -28,30 +28,31 @@ const (
 	windowsHandleFloor = 10000
 )
 
-// unsupportedChecks: SSH logins and the audit checks have no Windows source.
+// unsupportedChecks: the audit checks have no Windows source.
 var unsupportedChecks = map[string]string{
-	Auth:       reasonNoAuthWindows,
 	Privesc:    reasonNoAuditWindows,
 	FileAccess: reasonNoAuditWindows,
 	TmpExec:    reasonNoAuditWindows,
 }
 
 // windowsHost collects listeners from the TCP and UDP tables, process
-// handle counts, and the hosts file's hash.
+// handle counts, the hosts file's hash, and logons from the Security log.
 type windowsHost struct {
 	hostsFile string
+	auth      *winAuth
 }
 
-// NewHost returns the collector for this operating system.
-func NewHost(string) Host {
+// NewHost returns the collector for this operating system. stateDir is
+// where the logon reader's position is saved.
+func NewHost(stateDir string) Host {
 	root := os.Getenv("SystemRoot")
 	if root == "" {
 		root = `C:\Windows`
 	}
-	return windowsHost{hostsFile: filepath.Join(root, "System32", "drivers", "etc", "hosts")}
+	return windowsHost{hostsFile: filepath.Join(root, "System32", "drivers", "etc", "hosts"), auth: newWinAuth(stateDir)}
 }
 
-func (w windowsHost) Collect(ctx context.Context, check string, _ Env) Result {
+func (w windowsHost) Collect(ctx context.Context, check string, env Env) Result {
 	if reason, ok := unsupportedChecks[check]; ok {
 		return unsupported(reason)
 	}
@@ -61,6 +62,8 @@ func (w windowsHost) Collect(ctx context.Context, check string, _ Env) Result {
 		err    error
 	)
 	switch check {
+	case Auth:
+		return w.auth.collect(ctx, env)
 	case Listeners:
 		data, err = w.listeners(ctx)
 		hashed = true
@@ -68,7 +71,11 @@ func (w windowsHost) Collect(ctx context.Context, check string, _ Env) Result {
 		data, err = w.configs()
 		hashed = true
 	case Processes:
-		data, err = w.processes(ctx)
+		data, err = w.processes(ctx, env)
+	case ProcessTree:
+		data, err = w.processTree(ctx, env)
+	case Connections:
+		return w.connections(ctx, env)
 	default:
 		return unsupported("not available in this agent version")
 	}
@@ -150,15 +157,45 @@ func (w windowsHost) configs() ([]Config, error) {
 	return []Config{{Path: filepath.ToSlash(w.hostsFile), SHA256: sum}}, nil
 }
 
-func (windowsHost) processes(ctx context.Context) (*ProcessStats, error) {
+// systemPID reports the idle process (0) and the kernel's System process (4).
+func systemPID(pid int32) bool { return pid == 0 || pid == 4 }
+
+// ageS is the seconds since a process started, from its creation time in
+// milliseconds since the epoch.
+func ageS(createMS int64, now time.Time) int64 {
+	if createMS <= 0 {
+		return 0
+	}
+	return max((now.UnixMilli()-createMS)/1000, 0)
+}
+
+func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error) {
 	procs, err := process.ProcessesWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list processes: %w", err)
 	}
+	now := time.Now()
 	ps := &ProcessStats{Total: len(procs), HighFD: []HighFD{}}
 	for _, p := range procs {
-		if p.Pid == 0 || p.Pid == 4 {
-			continue // the idle process and the kernel's System process
+		if systemPID(p.Pid) {
+			continue
+		}
+		if created, err := p.CreateTimeWithContext(ctx); err == nil &&
+			time.Duration(ageS(created, now))*time.Second >= longRunningAge {
+			ps.LongRunning++
+		}
+		if mi, err := p.MemoryInfoWithContext(ctx); err == nil && mi != nil && mi.RSS >= highMemFloor {
+			name, _ := p.NameWithContext(ctx)
+			hm := HighMem{Comm: cleanString(name), RSSMB: rssMB(mi.RSS)}
+			if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" {
+				hm.Exe = cleanString(aliasHome(slashPath(exe, true), env.Salt))
+			}
+			if len(env.Salt) > 0 {
+				if u, err := p.UsernameWithContext(ctx); err == nil && u != "" {
+					hm.User = HashUser(env.Salt, u)
+				}
+			}
+			ps.HighMem = append(ps.HighMem, hm)
 		}
 		n, err := p.NumFDsWithContext(ctx)
 		if err != nil || n < windowsHandleFloor {
@@ -168,5 +205,49 @@ func (windowsHost) processes(ctx context.Context) (*ProcessStats, error) {
 		ps.HighFD = append(ps.HighFD, HighFD{Name: cleanString(name), FDs: int(n)})
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
+	ps.HighMem = finishHighMem(ps.HighMem)
 	return ps, nil
+}
+
+// processTree applies the pattern table to every process. Image names come
+// from the process snapshot; command lines are never read.
+func (windowsHost) processTree(ctx context.Context, env Env) (*ProcessTreeStats, error) {
+	procs, err := process.ProcessesWithContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list processes: %w", err)
+	}
+	now := time.Now()
+	nodes := make(map[int32]procNode, len(procs))
+	byPID := make(map[int32]*process.Process, len(procs))
+	for _, p := range procs {
+		if systemPID(p.Pid) {
+			continue
+		}
+		name, err := p.NameWithContext(ctx)
+		if err != nil {
+			continue // exited
+		}
+		n := procNode{PID: p.Pid, Comm: name}
+		if ppid, err := p.PpidWithContext(ctx); err == nil {
+			n.PPID = ppid
+		}
+		if exe, err := p.ExeWithContext(ctx); err == nil {
+			n.Exe = exe
+		}
+		if created, err := p.CreateTimeWithContext(ctx); err == nil {
+			n.Start = created
+			n.AgeS = ageS(created, now)
+		}
+		nodes[p.Pid] = n
+		byPID[p.Pid] = p
+	}
+	user := func(n procNode) string {
+		u, err := byPID[n.PID].UsernameWithContext(ctx)
+		if err != nil {
+			return ""
+		}
+		return u
+	}
+	hash := func(n procNode) string { return fileSHA256Max(n.Exe, maxExeHash) }
+	return classify(nodes, env, user, hash, true), nil
 }

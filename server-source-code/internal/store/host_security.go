@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -37,25 +39,30 @@ const (
 	maxSecurityHits      = 1000
 	maxSecurityExecs     = 500
 	maxSecurityProcs     = 500
+	maxSecurityHighMem   = 20
+	maxSecurityPeers     = 200
 	maxSecurityString    = 4096
 	maxClockSkew         = 10 * time.Minute
 )
 
 // Collector names. Only these may be enabled or reported.
 const (
-	CollectorAuth       = "auth"
-	CollectorPrivesc    = "privesc"
-	CollectorFileAccess = "file_access"
-	CollectorTmpExec    = "tmp_exec"
-	CollectorListeners  = "listeners"
-	CollectorConfigs    = "configs"
-	CollectorProcesses  = "processes"
+	CollectorAuth        = "auth"
+	CollectorPrivesc     = "privesc"
+	CollectorFileAccess  = "file_access"
+	CollectorTmpExec     = "tmp_exec"
+	CollectorListeners   = "listeners"
+	CollectorConfigs     = "configs"
+	CollectorProcesses   = "processes"
+	CollectorProcessTree = "process_tree"
+	CollectorConnections = "connections"
 )
 
 // SecurityCollectors lists every collector in display order.
 var SecurityCollectors = []string{
 	CollectorAuth, CollectorPrivesc, CollectorFileAccess, CollectorTmpExec,
-	CollectorListeners, CollectorConfigs, CollectorProcesses,
+	CollectorListeners, CollectorConfigs, CollectorProcesses, CollectorProcessTree,
+	CollectorConnections,
 }
 
 // RecommendedSecurityCollectors are the collectors that need nothing extra on
@@ -63,7 +70,17 @@ var SecurityCollectors = []string{
 // need auditd and the PatchMon audit rules; recommending them would turn a
 // host without auditd into a coverage gap.
 var RecommendedSecurityCollectors = []string{
-	CollectorAuth, CollectorListeners, CollectorConfigs, CollectorProcesses,
+	CollectorAuth, CollectorListeners, CollectorConfigs, CollectorProcesses, CollectorProcessTree,
+	CollectorConnections,
+}
+
+// securityLateCollectors are checks added after the first agents shipped. An
+// older agent skips check names it does not know, so a missing result for one
+// of these means the agent is too old, not that the check broke: it shows as
+// unsupported with this reason and adds no coverage gap.
+var securityLateCollectors = map[string]string{
+	CollectorProcessTree: "update the PatchMon agent to use this check",
+	CollectorConnections: "update the PatchMon agent to use this check",
 }
 
 // ErrSecurityDisabled means the host has security monitoring turned off.
@@ -154,6 +171,60 @@ type secProcessData struct {
 		Name string `json:"name"`
 		FDs  int    `json:"fds"`
 	} `json:"high_fd"`
+	// Sent by newer agents; an older agent's report leaves them zero.
+	Stuck       int              `json:"stuck"`
+	LongRunning int              `json:"long_running"`
+	HighMem     []secHighMemProc `json:"high_mem"`
+}
+
+// secHighMemProc is a process using 1 GiB or more of RAM. Exe has home
+// folder names replaced by the agent; User is HashUser output.
+type secHighMemProc struct {
+	Comm  string `json:"comm"`
+	Exe   string `json:"exe"`
+	RSSMB int    `json:"rss_mb"`
+	User  string `json:"user"`
+}
+
+// secConnectionsData is the connections check: established TCP connections
+// grouped by program and remote address. It carries no user names.
+type secConnectionsData struct {
+	Total     int       `json:"total"`
+	Truncated bool      `json:"truncated"`
+	Peers     []secPeer `json:"peers"`
+}
+
+type secPeer struct {
+	Proto string `json:"proto"` // tcp or tcp6
+	RAddr string `json:"raddr"`
+	RPort int    `json:"rport"`
+	LPort int    `json:"lport"`
+	Comm  string `json:"comm"`
+	Exe   string `json:"exe"`
+	Count int    `json:"count"`
+}
+
+// secProcessTreeData is the process_tree check: which program started which.
+// It never carries command lines.
+type secProcessTreeData struct {
+	Scanned   int               `json:"scanned"`
+	Shells    int               `json:"shells"`
+	Truncated bool              `json:"truncated"`
+	Matches   []secProcessMatch `json:"matches"`
+}
+
+type secProcessMatch struct {
+	Pattern  string   `json:"pattern"`
+	Severity string   `json:"severity"`
+	Comm     string   `json:"comm"`
+	Exe      string   `json:"exe"`
+	Chain    []string `json:"chain"`      // child first
+	ChainExe []string `json:"chain_exes"` // same order as Chain
+	User     string   `json:"user"`       // HashUser output
+	PID      int64    `json:"pid"`
+	AgeS     int64    `json:"age_s"`
+	Count    int      `json:"count"`
+	SHA256   string   `json:"sha256"`
 }
 
 // SecurityIngestResult is returned to the agent.
@@ -357,6 +428,408 @@ func normIP(v string) (string, error) {
 	return a.Unmap().String(), nil
 }
 
+// Suspicious-process patterns the agent may report. shell_surge is decided
+// here from the learned shell count, never sent by the agent.
+const (
+	processWebShell       = "web_shell"
+	processDBShell        = "db_shell"
+	processCronDownloader = "cron_downloader"
+	processMinerName      = "miner_name"
+	processRunningFromTmp = "running_from_tmp"
+	processDeletedExe     = "deleted_exe"
+	processShellSurge     = "shell_surge"
+)
+
+var agentProcessPatterns = map[string]bool{
+	processWebShell: true, processDBShell: true, processCronDownloader: true,
+	processMinerName: true, processRunningFromTmp: true, processDeletedExe: true,
+}
+
+const (
+	maxProcessMatches = 500
+	maxProcessChain   = 8
+	maxProcessSigLen  = 4 // chain entries in a parent-child key
+	// maxProcessKey bounds a baseline key so the event condition_key stays
+	// well under the btree row limit of the unique open-event index.
+	maxProcessKey = 512
+)
+
+// Parents that make a shell or downloader suspicious, after processName.
+// Unix and Windows names are merged; a Windows process never has a Unix
+// parent name, so one set serves both.
+var (
+	processWebParents = map[string]bool{
+		"nginx": true, "apache2": true, "httpd": true, "lighttpd": true, "caddy": true,
+		"php-fpm": true, "php-cgi": true, "uwsgi": true, "gunicorn": true, "hhvm": true,
+		"traefik": true, "w3wp": true,
+	}
+	processDBParents = map[string]bool{
+		"mysqld": true, "mariadbd": true, "postgres": true, "postmaster": true, "mongod": true,
+		"redis-server": true, "memcached": true, "clickhouse-server": true, "sqlservr": true,
+	}
+	processCronParents = map[string]bool{
+		"cron": true, "crond": true, "anacron": true, "atd": true, "fcron": true,
+	}
+)
+
+// validateProcessTree checks a process_tree report. A match the server cannot
+// key or show safely rejects the report, like every other check.
+func validateProcessTree(p *secProcessTreeData) error {
+	if len(p.Matches) > maxProcessMatches {
+		return invalidf("process_tree reported %d matches; the limit is %d", len(p.Matches), maxProcessMatches)
+	}
+	if p.Scanned < 0 || p.Shells < 0 {
+		return invalidf("process_tree counts must not be negative")
+	}
+	for i := range p.Matches {
+		m := &p.Matches[i]
+		if !agentProcessPatterns[m.Pattern] {
+			return invalidf("process_tree pattern %q is not known", m.Pattern)
+		}
+		if m.Severity != security.ProcCritical && m.Severity != security.ProcWarning {
+			return invalidf("process_tree severity must be critical or warning")
+		}
+		if len(m.Chain) == 0 || len(m.Chain) > maxProcessChain {
+			return invalidf("process_tree chain must have 1 to %d entries", maxProcessChain)
+		}
+		if len(m.ChainExe) > len(m.Chain) {
+			return invalidf("process_tree chain_exes is longer than chain")
+		}
+		if m.PID < 0 || m.AgeS < 0 || m.Count < 0 {
+			return invalidf("process_tree counts must not be negative")
+		}
+		if err := checkStr("process_tree.comm", m.Comm); err != nil {
+			return err
+		}
+		for _, c := range m.Chain {
+			if c == "" {
+				return invalidf("process_tree chain entries must not be empty")
+			}
+			if err := checkStr("process_tree.chain", c); err != nil {
+				return err
+			}
+		}
+		for _, e := range m.ChainExe {
+			if e == "" {
+				continue
+			}
+			if err := checkPath("process_tree.chain_exes", e); err != nil {
+				return err
+			}
+		}
+		if m.Exe != "" {
+			if err := checkPath("process_tree.exe", m.Exe); err != nil {
+				return err
+			}
+		}
+		if m.SHA256 != "" {
+			if err := checkSHA("process_tree.sha256", m.SHA256); err != nil {
+				return err
+			}
+		}
+		if m.User != "" && !isHashedUser(m.User) {
+			return invalidf("process_tree.user must be a hashed user name")
+		}
+	}
+	return nil
+}
+
+// isHashedUser matches the agent's HashUser output: "user_" + 8 hex.
+func isHashedUser(v string) bool {
+	if len(v) != 13 || !strings.HasPrefix(v, "user_") {
+		return false
+	}
+	for _, c := range v[5:] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// processName folds a process name to what the parent tables list:
+// lowercase, no ".exe", no version or ":" suffix ("php-fpm8.2" -> "php-fpm",
+// "postgres:" -> "postgres", "python3" -> "python").
+func processName(v string) string {
+	v = strings.TrimSuffix(strings.ToLower(v), ".exe")
+	v = strings.TrimRight(v, "0123456789.:")
+	return strings.TrimRight(v, "-_")
+}
+
+// processKey is the baseline key of a match. The server builds it from the
+// chain or path so an agent cannot pick keys: "web_shell:sh>php-fpm>nginx"
+// (child first, up to the suspicious parent) or "miner_name:/tmp/xmrig".
+func processKey(m secProcessMatch) string {
+	var sig string
+	switch m.Pattern {
+	case processWebShell, processDBShell, processCronDownloader:
+		parents := processWebParents
+		switch m.Pattern {
+		case processDBShell:
+			parents = processDBParents
+		case processCronDownloader:
+			parents = processCronParents
+		}
+		names := make([]string, len(m.Chain))
+		for i, c := range m.Chain {
+			names[i] = processName(c)
+		}
+		end := min(len(names), maxProcessSigLen)
+		for i := 1; i < len(names); i++ {
+			if parents[names[i]] {
+				end = min(i+1, maxProcessSigLen)
+				break
+			}
+		}
+		sig = strings.Join(names[:end], ">")
+	default:
+		sig = m.Exe
+		if sig == "" {
+			sig = m.Comm
+		}
+	}
+	return boundProcessKey(m.Pattern + ":" + sig)
+}
+
+// boundProcessKey keeps a key under maxProcessKey bytes, ending a long one
+// with a digest of the whole key so two long keys stay distinct.
+func boundProcessKey(k string) string {
+	if len(k) <= maxProcessKey {
+		return k
+	}
+	sum := sha256.Sum256([]byte(k))
+	cut := maxProcessKey - 17
+	for cut > 0 && !utf8.RuneStart(k[cut]) {
+		cut--
+	}
+	return k[:cut] + "#" + hex.EncodeToString(sum[:8])
+}
+
+// processEvidence is what the event, alert and UI show. No command lines.
+func processEvidence(m secProcessMatch, key string) map[string]any {
+	ev := map[string]any{
+		"pattern": m.Pattern, "key": key, "comm": m.Comm, "chain": m.Chain,
+		"pid": m.PID, "count": max(m.Count, 1),
+	}
+	if m.Exe != "" {
+		ev["exe"] = m.Exe
+	}
+	if m.User != "" {
+		ev["user"] = m.User
+	}
+	if m.SHA256 != "" {
+		ev["sha256"] = m.SHA256
+	}
+	return ev
+}
+
+// validateProcesses checks the processes check fields added for stuck and
+// large processes.
+func validateProcesses(p *secProcessData) error {
+	if p.Stuck < 0 || p.LongRunning < 0 {
+		return invalidf("collector processes: counts must not be negative")
+	}
+	if len(p.HighMem) > maxSecurityHighMem {
+		return invalidf("collector processes: too many high_mem entries")
+	}
+	for _, h := range p.HighMem {
+		if h.RSSMB < 0 {
+			return invalidf("collector processes: high_mem rss_mb must not be negative")
+		}
+		if err := checkStr("high_mem comm", h.Comm); err != nil {
+			return err
+		}
+		if h.Exe != "" {
+			if err := checkPath("high_mem exe", h.Exe); err != nil {
+				return err
+			}
+		}
+		if h.User != "" && !isHashedUser(h.User) {
+			return invalidf("high_mem user must be a hashed user name")
+		}
+	}
+	return nil
+}
+
+// highMemLabel is how a large process shows in the HIGH_MEMORY factor.
+func highMemLabel(h secHighMemProc) string {
+	name := h.Comm
+	if h.Exe != "" {
+		name = h.Exe
+	}
+	if name == "" {
+		name = "?"
+	}
+	return fmt.Sprintf("%s %d MB", name, h.RSSMB)
+}
+
+// worldWritable reports whether a config file's octal mode ("0646") lets
+// anyone on the host change it. A mode the server cannot read, such as the
+// empty one a Windows agent sends, is not world-writable.
+func worldWritable(mode string) bool {
+	m, err := strconv.ParseUint(mode, 8, 32)
+	return err == nil && m&0o002 != 0
+}
+
+// validateConnections checks a connections report and normalizes each
+// remote address.
+func validateConnections(c *secConnectionsData) error {
+	if len(c.Peers) > maxSecurityPeers {
+		return invalidf("connections reported %d peers; the limit is %d", len(c.Peers), maxSecurityPeers)
+	}
+	if c.Total < 0 {
+		return invalidf("connections total must not be negative")
+	}
+	for i := range c.Peers {
+		p := &c.Peers[i]
+		if p.Proto != "tcp" && p.Proto != "tcp6" {
+			return invalidf("connection proto must be tcp or tcp6")
+		}
+		if p.RPort < 1 || p.RPort > 65535 || p.LPort < 0 || p.LPort > 65535 {
+			return invalidf("connection port out of range")
+		}
+		if p.Count < 0 {
+			return invalidf("connection counts must not be negative")
+		}
+		ip, err := normIP(p.RAddr)
+		if err != nil {
+			return invalidf("invalid connection address %q", p.RAddr)
+		}
+		p.RAddr = ip
+		if err := checkStr("connection comm", p.Comm); err != nil {
+			return err
+		}
+		if p.Exe != "" {
+			if err := checkPath("connection exe", p.Exe); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// outboundDynamicPort is the start of the IANA dynamic port range. Remote
+// ports at or above it are grouped into one baseline key per program, so a
+// program that talks to random high ports is learned once.
+const outboundDynamicPort = 49152
+
+// outboundKey is the baseline key of an outbound connection: the program and
+// the remote port ("curl:443", "java:49152+"). The remote address is left
+// out: services move between addresses all the time.
+func outboundKey(comm string, rport int) string {
+	name := strings.TrimSuffix(strings.ToLower(comm), ".exe")
+	if name == "" {
+		name = "?"
+	}
+	port := strconv.Itoa(rport)
+	if rport >= outboundDynamicPort {
+		port = strconv.Itoa(outboundDynamicPort) + "+"
+	}
+	return boundProcessKey(name + ":" + port)
+}
+
+// inboundPeer reports whether a connection was made to this host rather than
+// from it: its local port is one the host listens on, or it came from a
+// dynamic port to a well-known one.
+func inboundPeer(p secPeer, listening map[int]bool) bool {
+	return listening[p.LPort] || (p.LPort > 0 && p.LPort < 1024 && p.RPort >= 32768)
+}
+
+func peerEvidence(p secPeer) map[string]any {
+	ev := map[string]any{
+		"ip": p.RAddr, "port": p.RPort, "proto": p.Proto, "comm": p.Comm, "count": max(p.Count, 1),
+	}
+	if p.Exe != "" {
+		ev["exe"] = p.Exe
+	}
+	if p.LPort > 0 {
+		ev["lport"] = p.LPort
+	}
+	return ev
+}
+
+func peerName(p secPeer) string {
+	if p.Comm != "" {
+		return p.Comm
+	}
+	return "?"
+}
+
+// checkConnections finds outbound connections to addresses that failed
+// logins on a watched host (attacker_contact) and programs connecting to a
+// remote port they have not used before (new_outbound). While learning, new
+// pairs join the baseline instead.
+func checkConnections(ctx context.Context, q *db.Queries, hostID string, cd *secConnectionsData, listening map[int]bool, learning bool,
+	observe func(kind, key string, explained bool) bool, in *security.Input, now time.Time) ([]secEvent, error) {
+	var events []secEvent
+	var outbound []secPeer
+	var ips []string
+	for _, p := range cd.Peers {
+		a, _ := netip.ParseAddr(p.RAddr)
+		if a.IsLoopback() || a.IsUnspecified() || inboundPeer(p, listening) {
+			continue
+		}
+		outbound = append(outbound, p)
+		// Only public addresses: a LAN machine whose user once mistyped a
+		// password is on the attack list too, and this host talking to it
+		// is normal.
+		if a.IsGlobalUnicast() && !a.IsPrivate() {
+			ips = append(ips, p.RAddr)
+		}
+	}
+	if len(outbound) == 0 {
+		return nil, nil
+	}
+	attacker := map[string]bool{}
+	if len(ips) > 0 {
+		slices.Sort(ips)
+		hits, err := q.ListFleetAttackerIPsAmong(ctx, db.ListFleetAttackerIPsAmongParams{
+			Ips: slices.Compact(ips), Since: pgtime.From(now.Add(-attackContactWindow)), MinHosts: 1,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range hits {
+			attacker[ip] = true
+		}
+	}
+	// One event per address and per key; the first peer (the agent sorts
+	// them) supplies the evidence.
+	seenIP, seenKey, newOut := map[string]bool{}, map[string]bool{}, 0
+	for _, p := range outbound {
+		if attacker[p.RAddr] {
+			in.AttackerContacts = append(in.AttackerContacts, net.JoinHostPort(p.RAddr, strconv.Itoa(p.RPort))+" "+peerName(p))
+			if !seenIP[p.RAddr] {
+				seenIP[p.RAddr] = true
+				events = append(events, secEvent{"attacker_contact", "critical", "atk:" + hostID + ":" + p.RAddr, peerEvidence(p)})
+			}
+		}
+		key := outboundKey(p.Comm, p.RPort)
+		if seenKey[key] {
+			continue
+		}
+		seenKey[key] = true
+		if !observe("outbound", key, learning) {
+			continue
+		}
+		if newOut++; newOut > maxNewOutboundEvents {
+			continue
+		}
+		ev := peerEvidence(p)
+		ev["key"] = key
+		events = append(events, secEvent{"new_outbound", "warning", "out:" + hostID + ":" + key, ev})
+	}
+	return events, nil
+}
+
+// maxNewOutboundEvents caps the new_outbound events one report opens, so a
+// host that suddenly talks to many new services does not flood the alerts.
+const maxNewOutboundEvents = 20
+
+// attackContactWindow is how far back a failed login makes an address count
+// as attacking. It matches how long the addresses are kept.
+const attackContactWindow = 30 * 24 * time.Hour
+
 func decode[T any](name string, raw json.RawMessage, out *T) error {
 	if err := json.Unmarshal(raw, out); err != nil {
 		return invalidf("collector %s: invalid data: %v", name, err)
@@ -394,18 +867,20 @@ type secEvent struct {
 
 // securityEventSources maps each collector to the event types it opens.
 var securityEventSources = map[string][]string{
-	CollectorAuth:      {"brute_force", "new_auth_source"},
-	CollectorListeners: {"new_listener"},
-	CollectorConfigs:   {"config_drift", "password_change"},
-	CollectorPrivesc:   {"privesc_anomaly"},
-	CollectorTmpExec:   {"tmp_exec"},
+	CollectorAuth:        {"brute_force", "new_auth_source"},
+	CollectorListeners:   {"new_listener"},
+	CollectorConfigs:     {"config_drift", "password_change", "config_world_writable"},
+	CollectorPrivesc:     {"privesc_anomaly"},
+	CollectorTmpExec:     {"tmp_exec"},
+	CollectorProcessTree: {"suspicious_process"},
+	CollectorConnections: {"attacker_contact", "new_outbound"},
 }
 
 // securityOneShotEvents record something that happened once, such as a
 // program run from /tmp. They stay open for a day after the last repeat so
 // the alert is seen; every other event is a condition that closes once
 // reports stop repeating it for securityQuietIntervals report intervals.
-var securityOneShotEvents = map[string]bool{"tmp_exec": true, "password_change": true, "salt_rotated": true}
+var securityOneShotEvents = map[string]bool{"tmp_exec": true, "password_change": true, "salt_rotated": true, "suspicious_process": true}
 
 const (
 	securityQuietIntervals = 3
@@ -593,6 +1068,8 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	var events []secEvent
 	var touch, refresh [][2]string // (kind, key)
 	observed := map[string]bool{}  // collectors whose full state this report shows
+	listening := map[int]bool{}    // TCP ports this host listens on, from this report
+	var conns *secConnectionsData  // connections check data, handled after the loop
 
 	// observe sorts one set member: known keys are refreshed, new ones are
 	// learned while calibrating (or when explained), otherwise reported.
@@ -627,8 +1104,16 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 
 	coverageOK := 0
 	reasons := map[string]string{} // why a check was not ok, shown on the Security tab
+	// The previous detail stays when a check reports "unchanged" (no data).
+	var detail SecurityLatestDetail
+	_ = unmarshalIfSet(state.LatestDetail, &detail)
 	for name := range enabled {
 		c, ok := rep.Collectors[name]
+		if reason, late := securityLateCollectors[name]; !ok && late {
+			in.Collectors[name] = security.CollectorUnsupported
+			reasons[name] = reason
+			continue
+		}
 		if !ok {
 			in.Collectors[name] = security.CollectorError
 			reasons[name] = "the agent sent no result for this check"
@@ -754,6 +1239,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					return nil, err
 				}
 				sl := security.Listener{Proto: l.Proto, Port: l.Port, Proc: l.Proc, Pkg: l.Pkg}
+				if l.Proto == "tcp" {
+					listening[l.Port] = true
+				}
 				in.Listeners = append(in.Listeners, sl)
 				if sl.Pkg != "" && in.Context.VulnerablePkgs[sl.Pkg] {
 					// Keep the agent sending this set so VULN_EXPOSED stays visible
@@ -784,8 +1272,18 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			}
 			window := 2 * interval
 			for _, cf := range cs {
-				if err := errors.Join(checkPath("config path", cf.Path), checkSHA("config sha256", cf.SHA256), checkStr("config pkg", cf.Pkg)); err != nil {
+				if err := errors.Join(checkPath("config path", cf.Path), checkSHA("config sha256", cf.SHA256), checkStr("config pkg", cf.Pkg),
+					checkStr("config mode", cf.Mode), checkStr("config owner", cf.Owner)); err != nil {
 					return nil, err
+				}
+				if worldWritable(cf.Mode) {
+					// Not a baseline question: a file anyone can change is a risk
+					// even if it was always like that. Keep the agent sending the
+					// set so the event stays open until the mode is fixed.
+					clean = false
+					in.WorldWritable = append(in.WorldWritable, cf.Path)
+					events = append(events, secEvent{"config_world_writable", "warning", "ww:" + hostID + ":" + cf.Path,
+						map[string]any{"path": cf.Path, "mode": cf.Mode, "owner": cf.Owner}})
 				}
 				updated := cf.Pkg != "" && cf.PkgChangedAt != nil && rep.CollectedAt.Sub(*cf.PkgChangedAt).Abs() <= window
 				if updated {
@@ -823,9 +1321,19 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			if len(p.HighFD) > maxSecurityProcs {
 				return nil, invalidf("collector processes: too many entries")
 			}
+			if err := validateProcesses(&p); err != nil {
+				return nil, err
+			}
 			in.Zombies = max(p.Zombies, 0)
+			in.Stuck = p.Stuck
+			detail.Processes = processesView(&p)
 			metrics["process_total"] = float64(max(p.Total, 0))
 			metrics["zombies"] = float64(in.Zombies)
+			metrics["stuck_processes"] = float64(p.Stuck)
+			metrics["long_running"] = float64(p.LongRunning)
+			for _, h := range p.HighMem {
+				in.HighMem = append(in.HighMem, highMemLabel(h))
+			}
 			for _, h := range p.HighFD {
 				if err := checkStr("process name", h.Name); err != nil {
 					return nil, err
@@ -834,6 +1342,50 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					in.HighFDProcs = append(in.HighFDProcs, h.Name)
 				}
 			}
+		case CollectorProcessTree:
+			var p secProcessTreeData
+			if err := decode(name, c.Data, &p); err != nil {
+				return nil, err
+			}
+			if err := validateProcessTree(&p); err != nil {
+				return nil, err
+			}
+			in.Shells = max(p.Shells, 0)
+			in.ShellStats = stats["shell_count"]
+			metrics["shell_count"] = float64(in.Shells)
+			metrics["suspicious_procs"] = float64(len(p.Matches))
+			for _, m := range p.Matches {
+				key := processKey(m)
+				// Not observe(): a compromise older than the enrollment must not
+				// be learned, so critical matches are never absorbed.
+				switch {
+				case known["process"][key]:
+					refresh = append(refresh, [2]string{"process", key})
+					continue
+				case autoLearn && m.Severity != security.ProcCritical:
+					touch = append(touch, [2]string{"process", key})
+					continue
+				}
+				clean = false
+				in.SuspiciousProcs = append(in.SuspiciousProcs, security.SuspiciousProc{Pattern: m.Pattern, Severity: m.Severity, Key: key})
+				events = append(events, secEvent{"suspicious_process", m.Severity, "proc:" + hostID + ":" + key, processEvidence(m, key)})
+			}
+		case CollectorConnections:
+			// Checked against the listeners and the attack list after every
+			// check is read: the listeners may come later in this loop.
+			var cd secConnectionsData
+			if err := decode(name, c.Data, &cd); err != nil {
+				return nil, err
+			}
+			if err := validateConnections(&cd); err != nil {
+				return nil, err
+			}
+			conns = &cd
+			metrics["connection_count"] = float64(cd.Total)
+			detail.Connections = connectionsView(&cd)
+			// Never accept the hash: the attack list changes between reports,
+			// so the same connections must be checked again each time.
+			clean = false
 		}
 		if c.Hash != "" && clean {
 			accepted[name] = c.Hash
@@ -851,11 +1403,32 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if in.Context.FleetAttackers, err = recordAttackSources(ctx, q, hostID, failing, now); err != nil {
 		return nil, err
 	}
+	if conns != nil {
+		for k := range known["listener"] {
+			if port, ok := strings.CutPrefix(k, "tcp:"); ok {
+				if n, err := strconv.Atoi(port); err == nil {
+					listening[n] = true
+				}
+			}
+		}
+		// The outbound baseline calibrates on its own: an agent upgraded after
+		// the host's learning window must not report every program it talks to.
+		learning := autoLearn || security.AutoLearnKeys(stats["connection_count"].N)
+		connEvents, err := checkConnections(ctx, q, hostID, conns, listening, learning, observe, &in, now)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, connEvents...)
+	}
 
 	risk, factors := security.Score(in)
 	if slices.ContainsFunc(factors, func(f security.Factor) bool { return f.Code == security.CodePrivescAnomaly }) {
 		events = append(events, secEvent{"privesc_anomaly", "warning", "priv:" + hostID,
 			map[string]any{"count": in.PrivescEvents, "baseline": in.PrivescStats.Mu()}})
+	}
+	if security.HasShellSurge(factors) {
+		events = append(events, secEvent{"suspicious_process", security.ProcWarning, "proc:" + hostID + ":" + security.ShellSurgeKey,
+			map[string]any{"pattern": processShellSurge, "key": security.ShellSurgeKey, "count": in.Shells, "baseline": in.ShellStats.Mu()}})
 	}
 
 	for metric, v := range metrics {
@@ -966,6 +1539,21 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		RiskHighSince: highSince, BelowClearCount: int32(below), AcceptedHashes: hashesJSON,
 		ExpectedSaltID: expectedSalt, LastFactors: factorsJSON,
 	}); err != nil {
+		return nil, err
+	}
+	if in.Collectors[CollectorProcesses] != security.CollectorOK {
+		detail.Processes = nil
+	}
+	if in.Collectors[CollectorConnections] != security.CollectorOK {
+		detail.Connections = nil
+	}
+	var detailJSON []byte
+	if detail.Processes != nil || detail.Connections != nil {
+		if detailJSON, err = json.Marshal(detail); err != nil {
+			return nil, err
+		}
+	}
+	if err := q.SetHostSecurityLatestDetail(ctx, db.SetHostSecurityLatestDetailParams{HostID: hostID, LatestDetail: detailJSON}); err != nil {
 		return nil, err
 	}
 	if err := q.UpsertHostSecurityHourly(ctx, db.UpsertHostSecurityHourlyParams{

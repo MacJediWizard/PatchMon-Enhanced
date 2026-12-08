@@ -4,7 +4,7 @@
 # host first; this file compiles both inside the build instead, and uses a public
 # Alpine runtime because dhi.io needs registry credentials.
 #
-#   docker build -f docker/server.komodo.Dockerfile --build-arg PATCHMON_VERSION=2.1.8 .
+#   docker build -f docker/server.komodo.Dockerfile --build-arg PATCHMON_VERSION=2.1.12 .
 #
 # PATCHMON_VERSION must be bare MAJOR.MINOR.PATCH. It is stamped into the server
 # and the agents it serves, so match it to the agents already on your hosts

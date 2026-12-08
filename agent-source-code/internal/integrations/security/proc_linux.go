@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,12 +33,8 @@ func (h *procHost) System() *models.SecuritySystem {
 	if b, err := os.ReadFile(h.path("/proc/sys/kernel/osrelease")); err == nil {
 		s.Kernel = strings.TrimSpace(string(b))
 	}
-	if b, err := os.ReadFile(h.path("/proc/uptime")); err == nil {
-		if f := strings.Fields(string(b)); len(f) > 0 {
-			if v, err := strconv.ParseFloat(f[0], 64); err == nil {
-				s.UptimeS = int64(v)
-			}
-		}
+	if v, ok := h.uptime(); ok {
+		s.UptimeS = int64(v)
 	}
 	if b, err := os.ReadFile(h.path("/proc/loadavg")); err == nil {
 		if f := strings.Fields(string(b)); len(f) > 0 {
@@ -170,21 +167,101 @@ func (h *procHost) comm(pid string) string {
 	return cleanString(strings.TrimSpace(string(b)))
 }
 
-func (h *procHost) processes(context.Context) (*ProcessStats, error) {
+// clockTicks is USER_HZ, the unit of the stat starttime field. It is 100 on
+// every architecture the agent ships for.
+const clockTicks = 100
+
+// uptime returns seconds since boot from /proc/uptime.
+func (h *procHost) uptime() (float64, bool) {
+	b, err := os.ReadFile(h.path("/proc/uptime"))
+	if err != nil {
+		return 0, false
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(f[0], 64)
+	return v, err == nil
+}
+
+// statOf reads and parses /proc/<pid>/stat.
+func (h *procHost) statOf(pid string) (procStat, bool) {
+	b, err := os.ReadFile(h.path("/proc/" + pid + "/stat"))
+	if err != nil {
+		return procStat{}, false // exited
+	}
+	return parseProcStat(string(b))
+}
+
+// exeOf returns a process's executable path and whether it was deleted.
+// It is "" when the link cannot be read (another user's process when the
+// agent is not root).
+func (h *procHost) exeOf(pid string) (string, bool) {
+	exe, err := os.Readlink(h.path("/proc/" + pid + "/exe"))
+	if err != nil {
+		return "", false
+	}
+	exe, deleted := strings.CutSuffix(exe, " (deleted)")
+	return exe, deleted
+}
+
+// userOf returns the account name of a process's real UID, or "".
+func (h *procHost) userOf(pid string) string {
+	b, err := os.ReadFile(h.path("/proc/" + pid + "/status"))
+	if err != nil {
+		return ""
+	}
+	id, err := strconv.ParseUint(parseStatusUID(string(b)), 10, 32)
+	if err != nil {
+		return ""
+	}
+	return uidName(uint32(id))
+}
+
+// ageS is how long ago a process started, from its stat starttime.
+func ageS(st procStat, uptime float64) int64 {
+	return max(int64(uptime-float64(st.start)/clockTicks), 0)
+}
+
+func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) {
 	pids, err := h.pids()
 	if err != nil {
 		return nil, err
 	}
+	uptime, haveUptime := h.uptime()
+	page := uint64(os.Getpagesize())
 	ps := &ProcessStats{HighFD: []HighFD{}}
+	diskWait := map[string]bool{}
 	for _, pid := range pids {
-		stat, err := os.ReadFile(h.path("/proc/" + pid + "/stat"))
-		if err != nil {
-			continue // exited
+		st, ok := h.statOf(pid)
+		if !ok {
+			continue
 		}
 		ps.Total++
-		if procState(string(stat)) == "Z" {
+		switch st.state {
+		case "Z":
 			ps.Zombies++
 			continue
+		case "D":
+			diskWait[pid+":"+strconv.FormatUint(st.start, 10)] = true
+		}
+		n, _ := strconv.ParseInt(pid, 10, 32)
+		if st.full && !st.kernelThread(int32(n)) {
+			if haveUptime && time.Duration(ageS(st, uptime))*time.Second >= longRunningAge {
+				ps.LongRunning++
+			}
+			if rss := uint64(max(st.rss, 0)) * page; rss >= highMemFloor {
+				exe, _ := h.exeOf(pid)
+				hm := HighMem{Comm: h.comm(pid), RSSMB: rssMB(rss)}
+				if exe != "" {
+					hm.Exe = cleanString(aliasHome(exe, env.Salt))
+				}
+				if name := h.userOf(pid); name != "" && len(env.Salt) > 0 {
+					hm.User = HashUser(env.Salt, name)
+				}
+				ps.HighMem = append(ps.HighMem, hm)
+			}
 		}
 		fds, err := os.ReadDir(h.path("/proc/" + pid + "/fd"))
 		if err != nil || len(fds) < highFDFloor {
@@ -193,7 +270,48 @@ func (h *procHost) processes(context.Context) (*ProcessStats, error) {
 		ps.HighFD = append(ps.HighFD, HighFD{Name: h.comm(pid), FDs: len(fds)})
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
+	ps.HighMem = finishHighMem(ps.HighMem)
+	ps.Stuck = h.countStuck(diskWait)
 	return ps, nil
+}
+
+// processTree reads every user-space process's parent, name and executable
+// from /proc and applies the pattern table. cmdline and environ are never
+// opened.
+func (h *procHost) processTree(_ context.Context, env Env) (*ProcessTreeStats, error) {
+	pids, err := h.pids()
+	if err != nil {
+		return nil, err
+	}
+	uptime, haveUptime := h.uptime()
+	nodes := make(map[int32]procNode, len(pids))
+	for _, pid := range pids {
+		st, ok := h.statOf(pid)
+		if !ok || st.state == "Z" {
+			continue
+		}
+		n, err := strconv.ParseInt(pid, 10, 32)
+		if err != nil || st.kernelThread(int32(n)) {
+			continue
+		}
+		node := procNode{PID: int32(n), PPID: st.ppid, Comm: h.comm(pid)}
+		node.Exe, node.Deleted = h.exeOf(pid)
+		if st.full {
+			if st.start < math.MaxInt64 {
+				node.Start = int64(st.start) + 1 // 0 means unknown
+			}
+			if haveUptime {
+				node.AgeS = ageS(st, uptime)
+			}
+		}
+		nodes[node.PID] = node
+	}
+	user := func(n procNode) string { return h.userOf(strconv.Itoa(int(n.PID))) }
+	hash := func(n procNode) string {
+		// The /proc link opens the running file even after it was deleted.
+		return fileSHA256Max(h.path("/proc/"+strconv.Itoa(int(n.PID))+"/exe"), maxExeHash)
+	}
+	return classify(nodes, env, user, hash, false), nil
 }
 
 // systemPkgDB asks dpkg or rpm, whichever is installed.

@@ -311,3 +311,185 @@ func TestRiskHighHysteresis(t *testing.T) {
 		}
 	}
 }
+
+func TestScoreSuspiciousProcess(t *testing.T) {
+	crit := func(k string) SuspiciousProc {
+		return SuspiciousProc{Pattern: "web_shell", Severity: ProcCritical, Key: k}
+	}
+	warn := func(k string) SuspiciousProc {
+		return SuspiciousProc{Pattern: "cron_downloader", Severity: ProcWarning, Key: k}
+	}
+	tests := []struct {
+		name  string
+		procs []SuspiciousProc
+		want  int
+	}{
+		{"one critical", []SuspiciousProc{crit("web_shell:sh>nginx")}, 15},
+		{"one warning", []SuspiciousProc{warn("cron_downloader:curl>cron")}, 5},
+		{"duplicate keys count once", []SuspiciousProc{crit("web_shell:sh>nginx"), crit("web_shell:sh>nginx")}, 15},
+		{"2 critical and 1 warning cap at 30", []SuspiciousProc{crit("a"), crit("b"), warn("c")}, 30},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			risk, fs := Score(Input{SuspiciousProcs: tt.procs})
+			if c := codes(fs); c[CodeSuspiciousProcess] != tt.want || risk != tt.want {
+				t.Fatalf("points %d risk %d, want %d (%+v)", c[CodeSuspiciousProcess], risk, tt.want, fs)
+			}
+		})
+	}
+
+	_, fs := Score(Input{SuspiciousProcs: []SuspiciousProc{warn("z"), crit("a")}})
+	if len(fs) != 1 || fs[0].Label != "2 suspicious programs" || fs[0].Origin != OriginCSentinel ||
+		len(fs[0].Evidence) != 2 || fs[0].Evidence[0] != "a" || fs[0].Evidence[1] != "z" {
+		t.Fatalf("factor: %+v", fs)
+	}
+}
+
+func TestScoreSuspiciousProcessOrder(t *testing.T) {
+	_, fs := Score(Input{
+		Zombies:         1,
+		SuspiciousProcs: []SuspiciousProc{{Pattern: "miner_name", Severity: ProcCritical, Key: "miner_name:/tmp/x"}},
+		Collectors:      map[string]string{"auth": CollectorError},
+	})
+	var got []string
+	for _, f := range fs {
+		got = append(got, f.Code)
+	}
+	want := []string{CodeZombies, CodeSuspiciousProcess, CodeCoverageGap}
+	if len(got) != len(want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order %v, want %v", got, want)
+		}
+	}
+}
+
+func TestScoreLikelyCompromiseWithCriticalProcess(t *testing.T) {
+	listener := []Listener{{"tcp", 4444, "sh", ""}}
+	crit := []SuspiciousProc{{Pattern: "web_shell", Severity: ProcCritical, Key: "web_shell:sh>nginx"}}
+	warn := []SuspiciousProc{{Pattern: "cron_downloader", Severity: ProcWarning, Key: "cron_downloader:curl>cron"}}
+
+	if c := codes(must(Score(Input{SampleCount: learnedN, SuspiciousProcs: crit, NewListeners: listener}))); c[CodeLikelyCompromise] != 20 {
+		t.Fatalf("critical process + new listener: %v", c)
+	}
+	if c := codes(must(Score(Input{SuspiciousProcs: crit, PasswordChange: true}))); c[CodeLikelyCompromise] != 20 {
+		t.Fatalf("critical process + password change: %v", c)
+	}
+	if c := codes(must(Score(Input{SampleCount: learnedN, SuspiciousProcs: warn, NewListeners: listener}))); c[CodeLikelyCompromise] != 0 {
+		t.Fatalf("a warning process must not make LIKELY_COMPROMISE: %v", c)
+	}
+	if c := codes(must(Score(Input{SuspiciousProcs: crit}))); c[CodeLikelyCompromise] != 0 {
+		t.Fatalf("a critical process alone must not make LIKELY_COMPROMISE: %v", c)
+	}
+}
+
+func TestScoreShellSurge(t *testing.T) {
+	flat := func(n int, v float64) Stats {
+		s := Stats{}
+		for range n {
+			s = s.Update(v)
+		}
+		return s
+	}
+	learnedStats := flat(learnedN, 1) // threshold 1 + 3*1 = 4
+
+	tests := []struct {
+		name   string
+		sample int
+		shells int
+		stats  Stats
+		want   bool
+	}{
+		{"learned host above threshold", learnedN, 9, learnedStats, true},
+		{"below the minimum of 5", learnedN, 4, flat(learnedN, 0), false},
+		{"at the threshold", learnedN, 4, learnedStats, false},
+		{"host still calibrating", WelfordSamples, 9, learnedStats, false},
+		{"shell baseline not learned", learnedN, 9, flat(10, 1), false},
+		{"normal for this host", learnedN, 9, flat(learnedN, 9), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			risk, fs := Score(Input{SampleCount: tt.sample, Shells: tt.shells, ShellStats: tt.stats})
+			if got := HasShellSurge(fs); got != tt.want {
+				t.Fatalf("surge %v, want %v (%+v)", got, tt.want, fs)
+			}
+			if tt.want && (risk != 5 || codes(fs)[CodeSuspiciousProcess] != 5) {
+				t.Fatalf("a surge is one warning (5 points): risk %d %+v", risk, fs)
+			}
+		})
+	}
+
+	// A surge adds one warning on top of real matches, still capped.
+	_, fs := Score(Input{SampleCount: learnedN, Shells: 9, ShellStats: learnedStats,
+		SuspiciousProcs: []SuspiciousProc{{Pattern: "web_shell", Severity: ProcCritical, Key: "web_shell:sh>nginx"}}})
+	if c := codes(fs); c[CodeSuspiciousProcess] != 20 || !HasShellSurge(fs) {
+		t.Fatalf("critical + surge: %+v", fs)
+	}
+}
+
+func TestScoreGapFactors(t *testing.T) {
+	tests := []struct {
+		name string
+		in   Input
+		code string
+		want int
+	}{
+		{"one stuck", Input{Stuck: 1}, CodeStuckProcesses, 3},
+		{"stuck capped", Input{Stuck: 10}, CodeStuckProcesses, 9},
+		{"high memory is informational", Input{HighMem: []string{"java 4096 MB", "java 4096 MB", "postgres 2048 MB"}}, CodeHighMemory, 0},
+		{"one world-writable file", Input{WorldWritable: []string{"/etc/hosts"}}, CodeWorldWritable, 10},
+		{"world-writable capped and deduped", Input{WorldWritable: []string{"/a", "/b", "/c", "/a"}}, CodeWorldWritable, 20},
+		{"attacker contact", Input{AttackerContacts: []string{"203.0.113.9:4444 bash", "203.0.113.9:4444 bash"}}, CodeAttackerContact, 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			risk, fs := Score(tt.in)
+			got, ok := codes(fs)[tt.code]
+			if !ok || got != tt.want || risk != tt.want {
+				t.Fatalf("%s = %d (present %v), risk %d; want %d (%+v)", tt.code, got, ok, risk, tt.want, fs)
+			}
+		})
+	}
+
+	_, fs := Score(Input{HighMem: []string{"java 4096 MB", "java 4096 MB", "postgres 2048 MB"}})
+	if len(fs) != 1 || len(fs[0].Evidence) != 2 || fs[0].Label != "2 processes using 1 GB or more of memory" {
+		t.Fatalf("high memory factor %+v", fs)
+	}
+	_, fs = Score(Input{AttackerContacts: []string{"203.0.113.9:4444 bash", "198.51.100.7:80 curl"}})
+	if fs[0].Origin != OriginPatchMon || len(fs[0].Evidence) != 2 || fs[0].Evidence[0] != "198.51.100.7:80 curl" {
+		t.Fatalf("attacker contact factor %+v", fs)
+	}
+	if _, fs := Score(Input{}); len(fs) != 0 {
+		t.Fatalf("empty input scored %+v", fs)
+	}
+}
+
+func TestScoreGapFactorOrder(t *testing.T) {
+	_, fs := Score(Input{
+		SampleCount:      learnedN,
+		ConfigChanges:    []ConfigChange{{Path: "/etc/hosts"}},
+		WorldWritable:    []string{"/etc/hosts"},
+		Zombies:          1,
+		Stuck:            1,
+		HighMem:          []string{"java 2048 MB"},
+		SuspiciousProcs:  []SuspiciousProc{{Pattern: "web_shell", Severity: ProcWarning, Key: "web_shell:sh>nginx"}},
+		FailureSources:   []SourceFailures{{IP: "203.0.113.9", Failures: 1}},
+		AttackerContacts: []string{"203.0.113.9:22 ssh"},
+		Context:          Context{FleetAttackers: map[string]bool{"203.0.113.9": true}},
+	})
+	var got []string
+	for _, f := range fs {
+		got = append(got, f.Code)
+	}
+	want := []string{CodeConfigDrift, CodeWorldWritable, CodeZombies, CodeStuckProcesses, CodeHighMemory, CodeSuspiciousProcess, CodeFleetAttacker, CodeAttackerContact}
+	if len(got) != len(want) {
+		t.Fatalf("codes %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("codes %v, want %v", got, want)
+		}
+	}
+}

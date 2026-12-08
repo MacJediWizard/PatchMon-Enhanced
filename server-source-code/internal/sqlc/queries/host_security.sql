@@ -389,3 +389,6 @@ DELETE FROM host_security_attack_ips WHERE last_seen < $1;
 
 -- name: DeleteOldResolvedSecurityIncidents :execrows
 DELETE FROM security_incidents WHERE status = 'resolved' AND resolved_at < $1;
+
+-- name: SetHostSecurityLatestDetail :exec
+UPDATE host_security_state SET latest_detail = $2 WHERE host_id = $1;

@@ -16,6 +16,13 @@ import (
 //   - /hosts/{hostId}/security/audit-rules/install changes a host's auditd setup as root
 //   - /search returns other users' names and email addresses
 //   - /ai/* spends money with, and sends data to, an outside provider
+//   - /security/ai-brief does the same, so the apps say "run a brief on the web"
+//   - PUT /hosts/{hostId}/security changes which checks a host runs
+//
+// The security baseline, AI observation and compliance framework routes are
+// allowed: none of them spends money, changes a host as root, or sends data
+// to an outside provider. /security/ai-overview exists so a token can learn
+// the AI state without /ai/*.
 var apiTokenRoutes = routeSet(
 	// No permission check on these two; they expose only version numbers.
 	"GET /version/current",
@@ -80,6 +87,10 @@ var apiTokenRoutes = routeSet(
 	"GET /hosts/{hostId}/security/overview",
 	"POST /hosts/{hostId}/security/events/{eventId}/accept",
 	"POST /hosts/{hostId}/security/events/{eventId}/resolve",
+	"POST /hosts/{hostId}/security/baseline",
+	"GET /security/ai-overview",
+	"GET /security/ai-reviews",
+	"POST /security/ai-reviews/{id}/dismiss",
 	"GET /reports/host-health",
 	"POST /mobile/devices",
 	"GET /mobile/devices",
@@ -111,6 +122,9 @@ var apiTokenRoutes = routeSet(
 	"POST /compliance/upgrade-ssg/{hostId}",
 	"GET /compliance/ssg-upgrade-job/{hostId}",
 	"GET /compliance/ssg-info",
+	"GET /compliance/frameworks",
+	"GET /compliance/frameworks/{frameworkId}",
+	"GET /compliance/frameworks/{frameworkId}/controls/{controlId}",
 	"POST /compliance/remediate/{hostId}",
 	"POST /compliance/scans/cleanup",
 	"GET /patching/dashboard",

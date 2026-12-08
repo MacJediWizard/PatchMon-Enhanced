@@ -32,6 +32,16 @@ export const ALERT_LABEL_OVERRIDES = {
 	security_fleet_attacker_resolved: "Address attacking several hosts cleared",
 	security_incident: "Same problem on several hosts",
 	security_incident_resolved: "Same problem on several hosts cleared",
+	security_suspicious_process: "Suspicious program",
+	security_suspicious_process_resolved: "Suspicious program cleared",
+	security_config_world_writable: "Config file anyone can change",
+	security_config_world_writable_resolved:
+		"Config file anyone can change cleared",
+	security_attacker_contact: "Contact with an attacking address",
+	security_attacker_contact_resolved:
+		"Contact with an attacking address cleared",
+	security_new_outbound: "New outbound connection",
+	security_new_outbound_resolved: "New outbound connection cleared",
 	// Host health checks
 	host_patch_sla_breached: "Security updates waiting too long",
 	host_patch_sla_breached_resolved: "Security updates waiting too long cleared",

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -327,5 +328,37 @@ func TestRunnerCommitsOnlyAfterAccept(t *testing.T) {
 	r.Tick(context.Background())
 	if commits != 2 {
 		t.Errorf("snapshot resend must commit once: %d", commits)
+	}
+}
+
+func TestRunnerProcessTree(t *testing.T) {
+	tree := &ProcessTreeStats{Scanned: 3, Matches: []ProcessMatch{{
+		Pattern: "web_shell", Severity: "critical", Comm: "sh", Chain: []string{"sh", "nginx"}, PID: 9, Count: 1,
+	}}}
+	h := baseHost()
+	h.results[ProcessTree] = Result{Status: StatusOK, Data: tree}
+	h.results[Connections] = Result{Status: StatusOK, Data: &ConnectionStats{Peers: []ConnectionPeer{}}, Hashed: true}
+
+	// Not enabled: never run.
+	s := &stubServer{cfg: baseCfg()}
+	newTestRunner(h, s, true).Tick(context.Background())
+	if slices.Contains(h.calls, ProcessTree) {
+		t.Fatalf("process_tree ran without being enabled: %v", h.calls)
+	}
+
+	h.calls = nil
+	cfg := baseCfg()
+	cfg.Collectors = append(cfg.Collectors, ProcessTree, Connections)
+	s = &stubServer{cfg: cfg}
+	newTestRunner(h, s, true).Tick(context.Background())
+	if len(s.sent) != 1 {
+		t.Fatalf("sent %d reports", len(s.sent))
+	}
+	c, ok := s.sent[0].Collectors[ProcessTree]
+	if !ok || c.Status != StatusOK || c.Hash != "" || c.Data == nil {
+		t.Errorf("process_tree must be sent in full, unhashed: %+v", c)
+	}
+	if c := s.sent[0].Collectors[Connections]; c.Status != StatusOK {
+		t.Errorf("connections %+v", c)
 	}
 }

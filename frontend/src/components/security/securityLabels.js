@@ -4,23 +4,23 @@
 export const COLLECTORS = [
 	{
 		name: "auth",
-		label: "SSH login failures",
-		help: "Counts failed and successful SSH logins, and where they came from.",
+		label: "Login failures",
+		help: "Counts failed and successful logins, and where they came from: SSH on Linux and FreeBSD, logon events (remote and network logons) on Windows.",
 	},
 	{
 		name: "privesc",
 		label: "Admin command use",
-		help: "Counts how often sudo, su or pkexec is run. Needs the audit rules.",
+		help: "Counts how often sudo, su or pkexec is run. Needs the audit rules (Linux) or auditd (FreeBSD).",
 	},
 	{
 		name: "file_access",
 		label: "Sensitive file changes",
-		help: "Reports changes to files such as /etc/shadow and sudoers. Needs the audit rules.",
+		help: "Reports changes to files such as /etc/shadow and sudoers. Needs the audit rules (Linux) or auditd (FreeBSD).",
 	},
 	{
 		name: "tmp_exec",
 		label: "Programs run from temp folders",
-		help: "Reports programs started from /tmp, /var/tmp or /dev/shm. Needs the audit rules.",
+		help: "Reports programs started from /tmp, /var/tmp or /dev/shm. Needs the audit rules (Linux) or auditd (FreeBSD).",
 	},
 	{
 		name: "listeners",
@@ -35,15 +35,29 @@ export const COLLECTORS = [
 	{
 		name: "processes",
 		label: "Processes",
-		help: "Looks for stuck (zombie) processes and programs holding very many files open.",
+		help: "Looks for zombie and stuck processes, programs holding very many files open, programs using over 1 GB of memory and programs running for over 30 days.",
+	},
+	{
+		name: "process_tree",
+		label: "Suspicious programs",
+		help: "Looks at which program started which, for example a web server starting a shell. Program names only, never command lines.",
+	},
+	{
+		name: "connections",
+		label: "Outbound connections",
+		help: "Lists the open network connections and which program made them, and flags contact with addresses that attacked your hosts. Never sends what was sent over them.",
 	},
 ];
+
+// The reason the server gives a check an old agent does not know yet.
+export const AGENT_UPDATE_REASON = "update the PatchMon agent";
 
 export const CHECK_STATUS = {
 	ok: { label: "Working", tone: "good" },
 	error: { label: "Error", tone: "bad" },
 	unavailable: { label: "Not available", tone: "warn" },
 	unsupported: { label: "Not on this OS", tone: "muted" },
+	agent_update: { label: "Agent update needed", tone: "warn" },
 };
 
 export const POSTURES = {
@@ -125,6 +139,44 @@ export const FACTOR_EVENT_TYPE = {
 	NEW_LISTENER: "new_listener",
 	CONFIG_DRIFT: "config_drift",
 	PRIVESC_ANOMALY: "privesc_anomaly",
+	SUSPICIOUS_PROCESS: "suspicious_process",
+	WORLD_WRITABLE_CONFIG: "config_world_writable",
+	ATTACKER_CONTACT: "attacker_contact",
+};
+
+// Fallback names for factor codes, used only when the server sends no label.
+export const FACTOR_LABELS = {
+	AUTH_FAILURES: "Failed logins",
+	BRUTE_FORCE: "Password guessing",
+	SENSITIVE_FILE_ACCESS: "Sensitive file changes",
+	TMP_EXEC: "Program ran from a temp folder",
+	NEW_AUTH_SOURCE: "Login from a new place",
+	PASSWORD_CHANGE: "Password file changed",
+	NEW_LISTENER: "New open port",
+	CONFIG_DRIFT: "Config file changed",
+	PRIVESC_ANOMALY: "Unusual admin command use",
+	HIGH_FD: "Program holding many files open",
+	ZOMBIES: "Zombie processes",
+	SUSPICIOUS_PROCESS: "Suspicious program",
+	STUCK_PROCESSES: "Stuck processes",
+	HIGH_MEMORY: "Programs using a lot of memory",
+	WORLD_WRITABLE_CONFIG: "Config file anyone can change",
+	ATTACKER_CONTACT: "Contact with an attacking address",
+	COVERAGE_GAP: "Checks not working",
+	LIKELY_COMPROMISE: "Likely break-in",
+	FLEET_ATTACKER: "Address attacking several hosts",
+	VULN_EXPOSED: "Open port with known vulnerabilities",
+};
+
+// Labels for the suspicious_process patterns the agent (and server) report.
+export const PROCESS_PATTERNS = {
+	web_shell: "Web server started a shell",
+	db_shell: "Database started a shell",
+	cron_downloader: "Scheduled job downloading",
+	miner_name: "Known crypto-miner",
+	running_from_tmp: "Running from a temp folder",
+	deleted_exe: "Running a deleted program",
+	shell_surge: "Unusual number of shells",
 };
 
 export const EVENT_TYPES = {
@@ -136,6 +188,10 @@ export const EVENT_TYPES = {
 	password_change: "Password file changed",
 	privesc_anomaly: "Unusual admin command use",
 	salt_rotated: "User code key changed",
+	suspicious_process: "Suspicious program",
+	config_world_writable: "Config file anyone can change",
+	attacker_contact: "Contact with an attacking address",
+	new_outbound: "New outbound connection",
 };
 
 export const KEY_KINDS = [
@@ -169,6 +225,51 @@ export const TONE_CLASSES = {
 
 const str = (v) => (v === undefined || v === null || v === "" ? null : v);
 
+// processChain is the child-first list of program names for a
+// suspicious_process event (the child itself first), or [].
+export function processChain(evidence) {
+	const e = evidence && typeof evidence === "object" ? evidence : {};
+	const chain = Array.isArray(e.chain)
+		? e.chain.filter((c) => typeof c === "string" && c !== "")
+		: [];
+	if (chain.length > 0) return chain;
+	return str(e.comm) ? [e.comm] : [];
+}
+
+// fileMode shows a numeric mode as octal (0666); strings pass through.
+function fileMode(mode) {
+	if (typeof mode === "number" && Number.isFinite(mode)) {
+		return `0${(mode & 0o7777).toString(8)}`;
+	}
+	return str(mode);
+}
+
+// remote joins an address and port as 203.0.113.9:443 ([::1]:443 for IPv6).
+function remote(ip, port) {
+	if (!str(ip)) return null;
+	const host = String(ip).includes(":") ? `[${ip}]` : ip;
+	return str(port) !== null ? `${host}:${port}` : host;
+}
+
+function describeProcess(e) {
+	const label = PROCESS_PATTERNS[e.pattern] ?? "Suspicious program";
+	if (e.pattern === "shell_surge") {
+		const usual =
+			typeof e.baseline === "number"
+				? ` (usually about ${Math.round(e.baseline)})`
+				: "";
+		return `${label}: ${e.count ?? "many"} shells running${usual}`;
+	}
+	const [child, ...parents] = processChain(e);
+	let text = `${label}: ${child ?? str(e.exe) ?? "unknown program"}`;
+	if (parents.length > 0) text += ` <- ${parents.join(" <- ")}`;
+	else if (str(e.exe) && e.exe !== child) text += ` (${e.exe})`;
+	if (typeof e.count === "number" && e.count > 1) {
+		text += `, ${e.count} running`;
+	}
+	return text;
+}
+
 // describeEvent turns an event's evidence into one plain sentence.
 export function describeEvent(type, evidence) {
 	const e = evidence && typeof evidence === "object" ? evidence : {};
@@ -199,6 +300,25 @@ export function describeEvent(type, evidence) {
 		}
 		case "salt_rotated":
 			return "The key used to code user names was replaced, so user codes start fresh";
+		case "suspicious_process":
+			return describeProcess(e);
+		case "config_world_writable": {
+			const mode = fileMode(e.mode);
+			return `${e.path ?? "A config file"} can be changed by any user${mode ? ` (mode ${mode})` : ""}`;
+		}
+		case "attacker_contact": {
+			const to = remote(e.raddr ?? e.ip, e.rport ?? e.port) ?? "an address";
+			const who = str(e.comm) ?? str(e.proc) ?? "A program";
+			return `${who} is connected to ${to}, an address that attacked your hosts`;
+		}
+		case "new_outbound": {
+			const who = str(e.comm) ?? str(e.proc) ?? "A program";
+			const port = e.rport ?? e.port;
+			const to = str(e.raddr ?? e.ip)
+				? ` (${remote(e.raddr ?? e.ip, port)})`
+				: "";
+			return `${who} connected out to port ${port ?? "?"} for the first time${to}`;
+		}
 		default:
 			return EVENT_TYPES[type] ?? type;
 	}

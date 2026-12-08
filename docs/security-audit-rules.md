@@ -12,17 +12,34 @@ auditd only records what its rules ask for. Without the PatchMon rules these
 checks show **unavailable** with the reason, for example "auditd is not
 running" or "the PatchMon audit rules are not loaded".
 
-These three checks exist only on Linux. On FreeBSD and Windows hosts they
-show **unsupported** with the reason, and the Install audit rules button
-answers that rules can only be installed on Linux. The other checks still
-run there:
+On FreeBSD the same three checks read the BSM audit trail that auditd writes
+under /var/audit. They show **unavailable** until audit is set up. In
+`/etc/security/audit_control` set:
+
+```
+flags:lo,ex,fw,fm
+naflags:lo,ex,fw,fm
+policy:cnt
+```
+
+then run `sysrc auditd_enable=YES && service auditd start`. Leave `argv` out
+of `policy`, so command lines stay out of the trail. `naflags` matters:
+daemons that never logged in are audited under it, so without it a
+compromised daemon running a program from /tmp is not seen. A script started
+through its `#!` line is recorded under its interpreter, so on FreeBSD
+`tmp_exec` catches programs run from /tmp, not scripts. The Install audit
+rules button works on Linux only; on FreeBSD set audit up by hand as above.
+
+On Windows these three checks show **unsupported**. The other checks run on
+FreeBSD and Windows too:
 
 | Check | FreeBSD | Windows |
 |---|---|---|
 | Listening ports | yes (sockstat) | yes |
 | Config file changes | yes (master.passwd, sudoers, sshd_config, rc.conf and more) | the hosts file only |
 | Processes | yes, with open-file counts | yes, with handle counts of 10,000 or more |
-| SSH login failures | yes (/var/log/auth.log) | unsupported |
+| SSH login failures | yes (/var/log/auth.log) | yes (Security log events 4625, and 4624 logon types 3 and 10; needs SYSTEM or Event Log Readers) |
+| Network connections | yes (sockstat) | yes |
 
 ## What the agent sends, and what it never sends
 

@@ -27,6 +27,11 @@ func TestIncidentIndicator(t *testing.T) {
 		{"listener with program", "new_listener", `{"proto":"tcp","port":4444,"proc":"nc"}`, IncidentListener, "tcp:4444 nc"},
 		{"listener without program", "new_listener", `{"proto":"udp","port":53}`, IncidentListener, "udp:53"},
 		{"listener without port", "new_listener", `{"proto":"tcp"}`, "", ""},
+		{"miner by hash", "suspicious_process", `{"pattern":"miner_name","exe":"/opt/xmrig","sha256":"abc"}`, IncidentTmpProgram, "abc"},
+		{"program run from temp by hash", "suspicious_process", `{"pattern":"running_from_tmp","exe":"/tmp/x","sha256":"abc"}`, IncidentTmpProgram, "abc"},
+		{"suspicious program without a hash is not shared", "suspicious_process", `{"pattern":"miner_name","exe":"/opt/xmrig"}`, "", ""},
+		{"web shell is not shared", "suspicious_process", `{"pattern":"web_shell","sha256":"abc"}`, "", ""},
+		{"shell surge is not shared", "suspicious_process", `{"pattern":"shell_surge","count":9}`, "", ""},
 		{"other types are not shared", "password_change", `{"path":"/etc/shadow"}`, "", ""},
 		{"bad evidence", "brute_force", `{not json`, "", ""},
 	}

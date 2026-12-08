@@ -14,6 +14,9 @@ import {
 	PanelRightOpen,
 	Play,
 	Send,
+	ShieldAlert,
+	ShieldCheck,
+	ShieldX,
 	TerminalSquare,
 	X,
 } from "lucide-react";
@@ -22,6 +25,25 @@ import { useSidebar } from "../contexts/SidebarContext";
 import { aiAPI, settingsAPI } from "../utils/api";
 import { isWindowsOs } from "../utils/windowsPatching";
 import ModalPortal from "./ui/ModalPortal";
+
+// Badge for the server's verdict on each command the AI assistant suggests.
+const policyStyles = {
+	safe: {
+		label: "Read-only",
+		Icon: ShieldCheck,
+		className: "bg-green-900/30 border-green-700/50 text-green-300",
+	},
+	warning: {
+		label: "Caution",
+		Icon: ShieldAlert,
+		className: "bg-amber-900/30 border-amber-700/50 text-amber-300",
+	},
+	blocked: {
+		label: "Blocked",
+		Icon: ShieldX,
+		className: "bg-red-900/30 border-red-700/50 text-red-300",
+	},
+};
 
 /** Remove line breaks from values before logging to avoid log injection (CWE-117). */
 function sanitizeForLog(value) {
@@ -173,7 +195,10 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 			const response = await aiAPI.assist({
 				question: userMessage,
 				context: getTerminalContext(),
-				history: aiMessages.slice(-10), // Last 10 messages for context
+				// Last 10 messages for context
+				history: aiMessages
+					.slice(-10)
+					.map(({ role, content }) => ({ role, content })),
 			});
 
 			setAiMessages((prev) => [
@@ -182,6 +207,12 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 					id: ++aiMsgIdRef.current,
 					role: "assistant",
 					content: response.data.response,
+					// Each suggested command with the server's policy verdict.
+					// Older servers send none; the commands are then found
+					// in the reply text and carry no verdict.
+					commands: Array.isArray(response.data.commands)
+						? response.data.commands
+						: undefined,
 				},
 			]);
 		} catch (err) {
@@ -199,8 +230,10 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 		}
 	};
 
-	// Send a command from AI to terminal (without pressing Enter)
-	const sendCommandToTerminal = useCallback((command) => {
+	// Send a command from AI to terminal (without pressing Enter). A command
+	// the server's policy blocked is never sent.
+	const sendCommandToTerminal = useCallback((command, policy) => {
+		if (policy?.verdict === "blocked") return;
 		if (wsRef.current?.readyState === WebSocket.OPEN) {
 			wsRef.current.send(
 				JSON.stringify({
@@ -1423,7 +1456,11 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 									{aiMessages.map((msg) => {
 										const codeBlocks =
 											msg.role === "assistant" && !msg.isError
-												? extractCodeBlocks(msg.content)
+												? (msg.commands ??
+													extractCodeBlocks(msg.content).map((command) => ({
+														command,
+														policy: null,
+													})))
 												: [];
 										return (
 											<div
@@ -1452,20 +1489,74 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 																<span className="text-xs text-secondary-400">
 																	Send to terminal:
 																</span>
-																{codeBlocks.map((cmd) => (
-																	<button
-																		key={`cmd-${cmd}`}
-																		type="button"
-																		onClick={() => sendCommandToTerminal(cmd)}
-																		className="w-full flex items-center gap-2 px-2 py-1.5 text-xs bg-secondary-600/50 hover:bg-primary-600/50 border border-secondary-500/50 hover:border-primary-500/50 rounded text-left transition-colors group"
-																		title="Click to send command to terminal"
-																	>
-																		<Play className="h-3 w-3 text-primary-400 group-hover:text-primary-300 flex-shrink-0" />
-																		<code className="flex-1 text-secondary-200 group-hover:text-white font-mono truncate">
-																			{cmd}
-																		</code>
-																	</button>
-																))}
+																{codeBlocks.map(({ command, policy }) => {
+																	const blocked = policy?.verdict === "blocked";
+																	const style =
+																		policyStyles[policy?.verdict] ?? null;
+																	const reasons = policy?.reasons ?? [];
+																	return (
+																		<div
+																			key={`cmd-${command}`}
+																			className="space-y-1"
+																		>
+																			<button
+																				type="button"
+																				disabled={blocked}
+																				onClick={() =>
+																					sendCommandToTerminal(command, policy)
+																				}
+																				className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs border rounded text-left transition-colors group ${
+																					blocked
+																						? "bg-red-900/20 border-red-700/50 cursor-not-allowed"
+																						: "bg-secondary-600/50 hover:bg-primary-600/50 border-secondary-500/50 hover:border-primary-500/50"
+																				}`}
+																				title={
+																					blocked
+																						? `Blocked: ${reasons.join("; ")}`
+																						: reasons.length > 0
+																							? `Click to send to terminal. Check first: ${reasons.join("; ")}`
+																							: "Click to send command to terminal"
+																				}
+																			>
+																				{blocked ? (
+																					<ShieldX className="h-3 w-3 text-red-400 flex-shrink-0" />
+																				) : (
+																					<Play className="h-3 w-3 text-primary-400 group-hover:text-primary-300 flex-shrink-0" />
+																				)}
+																				<code
+																					className={`flex-1 font-mono truncate ${
+																						blocked
+																							? "text-red-300/80 line-through"
+																							: "text-secondary-200 group-hover:text-white"
+																					}`}
+																				>
+																					{command}
+																				</code>
+																				{style && (
+																					<span
+																						className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium flex-shrink-0 ${style.className}`}
+																					>
+																						<style.Icon className="h-3 w-3" />
+																						{style.label}
+																					</span>
+																				)}
+																			</button>
+																			{reasons.length > 0 && (
+																				<ul
+																					className={`pl-5 text-[11px] list-disc ${
+																						blocked
+																							? "text-red-300"
+																							: "text-amber-300"
+																					}`}
+																				>
+																					{reasons.map((reason) => (
+																						<li key={reason}>{reason}</li>
+																					))}
+																				</ul>
+																			)}
+																		</div>
+																	);
+																})}
 															</div>
 														)}
 													</div>

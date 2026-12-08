@@ -26,6 +26,7 @@ import Dashboard from "./pages/Dashboard";
 import Docker from "./pages/Docker";
 import Hosts from "./pages/Hosts";
 import Login from "./pages/Login";
+import NotFound, { AlertsRedirect } from "./pages/NotFound";
 import Packages from "./pages/Packages";
 import Patching from "./pages/Patching";
 import Reporting from "./pages/Reporting";
@@ -43,6 +44,12 @@ const ComplianceHostDetail = lazy(
 );
 const ComplianceRuleDetail = lazy(
 	() => import("./pages/compliance/RuleDetail"),
+);
+const ComplianceFrameworkDetail = lazy(
+	() => import("./pages/compliance/FrameworkDetail"),
+);
+const ComplianceControlDetail = lazy(
+	() => import("./pages/compliance/ControlDetail"),
 );
 const DockerContainerDetail = lazy(
 	() => import("./pages/docker/ContainerDetail"),
@@ -195,6 +202,15 @@ function AppRoutes() {
 							</ProtectedRoute>
 						}
 					/>
+					{/* Old and mobile-app links: alerts live under Reporting. */}
+					<Route
+						path="/alerts"
+						element={
+							<ProtectedRoute requirePermission="can_view_reports">
+								<AlertsRedirect />
+							</ProtectedRoute>
+						}
+					/>
 					<Route
 						path="/repositories"
 						element={
@@ -265,6 +281,26 @@ function AppRoutes() {
 							<ProtectedRoute requirePermission="can_view_reports">
 								<ModuleGate module="compliance">
 									<ComplianceRuleDetail />
+								</ModuleGate>
+							</ProtectedRoute>
+						}
+					/>
+					<Route
+						path="/compliance/frameworks/:frameworkId"
+						element={
+							<ProtectedRoute requirePermission="can_view_reports">
+								<ModuleGate module="compliance">
+									<ComplianceFrameworkDetail />
+								</ModuleGate>
+							</ProtectedRoute>
+						}
+					/>
+					<Route
+						path="/compliance/frameworks/:frameworkId/controls/:controlId"
+						element={
+							<ProtectedRoute requirePermission="can_view_reports">
+								<ModuleGate module="compliance">
+									<ComplianceControlDetail />
 								</ModuleGate>
 							</ProtectedRoute>
 						}
@@ -534,6 +570,8 @@ function AppRoutes() {
 								</ProtectedRoute>
 							}
 						/>
+						{/* Keep last: unknown settings pages, inside the settings shell. */}
+						<Route path="*" element={<NotFound />} />
 					</Route>
 					<Route
 						path="/options"
@@ -551,6 +589,8 @@ function AppRoutes() {
 							</ProtectedRoute>
 						}
 					/>
+					{/* Keep last: any address without a page. */}
+					<Route path="*" element={<NotFound />} />
 				</Route>
 			</Routes>
 		</Suspense>

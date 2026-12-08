@@ -20,6 +20,10 @@ type AlertListParams struct {
 	// Assignment is either "assigned", "unassigned", or a user id. Empty
 	// means no assignment filter.
 	Assignment string
+	// ConditionKey matches metadata->>'condition_key' exactly, served by
+	// idx_alerts_condition_key (migration 000075). The mobile app uses it to
+	// open the alert behind a tapped push.
+	ConditionKey string
 }
 
 // Assignment filter values that select a group rather than a single user.
@@ -104,6 +108,12 @@ func alertsListWhereSQL(p AlertListParams) (where string, args []any, needsHisto
 		t := addArg(p.Type)
 		b.WriteString(" AND a.type = ")
 		b.WriteString(t)
+	}
+
+	if p.ConditionKey != "" {
+		ck := addArg(p.ConditionKey)
+		b.WriteString(" AND a.metadata->>'condition_key' = ")
+		b.WriteString(ck)
 	}
 
 	switch p.Assignment {

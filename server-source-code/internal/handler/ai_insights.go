@@ -186,6 +186,58 @@ func (h *AIHandler) BriefNow(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, map[string]any{"run": runView(*run), "hours": b.Hours})
 }
 
+// aiOverviewReviews is how many open AI observations the overview carries.
+const aiOverviewReviews = 20
+
+// AIOverview handles GET /api/v1/security/ai-overview: one read for clients
+// that may not call /ai/* (the mobile apps hold API tokens, and /ai/* stays
+// closed to them). It has no module gate, so a caller can always learn that
+// AI is unavailable. Only booleans, the latest brief and the open
+// observations go out: never the key, provider or token budget.
+func (h *AIHandler) AIOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !hostctx.HasModule(ctx, "ai") {
+		JSON(w, http.StatusOK, map[string]any{"ai": map[string]any{"available": false}})
+		return
+	}
+	s, err := h.settings.GetFirst(ctx)
+	if err != nil {
+		slog.Error("ai insights: overview settings failed", "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load settings")
+		return
+	}
+	runs, err := h.insights.ListRuns(ctx, store.AIRunFilter{Feature: insights.FeatureBrief, Limit: 1})
+	if err != nil {
+		slog.Error("ai insights: overview brief failed", "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load AI history")
+		return
+	}
+	reviews, err := h.insights.ListReviews(ctx, false, aiOverviewReviews)
+	if err != nil {
+		slog.Error("ai insights: overview reviews failed", "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load AI observations")
+		return
+	}
+	var latest *store.AIRunView
+	if len(runs) > 0 {
+		latest = &runs[0]
+	}
+	JSON(w, http.StatusOK, map[string]any{
+		"ai": map[string]any{
+			"available":           true,
+			"enabled":             s.AiEnabled,
+			"configured":          aiReady(s, h.enc),
+			"insights_enabled":    s.AiInsightsEnabled,
+			"triage_enabled":      s.AiTriageEnabled,
+			"brief_enabled":       s.AiBriefEnabled,
+			"correlation_enabled": s.AiCorrelationEnabled,
+			"review_enabled":      s.AiReviewEnabled,
+		},
+		"latest_brief": latest,
+		"reviews":      reviews,
+	})
+}
+
 func runView(r insights.Run) store.AIRunView {
 	v := store.AIRunView{
 		ID: r.ID, Feature: r.Feature, Status: r.Status, Provider: r.Provider, Model: r.Model,

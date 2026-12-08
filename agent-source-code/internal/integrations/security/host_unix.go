@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -40,7 +41,10 @@ type procHost struct {
 	authMu  sync.Mutex
 	authPos *authPos // nil until loaded from stateDir
 
-	auditState //nolint:unused // auditd read state; empty on FreeBSD, which has no auditd
+	stuckMu sync.Mutex
+	inDisk  map[string]bool // processes in uninterruptible wait at the last scan
+
+	auditState // audit trail read state: auditd on Linux, BSM on FreeBSD
 }
 
 func newProcHost(root string, pkgs pkgDB, j journal, stateDir string) *procHost {
@@ -72,14 +76,49 @@ func (h *procHost) Collect(ctx context.Context, check string, env Env) Result {
 		}
 		return Result{Status: StatusOK, Data: cs, Hashed: true}
 	case Processes:
-		ps, err := h.processes(ctx)
+		ps, err := h.processes(ctx, env)
 		if err != nil {
 			return Result{Status: StatusError, Reason: err.Error()}
 		}
 		return Result{Status: StatusOK, Data: ps}
+	case ProcessTree:
+		t, err := h.processTree(ctx, env)
+		if err != nil {
+			return Result{Status: StatusError, Reason: err.Error()}
+		}
+		return Result{Status: StatusOK, Data: t}
+	case Connections:
+		return h.connections(ctx, env)
 	default:
 		return unsupported("not available in this agent version")
 	}
+}
+
+// countStuck returns how many of the processes in uninterruptible wait now
+// were also waiting at the previous scan, and remembers the current set.
+// Keys are "pid:start", so a reused PID does not count.
+func (h *procHost) countStuck(now map[string]bool) int {
+	h.stuckMu.Lock()
+	defer h.stuckMu.Unlock()
+	n := 0
+	for k := range now {
+		if h.inDisk[k] {
+			n++
+		}
+	}
+	h.inDisk = now
+	return n
+}
+
+// uidName returns the account name for a UID, or the number when it has
+// none, cached for the agent's lifetime.
+func uidName(id uint32) string {
+	return lookupName(userNames, id, func(id string) string {
+		if u, err := user.LookupId(id); err == nil {
+			return u.Username
+		}
+		return id
+	})
 }
 
 // System implements Host.

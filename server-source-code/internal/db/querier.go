@@ -321,6 +321,10 @@ type Querier interface {
 	GetDockerImageCheckStats(ctx context.Context) (GetDockerImageCheckStatsRow, error)
 	GetFirstComplianceProfileByType(ctx context.Context, type_ string) (ComplianceProfile, error)
 	GetFirstSettings(ctx context.Context) (Setting, error)
+	// Latest results that carry a verdict, for the compliance framework rollup.
+	// Skipped and not-applicable rows cannot change a control's status, so they
+	// are filtered here to keep the row count near hosts x assessed rules.
+	GetFrameworkResultsFromScans(ctx context.Context, scanIds []string) ([]GetFrameworkResultsFromScansRow, error)
 	// The host counters here must match GetDashboardStats, otherwise a widget and
 	// the dashboard card it mirrors report different numbers for the same fleet.
 	// They previously filtered on status = 'active', which silently dropped hosts
@@ -645,6 +649,11 @@ type Querier interface {
 	ListNotificationDestinations(ctx context.Context) ([]NotificationDestination, error)
 	ListNotificationRoutes(ctx context.Context) ([]ListNotificationRoutesRow, error)
 	ListNotificationRoutesForEvent(ctx context.Context, dollar_1 string) ([]ListNotificationRoutesForEventRow, error)
+	// Routes for a resolution event: those listing the resolution type or "*", as
+	// for any event, plus routes listing the firing type it clears unless their
+	// match_rules set include_resolved to false. Internal Alerts destinations are
+	// never matched through the firing type, so a clear cannot open a new alert.
+	ListNotificationRoutesForResolution(ctx context.Context, arg ListNotificationRoutesForResolutionParams) ([]ListNotificationRoutesForResolutionRow, error)
 	ListOpenHostSecurityEventKeys(ctx context.Context, hostID string) ([]ListOpenHostSecurityEventKeysRow, error)
 	// Open events on hosts whose watchdog is on, for the security monitor.
 	ListOpenHostSecurityEventsForAlerts(ctx context.Context, types []string) ([]ListOpenHostSecurityEventsForAlertsRow, error)
@@ -753,6 +762,7 @@ type Querier interface {
 	SetHostPatchRebootPending(ctx context.Context, arg SetHostPatchRebootPendingParams) error
 	// Accepting never downgrades a pinned key.
 	SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error
+	SetHostSecurityLatestDetail(ctx context.Context, arg SetHostSecurityLatestDetailParams) error
 	SetNewsletterSubscribed(ctx context.Context, id string) error
 	SetPatchRunPolicySnapshot(ctx context.Context, arg SetPatchRunPolicySnapshotParams) error
 	SetPatchRunRebootRequired(ctx context.Context, arg SetPatchRunRebootRequiredParams) error

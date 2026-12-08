@@ -105,19 +105,80 @@ func socketInode(link string) (string, bool) {
 	return inode, ok && inode != ""
 }
 
-// procState returns the state letter from /proc/<pid>/stat. The command name
-// is in parentheses and may itself contain spaces or ')', so the state is the
-// first field after the last ')'.
-func procState(stat string) string {
+// procStat is the part of /proc/<pid>/stat the agent uses.
+type procStat struct {
+	state string
+	ppid  int32
+	flags uint64
+	start uint64 // clock ticks after boot
+	rss   int64  // resident pages
+	// full is set when the line reached the rss field, so ppid, flags,
+	// start and rss are all valid.
+	full bool
+}
+
+// pfKthread is PF_KTHREAD in the stat flags field: a kernel thread.
+const pfKthread = 0x00200000
+
+// parseProcStat reads /proc/<pid>/stat. The command name is in parentheses
+// and may itself contain spaces or ')', so fields are counted from the last
+// ')': state is the first, ppid the second, flags the seventh, starttime the
+// twentieth and rss the twenty-second. ok is false when there is no state.
+func parseProcStat(stat string) (procStat, bool) {
 	i := strings.LastIndexByte(stat, ')')
 	if i < 0 {
-		return ""
+		return procStat{}, false
 	}
 	f := strings.Fields(stat[i+1:])
 	if len(f) == 0 {
+		return procStat{}, false
+	}
+	ps := procStat{state: f[0]}
+	if len(f) > 1 {
+		if v, err := strconv.ParseInt(f[1], 10, 32); err == nil {
+			ps.ppid = int32(v)
+		}
+	}
+	if len(f) > 21 {
+		flags, e1 := strconv.ParseUint(f[6], 10, 64)
+		start, e2 := strconv.ParseUint(f[19], 10, 64)
+		rss, e3 := strconv.ParseInt(f[21], 10, 64)
+		if e1 == nil && e2 == nil && e3 == nil {
+			ps.flags, ps.start, ps.rss, ps.full = flags, start, rss, true
+		}
+	}
+	return ps, true
+}
+
+// kernelThread reports whether the stat line belongs to a kernel thread:
+// PF_KTHREAD when the flags were read, else kthreadd (PID 2) or its child.
+func (s procStat) kernelThread(pid int32) bool {
+	if s.full {
+		return s.flags&pfKthread != 0
+	}
+	return pid == 2 || s.ppid == 2
+}
+
+// procState returns the state letter from /proc/<pid>/stat.
+func procState(stat string) string {
+	s, _ := parseProcStat(stat)
+	return s.state
+}
+
+// parseStatusUID returns the real UID from /proc/<pid>/status, the first
+// value of its "Uid:" line.
+func parseStatusUID(status string) string {
+	for line := range strings.Lines(status) {
+		rest, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		if f := strings.Fields(rest); len(f) > 0 {
+			return f[0]
+		}
 		return ""
 	}
-	return f[0]
+	return ""
 }
 
 // parseDpkgOwner reads `dpkg-query -S <path>` output, "pkg[:arch]: /path".

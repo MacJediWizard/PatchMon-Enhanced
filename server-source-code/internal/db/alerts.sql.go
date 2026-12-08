@@ -252,12 +252,13 @@ func (q *Queries) GetAlertsToAutoResolve(ctx context.Context, arg GetAlertsToAut
 }
 
 const listActiveAlertsByType = `-- name: ListActiveAlertsByType :many
-SELECT id, type, metadata, created_at FROM alerts WHERE type = $1 AND is_active = true
+SELECT id, type, severity, metadata, created_at FROM alerts WHERE type = $1 AND is_active = true
 `
 
 type ListActiveAlertsByTypeRow struct {
 	ID        string           `json:"id"`
 	Type      string           `json:"type"`
+	Severity  string           `json:"severity"`
 	Metadata  []byte           `json:"metadata"`
 	CreatedAt pgtype.Timestamp `json:"created_at"`
 }
@@ -274,6 +275,7 @@ func (q *Queries) ListActiveAlertsByType(ctx context.Context, type_ string) ([]L
 		if err := rows.Scan(
 			&i.ID,
 			&i.Type,
+			&i.Severity,
 			&i.Metadata,
 			&i.CreatedAt,
 		); err != nil {

@@ -80,6 +80,7 @@ func ProcessHostStatusMonitor(ctx context.Context, d *database.DB, tenantHost st
 
 	hostDownAlerts, _ := d.Queries.ListActiveAlertsByType(ctx, "host_down")
 	alertsByHostID := make(map[string]string)
+	alertSeverity := make(map[string]string)
 	downSince := make(map[string]time.Time)
 	for _, a := range hostDownAlerts {
 		var meta map[string]interface{}
@@ -89,6 +90,7 @@ func ProcessHostStatusMonitor(ctx context.Context, d *database.DB, tenantHost st
 		if meta != nil {
 			if hid, ok := meta["host_id"].(string); ok {
 				alertsByHostID[hid] = a.ID
+				alertSeverity[hid] = a.Severity
 				downSince[hid] = hostDownSince(a.Metadata, a.CreatedAt.Time)
 			}
 		}
@@ -190,7 +192,7 @@ func ProcessHostStatusMonitor(ctx context.Context, d *database.DB, tenantHost st
 					Message:       fmt.Sprintf("Host %s is reporting again.", hn),
 					ReferenceType: "host",
 					ReferenceID:   host.ID,
-					Metadata:      map[string]interface{}{"host_id": host.ID, "host_name": hn},
+					Metadata:      recoveredMeta(host.ID, hn, alertSeverity[host.ID]),
 				})
 			}
 		}
@@ -306,6 +308,7 @@ func OnConnect(ctx context.Context, d *database.DB, apiID string, tenantHost str
 
 	// Resolve any active host_down alert for this host.
 	hadAlert := false
+	downSeverity := ""
 	activeAlerts, _ := d.Queries.ListActiveAlertsByType(ctx, "host_down")
 	alertsStore := store.NewAlertsStore(d)
 	for _, a := range activeAlerts {
@@ -316,6 +319,7 @@ func OnConnect(ctx context.Context, d *database.DB, apiID string, tenantHost str
 		if meta != nil {
 			if hid, ok := meta["host_id"].(string); ok && hid == host.ID {
 				hadAlert = true
+				downSeverity = a.Severity
 				if err := alertsStore.UpdateResolved(ctx, a.ID, nil); err != nil {
 					log.Debug("host_down: failed to resolve alert on connect", "api_id", apiID, "alert_id", a.ID, "error", err)
 				} else {
@@ -342,7 +346,7 @@ func OnConnect(ctx context.Context, d *database.DB, apiID string, tenantHost str
 				Message:       fmt.Sprintf("Host %s WebSocket reconnected.", hn),
 				ReferenceType: "host",
 				ReferenceID:   host.ID,
-				Metadata:      map[string]interface{}{"host_id": host.ID, "host_name": hn},
+				Metadata:      recoveredMeta(host.ID, hn, downSeverity),
 			})
 		} else {
 			// host_down is disabled or no alert existed — emit host_recovered
@@ -356,7 +360,7 @@ func OnConnect(ctx context.Context, d *database.DB, apiID string, tenantHost str
 					Message:       fmt.Sprintf("Host %s is online.", hn),
 					ReferenceType: "host",
 					ReferenceID:   host.ID,
-					Metadata:      map[string]interface{}{"host_id": host.ID, "host_name": hn},
+					Metadata:      standaloneRecoveredMeta(host.ID, hn),
 				})
 			}
 		}
@@ -475,4 +479,22 @@ func hostDownSince(metadata []byte, createdAt time.Time) time.Time {
 		return meta.LastUpdate
 	}
 	return createdAt
+}
+
+// standaloneRecoveredMeta is the metadata of a host_recovered sent on connect
+// when no host_down alert was open. It clears nothing, so it is marked
+// standalone and reaches only routes that list host_recovered.
+func standaloneRecoveredMeta(hostID, hostName string) map[string]interface{} {
+	return map[string]interface{}{"host_id": hostID, "host_name": hostName, notifications.MetaStandalone: true}
+}
+
+// recoveredMeta is the metadata of a host_recovered that clears a host_down
+// alert. resolves and alert_severity let routes that list host_down with a
+// severity floor above informational still receive the clear.
+func recoveredMeta(hostID, hostName, downSeverity string) map[string]interface{} {
+	meta := map[string]interface{}{"host_id": hostID, "host_name": hostName, "resolves": "host_down"}
+	if downSeverity != "" {
+		meta["alert_severity"] = downSeverity
+	}
+	return meta
 }

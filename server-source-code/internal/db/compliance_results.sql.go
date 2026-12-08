@@ -242,6 +242,60 @@ func (q *Queries) GetComplianceResultsForRuleFromScans(ctx context.Context, arg 
 	return items, nil
 }
 
+const getFrameworkResultsFromScans = `-- name: GetFrameworkResultsFromScans :many
+SELECT cs.host_id, crules.id AS rule_id, crules.rule_ref, crules.title, crules.severity, crules.section,
+       cp.type AS profile_type, cr.status
+FROM compliance_results cr
+JOIN compliance_rules crules ON crules.id = cr.rule_id
+JOIN compliance_scans cs ON cs.id = cr.scan_id
+JOIN compliance_profiles cp ON cp.id = cs.profile_id
+WHERE cr.scan_id = ANY($1::text[])
+  AND cr.status IN ('pass', 'passed', 'fail', 'failed', 'failure', 'warn', 'warning', 'warned', 'error', 'informational')
+`
+
+type GetFrameworkResultsFromScansRow struct {
+	HostID      string  `json:"host_id"`
+	RuleID      string  `json:"rule_id"`
+	RuleRef     string  `json:"rule_ref"`
+	Title       string  `json:"title"`
+	Severity    *string `json:"severity"`
+	Section     *string `json:"section"`
+	ProfileType string  `json:"profile_type"`
+	Status      string  `json:"status"`
+}
+
+// Latest results that carry a verdict, for the compliance framework rollup.
+// Skipped and not-applicable rows cannot change a control's status, so they
+// are filtered here to keep the row count near hosts x assessed rules.
+func (q *Queries) GetFrameworkResultsFromScans(ctx context.Context, scanIds []string) ([]GetFrameworkResultsFromScansRow, error) {
+	rows, err := q.db.Query(ctx, getFrameworkResultsFromScans, scanIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetFrameworkResultsFromScansRow
+	for rows.Next() {
+		var i GetFrameworkResultsFromScansRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.RuleID,
+			&i.RuleRef,
+			&i.Title,
+			&i.Severity,
+			&i.Section,
+			&i.ProfileType,
+			&i.Status,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getRuleAggregationsFromScans = `-- name: GetRuleAggregationsFromScans :many
 SELECT cr.rule_id, crules.rule_ref, crules.title, crules.severity, crules.section,
        cs.profile_id, cp.type as profile_type, cp.name as profile_name,
