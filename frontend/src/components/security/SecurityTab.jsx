@@ -35,6 +35,10 @@ import {
 } from "./securityLabels";
 import { Badge, Card, ProcessChain } from "./ui";
 
+// How often, and for how long, to ask about an auditd install still running.
+const AUDITD_POLL_MS = 3000;
+const AUDITD_INSTALL_WAIT_MS = 6 * 60 * 1000;
+
 const AUDIT_COLLECTORS = ["privesc", "file_access", "tmp_exec"];
 
 const securityKey = (hostId) => ["host-security", hostId];
@@ -778,13 +782,13 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 							disabled={installing || !settings.enabled}
 							title={
 								settings.enabled
-									? "Ask the agent to install and load these rules"
+									? "Ask the agent to install auditd if it is missing, then install and load these rules"
 									: "Turn on the security watchdog first"
 							}
 							onClick={onInstall}
 						>
 							{installing && <RefreshCw className="h-4 w-4 animate-spin" />}
-							Install audit rules
+							{installing ? "Installing…" : "Install auditd and rules"}
 						</button>
 					)}
 				</div>
@@ -794,10 +798,12 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 				"Admin command use", "Sensitive file changes" and "Programs run from
 				temp folders" read the system audit log. On Linux they need auditd and
 				these rules, saved as{" "}
-				<code className="font-mono">{AUDIT_RULES_PATH}</code>. Install them with
-				one click (the agent uses its own built-in copy, never one sent by the
-				server), or copy them and install by hand with{" "}
-				<code className="font-mono">sudo augenrules --load</code>.
+				<code className="font-mono">{AUDIT_RULES_PATH}</code>. One click
+				installs both: the agent adds the auditd package with the host's package
+				manager if it is missing, starts it, then writes and loads its own
+				built-in copy of the rules (never one sent by the server). Installing
+				the package can take a few minutes. Or copy the rules and install by
+				hand with <code className="font-mono">sudo augenrules --load</code>.
 			</p>
 			<p className="mt-2 text-sm text-secondary-600 dark:text-secondary-300">
 				On FreeBSD they read the BSM audit trail instead. Turn on auditd (
@@ -889,7 +895,27 @@ export default function SecurityTab({ hostId, canManage }) {
 		onError,
 	});
 	const installMutation = useMutation({
-		mutationFn: () => adminHostsAPI.installAuditRules(hostId),
+		mutationFn: async () => {
+			let res = await adminHostsAPI.installAuditRules(hostId, {
+				installAuditd: true,
+			});
+			// Installing the package can outlast the server's wait. It then
+			// answers "pending" with a request id to ask about.
+			const deadline = Date.now() + AUDITD_INSTALL_WAIT_MS;
+			while (res.data?.code === "pending") {
+				if (Date.now() > deadline) {
+					throw new Error(
+						"The agent is still installing auditd. Check this host again in a few minutes.",
+					);
+				}
+				await new Promise((r) => setTimeout(r, AUDITD_POLL_MS));
+				res = await adminHostsAPI.auditRulesInstallStatus(
+					hostId,
+					res.data.request_id,
+				);
+			}
+			return res;
+		},
 		onSuccess: (res) => {
 			const r = res.data ?? {};
 			if (r.success === false) {

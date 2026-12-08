@@ -535,7 +535,7 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 			case "reboot_host":
 				go handleRebootRequest(m.rebootRequestID, m.rebootDelayMinutes, m.rebootReason)
 			case "install_audit_rules":
-				go handleInstallAuditRules(m.auditRulesRequestID)
+				go handleInstallAuditRules(m.auditRulesRequestID, m.auditRulesAuditd)
 			case "compliance_scan":
 				logger.WithFields(logutil.SanitizeMap(map[string]interface{}{
 					"profile_type":       m.profileType,
@@ -1423,6 +1423,7 @@ type wsMsg struct {
 	rebootReason       string
 	// install_audit_rules fields
 	auditRulesRequestID string
+	auditRulesAuditd    bool // also install and start the auditd package
 	// RDP proxy fields
 	rdpProxySessionID string // Unique session ID for RDP proxy
 	rdpProxyHost      string // RDP target host (default localhost)
@@ -1939,6 +1940,7 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 			RequestID          string `json:"request_id"`
 			RebootDelayMinutes int    `json:"reboot_delay_minutes"`
 			RebootReason       string `json:"reboot_reason"`
+			InstallAuditd      bool   `json:"install_auditd"`
 		}
 		if err := json.Unmarshal(data, &payload); err != nil {
 			logger.WithError(err).WithField("message_bytes", len(data)).Warn("Failed to parse WebSocket message")
@@ -2086,8 +2088,8 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 				rebootReason:       payload.RebootReason,
 			})
 		case "install_audit_rules":
-			logger.Info("install_audit_rules received")
-			dispatchWSMessage(out, wsMsg{kind: "install_audit_rules", auditRulesRequestID: payload.RequestID})
+			logger.WithField("install_auditd", payload.InstallAuditd).Info("install_audit_rules received")
+			dispatchWSMessage(out, wsMsg{kind: "install_audit_rules", auditRulesRequestID: payload.RequestID, auditRulesAuditd: payload.InstallAuditd})
 		case "upgrade_ssg":
 			logger.WithField("version", payload.Version).Info("upgrade_ssg received from WebSocket")
 			dispatchWSMessage(out, wsMsg{kind: "upgrade_ssg", version: payload.Version})

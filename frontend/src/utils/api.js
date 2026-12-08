@@ -200,8 +200,12 @@ export const adminHostsAPI = {
 		api.post(`/hosts/${hostId}/security/events/${eventId}/resolve`),
 	changeSecurityBaseline: (hostId, change) =>
 		api.post(`/hosts/${hostId}/security/baseline`, change),
-	installAuditRules: (hostId) =>
-		api.post(`/hosts/${hostId}/security/audit-rules/install`),
+	installAuditRules: (hostId, { installAuditd = false } = {}) =>
+		api.post(`/hosts/${hostId}/security/audit-rules/install`, {
+			install_auditd: installAuditd,
+		}),
+	auditRulesInstallStatus: (hostId, requestId) =>
+		api.get(`/hosts/${hostId}/security/audit-rules/install/${requestId}`),
 	list: (params = {}) => api.get("/hosts/admin/list", { params }),
 	delete: (hostId) => api.delete(`/hosts/${hostId}`),
 	deleteBulk: (hostIds) => api.delete("/hosts/bulk", { data: { hostIds } }),

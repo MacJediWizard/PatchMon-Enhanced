@@ -1,7 +1,8 @@
-// Package auditrules asks an agent to install PatchMon's built-in auditd rules
-// and waits for its answer. The request carries no rules: the agent only ever
-// writes the fixed set compiled into it, so the server cannot change what is
-// installed.
+// Package auditrules asks an agent to install PatchMon's built-in auditd rules,
+// and optionally the auditd package itself, and waits for its answer. The
+// request carries no rules or commands: the agent only ever writes the fixed
+// set compiled into it and runs its own fixed package commands, so the server
+// cannot change what is installed.
 package auditrules
 
 import (
@@ -25,8 +26,11 @@ const maxErrorLength = 600
 type Code string
 
 // Outcomes. CodeNoResponse means the rules may or may not have been installed.
+// CodePending means the agent is still installing auditd: ask Status for the
+// result.
 const (
 	CodeInstalled    Code = "installed"
+	CodePending      Code = "pending"
 	CodeWatchdogOff  Code = "watchdog_off"
 	CodeNotConnected Code = "not_connected"
 	CodeFailed       Code = "failed"
@@ -38,6 +42,8 @@ const (
 type Result struct {
 	Code    Code
 	Message string
+	// RequestID is set on CodePending, for Status.
+	RequestID string
 }
 
 // Sender is the part of the agent registry a request needs.
@@ -56,7 +62,14 @@ type Settings interface {
 type Acks interface {
 	SetAuditRulesResult(ctx context.Context, apiID, requestID string, result store.AgentActionResult) error
 	TakeAuditRulesResult(ctx context.Context, apiID, requestID string) (*store.AgentActionResult, error)
+	MarkAuditRulesPending(ctx context.Context, apiID, requestID string, ttl time.Duration) error
+	AuditRulesPending(ctx context.Context, apiID, requestID string) (bool, error)
 }
+
+// pendingTTL is how long a result can be asked for after the request. The
+// agent gives a package install up to 4 minutes, then up to 30 seconds for the
+// rules.
+const pendingTTL = 6 * time.Minute
 
 // Service sends install requests.
 type Service struct {
@@ -80,28 +93,71 @@ func (s *Service) WithAckWait(d time.Duration) *Service {
 	return s
 }
 
-// Request installs the rules on one host whose watchdog is on.
-func (s *Service) Request(ctx context.Context, host *models.Host) Result {
+// Request installs the rules on one host whose watchdog is on. With
+// withAuditd the agent first installs and starts auditd when it is missing;
+// that can outlast the wait, and then the result is CodePending.
+func (s *Service) Request(ctx context.Context, host *models.Host, withAuditd bool) Result {
 	st, err := s.settings.GetSettings(ctx, host.ID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return Result{CodeWatchdogOff, "Turn on the security watchdog for this host first"}
+		return Result{Code: CodeWatchdogOff, Message: "Turn on the security watchdog for this host first"}
 	case err != nil:
-		return Result{CodeError, "Failed to read the host's security settings"}
+		return Result{Code: CodeError, Message: "Failed to read the host's security settings"}
 	case !st.Enabled:
-		return Result{CodeWatchdogOff, "Turn on the security watchdog for this host first"}
+		return Result{Code: CodeWatchdogOff, Message: "Turn on the security watchdog for this host first"}
 	}
 	if !s.agents.IsConnected(host.ApiID) {
-		return Result{CodeNotConnected, "Agent is not connected"}
+		return Result{Code: CodeNotConnected, Message: "Agent is not connected"}
 	}
 	requestID := uuid.NewString()
-	if err := s.agents.SendJSON(host.ApiID, map[string]any{
-		"type":       "install_audit_rules",
-		"request_id": requestID,
-	}); err != nil {
-		return Result{CodeNotConnected, "Failed to reach the agent"}
+	msg := map[string]any{"type": "install_audit_rules", "request_id": requestID}
+	if withAuditd {
+		msg["install_auditd"] = true
+		if err := s.acks.MarkAuditRulesPending(ctx, host.ApiID, requestID, pendingTTL); err != nil {
+			return Result{Code: CodeError, Message: "Failed to record the request"}
+		}
 	}
-	return s.await(ctx, host.ApiID, requestID)
+	if err := s.agents.SendJSON(host.ApiID, msg); err != nil {
+		return Result{Code: CodeNotConnected, Message: "Failed to reach the agent"}
+	}
+	res := s.await(ctx, host.ApiID, requestID)
+	if res.Code == CodeNoResponse && withAuditd {
+		return Result{Code: CodePending, Message: "Installing auditd on the host. This can take a few minutes.", RequestID: requestID}
+	}
+	return res
+}
+
+// Status returns the outcome of a request that came back CodePending.
+func (s *Service) Status(ctx context.Context, host *models.Host, requestID string) Result {
+	if uuid.Validate(requestID) != nil {
+		return Result{Code: CodeNoResponse, Message: "Unknown request"}
+	}
+	if res, done := s.take(ctx, host.ApiID, requestID); done {
+		return res
+	}
+	pending, err := s.acks.AuditRulesPending(ctx, host.ApiID, requestID)
+	switch {
+	case err != nil:
+		return Result{Code: CodeError, Message: "Failed to read the request's state"}
+	case pending:
+		return Result{Code: CodePending, Message: "Still installing auditd on the host", RequestID: requestID}
+	}
+	return Result{Code: CodeNoResponse, Message: "The agent did not report back in time. Check the host's audit checks on its next report, or try again."}
+}
+
+// take returns the agent's reply as a Result, if there is one.
+func (s *Service) take(ctx context.Context, apiID, requestID string) (Result, bool) {
+	ack, err := s.acks.TakeAuditRulesResult(ctx, apiID, requestID)
+	if err != nil || ack == nil {
+		return Result{}, false
+	}
+	if ack.OK {
+		return Result{Code: CodeInstalled, Message: "Audit rules installed and loaded"}, true
+	}
+	if ack.Error == "" {
+		return Result{Code: CodeFailed, Message: "The agent could not install the audit rules"}, true
+	}
+	return Result{Code: CodeFailed, Message: ack.Error}, true
 }
 
 func (s *Service) await(ctx context.Context, apiID, requestID string) Result {
@@ -110,19 +166,12 @@ func (s *Service) await(ctx context.Context, apiID, requestID string) Result {
 	tick := time.NewTicker(s.ackPoll)
 	defer tick.Stop()
 	for {
-		ack, err := s.acks.TakeAuditRulesResult(ctx, apiID, requestID)
-		if err == nil && ack != nil {
-			if ack.OK {
-				return Result{CodeInstalled, "Audit rules installed and loaded"}
-			}
-			if ack.Error == "" {
-				return Result{CodeFailed, "The agent could not install the audit rules"}
-			}
-			return Result{CodeFailed, ack.Error}
+		if res, done := s.take(ctx, apiID, requestID); done {
+			return res
 		}
 		select {
 		case <-ctx.Done():
-			return Result{CodeNoResponse, "The agent did not answer. It may be too old to install audit rules; update it, or check the host before trying again."}
+			return Result{Code: CodeNoResponse, Message: "The agent did not answer. It may be too old to install audit rules; update it, or check the host before trying again."}
 		case <-tick.C:
 		}
 	}

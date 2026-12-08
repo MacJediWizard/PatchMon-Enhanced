@@ -26,6 +26,7 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		resolveSecurityEvent: vi.fn(),
 		changeSecurityBaseline: vi.fn(),
 		installAuditRules: vi.fn(),
+		auditRulesInstallStatus: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -355,11 +356,49 @@ describe("SecurityTab", () => {
 			},
 		});
 		renderTab();
-		fireEvent.click(await screen.findByText("Install audit rules"));
+		fireEvent.click(await screen.findByText("Install auditd and rules"));
 		expect(
 			await screen.findByText("auditd is not installed on this host"),
 		).toBeInTheDocument();
-		expect(adminHostsAPI.installAuditRules).toHaveBeenCalledWith("host-1");
+		expect(adminHostsAPI.installAuditRules).toHaveBeenCalledWith("host-1", {
+			installAuditd: true,
+		});
+		expect(adminHostsAPI.auditRulesInstallStatus).not.toHaveBeenCalled();
+	});
+
+	it("keeps asking while auditd installs, then reports the outcome", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		try {
+			adminHostsAPI.installAuditRules.mockResolvedValue({
+				data: { code: "pending", request_id: "req-9", message: "Installing" },
+			});
+			adminHostsAPI.auditRulesInstallStatus
+				.mockResolvedValueOnce({
+					data: { code: "pending", request_id: "req-9" },
+				})
+				.mockResolvedValueOnce({
+					data: {
+						success: true,
+						code: "installed",
+						message: "Audit rules installed and loaded",
+					},
+				});
+			renderTab();
+			fireEvent.click(await screen.findByText("Install auditd and rules"));
+			expect(await screen.findByText("Installing…")).toBeInTheDocument();
+			await vi.advanceTimersByTimeAsync(3000);
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(
+				await screen.findByText("Audit rules installed and loaded"),
+			).toBeInTheDocument();
+			expect(adminHostsAPI.auditRulesInstallStatus).toHaveBeenCalledTimes(2);
+			expect(adminHostsAPI.auditRulesInstallStatus).toHaveBeenCalledWith(
+				"host-1",
+				"req-9",
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("hides every change button from users who cannot manage hosts", async () => {
@@ -371,7 +410,7 @@ describe("SecurityTab", () => {
 			"Mark resolved",
 			"Pin",
 			"Remove",
-			"Install audit rules",
+			"Install auditd and rules",
 		]) {
 			expect(screen.queryByText(label)).not.toBeInTheDocument();
 		}

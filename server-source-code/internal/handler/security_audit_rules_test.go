@@ -15,6 +15,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtest"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -112,7 +113,62 @@ func TestInstallAuditRulesEndpoint(t *testing.T) {
 		t.Fatalf("audit rows %d (%d ok, %d with the reason), want 4 (1, 1)", n, ok, withReason)
 	}
 
+	// Bodies: only {"install_auditd": bool} is accepted.
+	for _, body := range []string{`{"install_auditd":"yes"}`, `{"rules":["-w /"]}`, `not json`} {
+		rec := httptest.NewRecorder()
+		h.InstallAuditRules(rec, withHostIDParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)), okID))
+		if rec.Code != 400 {
+			t.Fatalf("body %s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+
+	// Installing auditd too: a slow agent leaves the request pending, and the
+	// status endpoint reports the outcome once it arrives.
+	slowID, slowAPI := add(true)
+	slowGot := connectCapturingAgent(t, reg, slowAPI)
 	rec := httptest.NewRecorder()
+	h.InstallAuditRules(rec, withHostIDParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"install_auditd":true}`)), slowID))
+	var resp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	reqID, _ := resp["request_id"].(string)
+	if rec.Code != http.StatusAccepted || resp["code"] != "pending" || reqID == "" {
+		t.Fatalf("pending: %d %s", rec.Code, rec.Body)
+	}
+	var sentMsg map[string]any
+	_ = json.Unmarshal(<-slowGot, &sentMsg)
+	if sentMsg["install_auditd"] != true || sentMsg["request_id"] != reqID {
+		t.Fatalf("agent got %v", sentMsg)
+	}
+	status := func(hostID, reqID string) *httptest.ResponseRecorder {
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("hostId", hostID)
+		rctx.URLParams.Add("requestId", reqID)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		rec := httptest.NewRecorder()
+		h.AuditRulesInstallStatus(rec, req)
+		return rec
+	}
+	if rec := status(slowID, reqID); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"code":"pending"`) {
+		t.Fatalf("still pending: %d %s", rec.Code, rec.Body)
+	}
+	if rec := status(okID, reqID); rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("another host read the request: %d %s", rec.Code, rec.Body)
+	}
+	b, _ := json.Marshal(map[string]any{"request_id": reqID, "ok": true})
+	svc.HandleAgentResult(ctx, slowAPI, b)
+	if rec := status(slowID, reqID); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"code":"installed"`) {
+		t.Fatalf("finished: %d %s", rec.Code, rec.Body)
+	}
+	var slowRows int
+	if err := d.RawQueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE event = 'security_audit_rules_install' AND details LIKE '%'||$1||'%'`, slowID).Scan(&slowRows); err != nil {
+		t.Fatal(err)
+	}
+	if slowRows != 2 {
+		t.Fatalf("audit rows for the auditd install %d, want 2 (request and outcome)", slowRows)
+	}
+
+	rec = httptest.NewRecorder()
 	NewSecurityHandler(security, hosts, nil).InstallAuditRules(rec, withHostIDParam(httptest.NewRequest(http.MethodPost, "/", nil), okID))
 	if rec.Code != 503 {
 		t.Fatalf("without Redis: %d", rec.Code)
