@@ -878,6 +878,8 @@ Browser-based SSH session to the host, proxied through the agent. No inbound por
 
 Gated by the `ssh_terminal` module. The agent-side `ssh-proxy-enabled` switch in `config.yml` must also be on. This is **not** a UI toggle, due to its security implications. See the SSH section of Agent Configuration Reference.
 
+In direct mode the PatchMon server itself connects to the host's SSH port, so that port must be reachable from the server through any firewall between them. A direct connection gives up after 15 seconds with "Could not reach <host>:<port>", which usually means a firewall drops the traffic; allow it, or use the agent proxy mode.
+
 On Windows hosts the tab connects to the Windows OpenSSH Server, which is not enabled by default. See [Windows hosts](#web-ssh-terminal-windows).
 
 ### RDP (Windows only)

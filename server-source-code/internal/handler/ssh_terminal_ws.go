@@ -28,6 +28,10 @@ const (
 	sshTerminalPongWait   = 90 * time.Second
 	sshTerminalPingPeriod = 30 * time.Second
 	sshTerminalWriteWait  = 10 * time.Second
+	// sshTerminalDialWait bounds a direct connection: the TCP connect, and then
+	// the SSH handshake and login together. Without it an unreachable host
+	// holds the terminal for the kernel's TCP timeout, about two minutes.
+	sshTerminalDialWait = 15 * time.Second
 )
 
 // SshTerminalWSHandler handles SSH terminal WebSocket connections.
@@ -312,7 +316,6 @@ func (h *SshTerminalWSHandler) handleConnection(conn *websocket.Conn, host *mode
 			config := &ssh.ClientConfig{
 				User:            sshUsername(msg.Username, host),
 				HostKeyCallback: hostKeyCB,
-				Timeout:         0,
 			}
 			if msg.PrivateKey != "" {
 				signer, err := ssh.ParsePrivateKey([]byte(msg.PrivateKey))
@@ -331,9 +334,9 @@ func (h *SshTerminalWSHandler) handleConnection(conn *websocket.Conn, host *mode
 				continue
 			}
 
-			client, err := ssh.Dial("tcp", sshAddr, config)
+			client, err := dialSSH(sshAddr, config, sshTerminalDialWait)
 			if err != nil {
-				send(map[string]string{"type": "error", "message": err.Error()})
+				send(map[string]string{"type": "error", "message": sshDialErrorMessage(sshAddr, err, sshTerminalDialWait)})
 				continue
 			}
 			mu.Lock()
@@ -498,6 +501,42 @@ type controlWriter interface {
 }
 
 // A timeout only means another writer held the socket past the deadline, so keep pinging.
+// dialSSH connects to addr and completes the SSH handshake and login within
+// wait. ssh.ClientConfig.Timeout covers only the TCP connect, so a host that
+// accepts the connection and then stays silent would otherwise hang the
+// terminal; the deadline is lifted once the session is up.
+func dialSSH(addr string, config *ssh.ClientConfig, wait time.Duration) (*ssh.Client, error) {
+	conn, err := net.DialTimeout("tcp", addr, wait)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(wait)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return ssh.NewClient(c, chans, reqs), nil
+}
+
+// sshDialErrorMessage is the text shown when a direct connection fails. A
+// timeout names the address, which usually means a firewall drops the traffic.
+func sshDialErrorMessage(addr string, err error, wait time.Duration) string {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "Could not reach " + addr + " within " + wait.String() +
+			": check that the PatchMon server can reach the host's SSH port (firewall), or use the agent proxy mode"
+	}
+	return err.Error()
+}
+
 func runTerminalPings(conn controlWriter, period time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(period)
 	defer t.Stop()
