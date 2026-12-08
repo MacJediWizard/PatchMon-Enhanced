@@ -37,6 +37,11 @@ func write(t *testing.T, root, p, body string, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Replace, not overwrite: a read-only fixture can't be opened for writing
+	// by a non-root user (CI runners are not root).
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(full, []byte(body), mode); err != nil {
 		t.Fatal(err)
 	}

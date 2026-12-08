@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -245,7 +246,7 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 		case "D":
 			diskWait[pid+":"+strconv.FormatUint(st.start, 10)] = true
 		}
-		n, _ := strconv.Atoi(pid)
+		n, _ := strconv.ParseInt(pid, 10, 32)
 		if st.full && !st.kernelThread(int32(n)) {
 			if haveUptime && time.Duration(ageS(st, uptime))*time.Second >= longRunningAge {
 				ps.LongRunning++
@@ -296,7 +297,9 @@ func (h *procHost) processTree(_ context.Context, env Env) (*ProcessTreeStats, e
 		node := procNode{PID: int32(n), PPID: st.ppid, Comm: h.comm(pid)}
 		node.Exe, node.Deleted = h.exeOf(pid)
 		if st.full {
-			node.Start = int64(st.start) + 1 // 0 means unknown
+			if st.start < math.MaxInt64 {
+				node.Start = int64(st.start) + 1 // 0 means unknown
+			}
 			if haveUptime {
 				node.AgeS = ageS(st, uptime)
 			}
