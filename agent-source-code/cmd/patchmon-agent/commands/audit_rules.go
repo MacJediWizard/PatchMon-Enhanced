@@ -15,18 +15,25 @@ var (
 	auditRulesMu sync.Mutex
 
 	installAuditRules    = security.InstallAuditRules
+	installAuditd        = security.InstallAuditd
 	sendAuditRulesResult = writeAuditRulesResult
 )
 
 var errAuditRulesBusy = errors.New("the audit rules are already being installed on this host")
 
 // handleInstallAuditRules installs the agent's built-in audit rules and
-// reports the outcome. The request carries no rules: only the fixed set
-// compiled into the agent is ever written.
-func handleInstallAuditRules(requestID string) {
+// reports the outcome. With withAuditd it first installs and starts the auditd
+// package when missing. The request carries no rules or commands: only the
+// fixed set compiled into the agent is ever written or run.
+func handleInstallAuditRules(requestID string, withAuditd bool) {
 	var err error
 	if auditRulesMu.TryLock() {
-		err = installAuditRules(context.Background())
+		if withAuditd {
+			err = installAuditd(context.Background())
+		}
+		if err == nil {
+			err = installAuditRules(context.Background())
+		}
 		auditRulesMu.Unlock()
 	} else {
 		err = errAuditRulesBusy

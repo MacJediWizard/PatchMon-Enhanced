@@ -18,7 +18,7 @@ import (
 // every file in rules.d.
 const auditInstallLimit = 30 * time.Second
 
-var errAuditdMissing = errors.New("auditd is not installed on this host. Install it first (Debian/Ubuntu: apt install auditd; RHEL/Fedora: dnf install audit), then try again")
+var errAuditdMissing = errors.New("auditd is not installed on this host. Use \"Install auditd and rules\", or install it by hand (Debian/Ubuntu: apt install auditd; RHEL/Fedora: dnf install audit) and try again")
 
 // runCommand runs a program and returns its combined output.
 type runCommand func(ctx context.Context, name string, args ...string) ([]byte, error)

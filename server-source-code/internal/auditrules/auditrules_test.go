@@ -82,7 +82,7 @@ func TestRequest(t *testing.T) {
 			if tc.reply != nil {
 				agent.reply = func(id string) { tc.reply(s, id) }
 			}
-			got := s.Request(context.Background(), &models.Host{ID: "h", ApiID: "a"})
+			got := s.Request(context.Background(), &models.Host{ID: "h", ApiID: "a"}, false)
 			if got.Code != tc.want || got.Message == "" || len(agent.sent) != tc.sent {
 				t.Fatalf("got %+v with %d sent, want %s with %d", got, len(agent.sent), tc.want, tc.sent)
 			}
@@ -106,6 +106,86 @@ func TestRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequestWithAuditd(t *testing.T) {
+	on := fakeSettings{enabled: true}
+	setup := func(t *testing.T) (*Service, *fakeAgent, *miniredis.Miniredis) {
+		mr := miniredis.RunT(t)
+		rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rc.Close() })
+		agent := &fakeAgent{}
+		s := New(on, agent, store.NewIntegrationStatusStore(&hostctx.RedisResolver{Default: rc})).WithAckWait(100 * time.Millisecond)
+		s.ackPoll = 10 * time.Millisecond
+		return s, agent, mr
+	}
+	host := &models.Host{ID: "h", ApiID: "a"}
+	ctx := context.Background()
+
+	t.Run("a quick answer comes straight back", func(t *testing.T) {
+		s, agent, mr := setup(t)
+		agent.reply = func(id string) {
+			s.HandleAgentResult(ctx, "a", []byte(`{"request_id":"`+id+`","ok":true}`))
+		}
+		if got := s.Request(ctx, host, true); got.Code != CodeInstalled {
+			t.Fatalf("got %+v", got)
+		}
+		// The flag is the only addition: still no rules or commands travel.
+		m := agent.sent[0]
+		if len(m) != 3 || m["install_auditd"] != true || m["type"] != "install_audit_rules" {
+			t.Fatalf("sent %v", m)
+		}
+		if len(mr.Keys()) != 0 {
+			t.Fatalf("left behind %v", mr.Keys())
+		}
+	})
+
+	t.Run("a slow install is pending, then finishes", func(t *testing.T) {
+		s, agent, mr := setup(t)
+		got := s.Request(ctx, host, true)
+		if got.Code != CodePending || got.RequestID != agent.sent[0]["request_id"] {
+			t.Fatalf("got %+v", got)
+		}
+		for _, k := range mr.Keys() {
+			if ttl := mr.TTL(k); ttl <= time.Minute || ttl > pendingTTL {
+				t.Fatalf("%s expires in %s", k, ttl)
+			}
+		}
+		if st := s.Status(ctx, host, got.RequestID); st.Code != CodePending {
+			t.Fatalf("status %+v", st)
+		}
+		// Another host cannot read this host's request.
+		if st := s.Status(ctx, &models.Host{ID: "h2", ApiID: "b"}, got.RequestID); st.Code != CodeNoResponse {
+			t.Fatalf("other host saw %+v", st)
+		}
+		s.HandleAgentResult(ctx, "a", []byte(`{"request_id":"`+got.RequestID+`","ok":false,"error":"no supported package manager"}`))
+		if st := s.Status(ctx, host, got.RequestID); st.Code != CodeFailed || st.Message != "no supported package manager" {
+			t.Fatalf("status %+v", st)
+		}
+		// Read once: the reply and the pending mark are both gone.
+		if st := s.Status(ctx, host, got.RequestID); st.Code != CodeNoResponse || len(mr.Keys()) != 0 {
+			t.Fatalf("status %+v, keys %v", st, mr.Keys())
+		}
+	})
+
+	t.Run("an expired or unknown request", func(t *testing.T) {
+		s, _, mr := setup(t)
+		got := s.Request(ctx, host, true)
+		mr.FastForward(pendingTTL + time.Second)
+		if st := s.Status(ctx, host, got.RequestID); st.Code != CodeNoResponse {
+			t.Fatalf("status %+v", st)
+		}
+		if st := s.Status(ctx, host, "not-a-uuid"); st.Code != CodeNoResponse {
+			t.Fatalf("status %+v", st)
+		}
+	})
+
+	t.Run("without the flag a silent agent is no response", func(t *testing.T) {
+		s, _, mr := setup(t)
+		if got := s.Request(ctx, host, false); got.Code != CodeNoResponse || len(mr.Keys()) != 0 {
+			t.Fatalf("got %+v, keys %v", got, mr.Keys())
+		}
+	})
 }
 
 func TestRepliesDoNotCrossActions(t *testing.T) {

@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	rebootResultPrefix     = "reboot_result:"
-	auditRulesResultPrefix = "audit_rules_result:"
-	agentResultTTL         = time.Minute
+	rebootResultPrefix      = "reboot_result:"
+	auditRulesResultPrefix  = "audit_rules_result:"
+	auditRulesPendingPrefix = "audit_rules_pending:"
+	agentResultTTL          = time.Minute
 )
 
 // AgentActionResult is an agent's reply to a one-off request.
@@ -41,9 +42,38 @@ func (s *IntegrationStatusStore) SetAuditRulesResult(ctx context.Context, apiID,
 }
 
 // TakeAuditRulesResult returns and removes an agent's install_audit_rules
-// reply, or nil when there is none yet.
+// reply, or nil when there is none yet. Taking a reply also ends the request's
+// pending mark.
 func (s *IntegrationStatusStore) TakeAuditRulesResult(ctx context.Context, apiID, requestID string) (*AgentActionResult, error) {
-	return s.takeAgentResult(ctx, auditRulesResultPrefix, apiID, requestID)
+	res, err := s.takeAgentResult(ctx, auditRulesResultPrefix, apiID, requestID)
+	if err == nil && res != nil {
+		if rdb := s.rdb.RDB(ctx); rdb != nil {
+			_ = rdb.Del(ctx, hostctx.TenantKey(ctx, auditRulesPendingPrefix+apiID+":"+requestID)).Err()
+		}
+	}
+	return res, err
+}
+
+// MarkAuditRulesPending records that an install_audit_rules request is still
+// running on the agent, so its result can be asked for later. The mark expires
+// after ttl.
+func (s *IntegrationStatusStore) MarkAuditRulesPending(ctx context.Context, apiID, requestID string, ttl time.Duration) error {
+	rdb := s.rdb.RDB(ctx)
+	if rdb == nil {
+		return errors.New("redis unavailable")
+	}
+	return rdb.Set(ctx, hostctx.TenantKey(ctx, auditRulesPendingPrefix+apiID+":"+requestID), "1", ttl).Err()
+}
+
+// AuditRulesPending reports whether a request marked pending has not yet been
+// answered and taken, and has not expired.
+func (s *IntegrationStatusStore) AuditRulesPending(ctx context.Context, apiID, requestID string) (bool, error) {
+	rdb := s.rdb.RDB(ctx)
+	if rdb == nil {
+		return false, errors.New("redis unavailable")
+	}
+	n, err := rdb.Exists(ctx, hostctx.TenantKey(ctx, auditRulesPendingPrefix+apiID+":"+requestID)).Result()
+	return n == 1, err
 }
 
 func (s *IntegrationStatusStore) setAgentResult(ctx context.Context, prefix, apiID, requestID string, result AgentActionResult) error {

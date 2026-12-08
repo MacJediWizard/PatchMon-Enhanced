@@ -607,6 +607,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security", securityHandler.GetSettings)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/security", securityHandler.UpdateSettings)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/audit-rules/install", securityHandler.InstallAuditRules)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Get("/hosts/{hostId}/security/audit-rules/install/{requestId}", securityHandler.AuditRulesInstallStatus)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/overview", securityHandler.GetOverview)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/events/{eventId}/accept", securityHandler.AcceptEvent)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/events/{eventId}/resolve", securityHandler.ResolveEvent)
