@@ -62,9 +62,15 @@ type Settings interface {
 type Acks interface {
 	SetAuditRulesResult(ctx context.Context, apiID, requestID string, result store.AgentActionResult) error
 	TakeAuditRulesResult(ctx context.Context, apiID, requestID string) (*store.AgentActionResult, error)
-	MarkAuditRulesPending(ctx context.Context, apiID, requestID string, ttl time.Duration) error
+	MarkAuditRulesPending(ctx context.Context, apiID, requestID string, req store.AuditRulesRequest, ttl time.Duration) error
+	TakeAuditRulesPending(ctx context.Context, apiID, requestID string) (*store.AuditRulesRequest, error)
 	AuditRulesPending(ctx context.Context, apiID, requestID string) (bool, error)
 }
+
+// OutcomeFunc records the final outcome of an install that came back pending.
+// It runs when the agent answers, in the process the agent is connected to,
+// so the outcome is kept even when no one asks Status for it.
+type OutcomeFunc func(ctx context.Context, req store.AuditRulesRequest, res Result)
 
 // pendingTTL is how long a result can be asked for after the request. The
 // agent gives a package install up to 4 minutes, then up to 30 seconds for the
@@ -76,6 +82,7 @@ type Service struct {
 	settings Settings
 	agents   Sender
 	acks     Acks
+	outcome  OutcomeFunc
 
 	ackWait time.Duration
 	ackPoll time.Duration
@@ -93,10 +100,18 @@ func (s *Service) WithAckWait(d time.Duration) *Service {
 	return s
 }
 
+// WithOutcome sets where the final outcome of a pending install is recorded.
+func (s *Service) WithOutcome(f OutcomeFunc) *Service {
+	s.outcome = f
+	return s
+}
+
 // Request installs the rules on one host whose watchdog is on. With
 // withAuditd the agent first installs and starts auditd when it is missing;
-// that can outlast the wait, and then the result is CodePending.
-func (s *Service) Request(ctx context.Context, host *models.Host, withAuditd bool) Result {
+// that can outlast the wait, and then the result is CodePending. by is who
+// asked: with withAuditd the final outcome is handed to the OutcomeFunc with
+// it when the agent answers, however long that takes.
+func (s *Service) Request(ctx context.Context, host *models.Host, withAuditd bool, by store.AuditRulesRequest) Result {
 	st, err := s.settings.GetSettings(ctx, host.ID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -113,7 +128,8 @@ func (s *Service) Request(ctx context.Context, host *models.Host, withAuditd boo
 	msg := map[string]any{"type": "install_audit_rules", "request_id": requestID}
 	if withAuditd {
 		msg["install_auditd"] = true
-		if err := s.acks.MarkAuditRulesPending(ctx, host.ApiID, requestID, pendingTTL); err != nil {
+		by.HostID, by.HostName = host.ID, host.FriendlyName
+		if err := s.acks.MarkAuditRulesPending(ctx, host.ApiID, requestID, by, pendingTTL); err != nil {
 			return Result{Code: CodeError, Message: "Failed to record the request"}
 		}
 	}
@@ -151,13 +167,17 @@ func (s *Service) take(ctx context.Context, apiID, requestID string) (Result, bo
 	if err != nil || ack == nil {
 		return Result{}, false
 	}
+	return ackResult(*ack), true
+}
+
+func ackResult(ack store.AgentActionResult) Result {
 	if ack.OK {
-		return Result{Code: CodeInstalled, Message: "Audit rules installed and loaded"}, true
+		return Result{Code: CodeInstalled, Message: "Audit rules installed and loaded"}
 	}
 	if ack.Error == "" {
-		return Result{Code: CodeFailed, Message: "The agent could not install the audit rules"}, true
+		return Result{Code: CodeFailed, Message: "The agent could not install the audit rules"}
 	}
-	return Result{Code: CodeFailed, Message: ack.Error}, true
+	return Result{Code: CodeFailed, Message: ack.Error}
 }
 
 func (s *Service) await(ctx context.Context, apiID, requestID string) Result {
@@ -179,7 +199,9 @@ func (s *Service) await(ctx context.Context, apiID, requestID string) Result {
 
 // HandleAgentResult records an audit_rules_result message from an agent. The
 // reply is keyed by the connection's own api_id, so one agent cannot answer
-// for another.
+// for another. For a request marked pending, the mark is taken before the
+// reply is stored, so whoever waits on the reply never races the outcome
+// record, and the outcome goes to the OutcomeFunc exactly once.
 func (s *Service) HandleAgentResult(ctx context.Context, apiID string, raw []byte) {
 	var msg struct {
 		RequestID string `json:"request_id"`
@@ -193,7 +215,11 @@ func (s *Service) HandleAgentResult(ctx context.Context, apiID string, raw []byt
 	if !msg.OK {
 		result.Error = cleanError(msg.Error)
 	}
+	req, _ := s.acks.TakeAuditRulesPending(ctx, apiID, msg.RequestID)
 	_ = s.acks.SetAuditRulesResult(ctx, apiID, msg.RequestID, result)
+	if req != nil && s.outcome != nil {
+		s.outcome(ctx, *req, ackResult(result))
+	}
 }
 
 // cleanError makes agent text safe to store and show: one line, printable,

@@ -122,11 +122,33 @@ func TestInstallAuditRulesEndpoint(t *testing.T) {
 		}
 	}
 
+	countRows := func(hostID string) int {
+		t.Helper()
+		var n int
+		if err := d.RawQueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE event = 'security_audit_rules_install' AND details LIKE '%'||$1||'%'`, hostID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Installing auditd with a quick answer: one row, the outcome.
+	quickID, quickAPI := add(true)
+	quickSeen := answer(quickAPI, map[string]any{"ok": true})
+	rec := httptest.NewRecorder()
+	h.InstallAuditRules(rec, withHostIDParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"install_auditd":true}`)), quickID))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"code":"installed"`) {
+		t.Fatalf("quick auditd install: %d %s", rec.Code, rec.Body)
+	}
+	<-quickSeen
+	if n := countRows(quickID); n != 1 {
+		t.Fatalf("audit rows for a quick auditd install %d, want 1", n)
+	}
+
 	// Installing auditd too: a slow agent leaves the request pending, and the
 	// status endpoint reports the outcome once it arrives.
 	slowID, slowAPI := add(true)
 	slowGot := connectCapturingAgent(t, reg, slowAPI)
-	rec := httptest.NewRecorder()
+	rec = httptest.NewRecorder()
 	h.InstallAuditRules(rec, withHostIDParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"install_auditd":true}`)), slowID))
 	var resp map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
@@ -157,15 +179,20 @@ func TestInstallAuditRulesEndpoint(t *testing.T) {
 	}
 	b, _ := json.Marshal(map[string]any{"request_id": reqID, "ok": true})
 	svc.HandleAgentResult(ctx, slowAPI, b)
+	// The outcome is audited when the agent answers, before anyone asks.
+	var okRows int
+	if err := d.RawQueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE event = 'security_audit_rules_install' AND success AND details LIKE '%'||$1||'%'`, slowID).Scan(&okRows); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(slowID); n != 2 || okRows != 1 {
+		t.Fatalf("audit rows for the auditd install %d (%d ok), want 2 (request and outcome, 1 ok)", n, okRows)
+	}
 	if rec := status(slowID, reqID); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"code":"installed"`) {
 		t.Fatalf("finished: %d %s", rec.Code, rec.Body)
 	}
-	var slowRows int
-	if err := d.RawQueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE event = 'security_audit_rules_install' AND details LIKE '%'||$1||'%'`, slowID).Scan(&slowRows); err != nil {
-		t.Fatal(err)
-	}
-	if slowRows != 2 {
-		t.Fatalf("audit rows for the auditd install %d, want 2 (request and outcome)", slowRows)
+	// Reading the outcome adds no row.
+	if n := countRows(slowID); n != 2 {
+		t.Fatalf("audit rows after reading the outcome %d, want 2", n)
 	}
 
 	rec = httptest.NewRecorder()
