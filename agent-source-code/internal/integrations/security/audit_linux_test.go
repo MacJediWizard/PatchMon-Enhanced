@@ -309,6 +309,44 @@ func TestAuditCollectCountsEventThatNeverCompletes(t *testing.T) {
 	}
 }
 
+// auditd writes no EOE records to audit.log (Ubuntu 24.04, auditd 3.1): an
+// event ends with PROCTITLE. Every event in one read must count, not one per
+// report.
+func TestAuditCollectLogWithoutEOE(t *testing.T) {
+	h, root, log := auditHost(t)
+	write(t, root, "/tmp/x/run.sh", scriptBody, 0o755)
+	collectAll(t, h)
+	appendFile(t, log, auditLines(29322, // sudo, enriched names after \x1d
+		rec{"SYSCALL", `arch=c000003e syscall=59 success=yes exit=0 items=2 auid=1000 uid=1000 euid=0 exe="/usr/bin/sudo" key="pm_priv"` + "\x1d" + `AUID="alice" UID="alice"`},
+		rec{"EXECVE", `argc=3 a0="sudo" a1="-S" a2="` + secretArg + `"`},
+		rec{"CWD", `cwd="/home/alice"`},
+		rec{"PATH", `item=0 name="/usr/bin/sudo" nametype=NORMAL`},
+		rec{"PROCTITLE", `proctitle=` + hexOf("sudo -S "+secretArg)},
+	)+auditLines(29330, // touch of a sudoers.d file
+		rec{"SYSCALL", `arch=c000003e syscall=280 success=yes exit=0 auid=0 uid=0 exe="/usr/bin/touch" key="pm_file"`},
+		rec{"CWD", `cwd="/home/alice"`},
+		rec{"PATH", `item=0 name="/etc/sudoers.d/README" nametype=NORMAL`},
+		rec{"PROCTITLE", `proctitle=` + hexOf("touch /etc/sudoers.d/README")},
+	)+auditLines(29331, // script run from /tmp
+		rec{"SYSCALL", `arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=1000 exe="/usr/bin/dash" key="pm_tmpexec"` + "\x1d" + `AUID="alice" UID="alice"`},
+		rec{"CWD", `cwd="/tmp/x"`},
+		rec{"PATH", `item=0 name="./run.sh" nametype=NORMAL`},
+		rec{"PATH", `item=1 name="/bin/sh" nametype=NORMAL`},
+		rec{"PROCTITLE", `proctitle=` + hexOf("/bin/sh ./run.sh")},
+	)+"type=USER_END msg=audit(1733400000.332:29332): pid=1 uid=0 auid=1000 msg='op=PAM:session_close'\n")
+
+	p, f, x := collectAll(t, h)
+	root0 := HashUser(testSalt, "root")
+	wantF := []FileHit{{Path: "/etc/sudoers.d/README", Exe: "/usr/bin/touch", User: root0, Count: 1}}
+	wantX := []TmpExecHit{{Path: "/tmp/x/run.sh", SHA256: scriptSum(), User: HashUser(testSalt, "alice")}}
+	if p.Count != 1 || !reflect.DeepEqual(f.Hits, wantF) || !reflect.DeepEqual(x.Execs, wantX) {
+		t.Fatalf("privesc %d\nfile %+v\ntmp %+v", p.Count, f.Hits, x.Execs)
+	}
+	if p, f, x := collectAll(t, h); p.Count != 0 || len(f.Hits) != 0 || len(x.Execs) != 0 {
+		t.Fatalf("events counted twice: %+v %+v %+v", p, f, x)
+	}
+}
+
 func TestAuditCollectRotation(t *testing.T) {
 	h, _, log := auditHost(t)
 	collectAll(t, h)

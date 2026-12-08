@@ -3,6 +3,9 @@ package server
 import (
 	"io/fs"
 	"net/http"
+	"strings"
+
+	"github.com/PatchMon/PatchMon/server-source-code/internal/handler"
 )
 
 // SPAHandler serves static files from the given FS, falling back to index.html for SPA routing.
@@ -12,6 +15,13 @@ func SPAHandler(fsys fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		// chi hands this NotFound handler down to the /api routers too. An
+		// unknown API path must be a JSON 404, not the app's index.html with 200,
+		// or clients read the HTML as a successful response.
+		if path == "/api" || strings.HasPrefix(path, "/api/") {
+			handler.Error(w, http.StatusNotFound, "Not found")
+			return
+		}
 		if len(path) > 0 && path[0] == '/' {
 			path = path[1:]
 		}

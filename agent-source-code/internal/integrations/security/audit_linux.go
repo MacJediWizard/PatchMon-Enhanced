@@ -251,7 +251,7 @@ func auditWatches(key string) []string {
 type auditTally struct {
 	h       *procHost
 	salt    []byte
-	pending map[string]*auditEvent // serial -> event awaiting its EOE record
+	pending map[string]*auditEvent // serial -> event awaiting its closing PROCTITLE or EOE record
 	done    []*auditEvent
 	users   map[string]string // uid -> name
 }
@@ -298,7 +298,10 @@ func (t *auditTally) line(s string, off int64, old bool) {
 				e.paths = append(e.paths, name)
 			}
 		}
-	case "EOE":
+	case "PROCTITLE", "EOE":
+		// The kernel ends a syscall event with PROCTITLE, then EOE. auditd
+		// does not write EOE to audit.log, so PROCTITLE is what closes an
+		// event there; EOE still closes one when a log carries it.
 		if e := t.pending[serial]; e != nil {
 			t.done = append(t.done, e)
 			delete(t.pending, serial)
