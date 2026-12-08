@@ -699,6 +699,84 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0700)
 }
 
+// Restart helper scripts. Each removes itself first: the shell keeps the open
+// script, and under systemd (KillMode=control-group) the helper is killed with
+// the agent's service, before it could reach a last line. A new session does
+// not move it out of the service's cgroup.
+const (
+	restartHelperFreeBSD = `#!/bin/sh
+rm -f "$0"
+sleep 2
+# Prefer service, fallback to rc.d script (pfSense, minimal env)
+if [ -x /usr/sbin/service ]; then
+    /usr/sbin/service patchmon_agent restart 2>/dev/null || /usr/sbin/service patchmon_agent start 2>/dev/null
+else
+    /usr/local/etc/rc.d/patchmon_agent restart 2>/dev/null || /usr/local/etc/rc.d/patchmon_agent start 2>/dev/null
+fi
+`
+	restartHelperSystemd = `#!/bin/sh
+rm -f "$0"
+# Wait a moment for the current process to exit
+sleep 2
+# Restart the service using systemctl
+systemctl restart patchmon-agent 2>&1 || systemctl start patchmon-agent 2>&1
+`
+	restartHelperOpenRC = `#!/bin/sh
+rm -f "$0"
+# Wait a moment for the current process to exit
+sleep 2
+# Restart the service
+rc-service patchmon-agent restart 2>&1 || rc-service patchmon-agent start 2>&1
+`
+	restartHelperNoInit = `#!/bin/sh
+rm -f "$0"
+# Wait a moment for the current process to exit
+sleep 3
+# Kill any remaining patchmon-agent processes (in case the parent did not fully exit)
+pkill -f 'patchmon-agent serve' 2>/dev/null || true
+sleep 1
+# Start the new binary in the background
+/usr/local/bin/patchmon-agent serve </dev/null >/dev/null 2>&1 &
+`
+)
+
+// restartHelperDir holds the restart helper scripts.
+const restartHelperDir = "/etc/patchmon"
+
+// restartHelperMaxAge: a helper older than this has finished or been killed.
+const restartHelperMaxAge = 5 * time.Minute
+
+var restartHelperName = regexp.MustCompile(`^restart-[0-9a-f]{16}\.sh$`)
+
+// removeStaleRestartHelpers deletes restart helpers left in dir by earlier
+// updates: agents before the remove-first scripts left one per update. Only
+// regular files named like a helper and older than maxAge are removed, so a
+// helper still running is left alone, and nothing is removed through a
+// symlinked dir.
+func removeStaleRestartHelpers(dir string, maxAge time.Duration, now time.Time) int {
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, e := range entries {
+		if !restartHelperName.MatchString(e.Name()) || !e.Type().IsRegular() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, e.Name())) == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
 // cleanupOldBackups removes old backup files, keeping only the last 3
 func cleanupOldBackups(executablePath string) {
 	// Find all backup files
@@ -873,21 +951,12 @@ Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyConti
 		if err := os.MkdirAll("/etc/patchmon", 0700); err != nil {
 			logger.WithError(err).Warn("Failed to create /etc/patchmon directory, will try anyway")
 		}
-		helperScript := `#!/bin/sh
-sleep 2
-# Prefer service, fallback to rc.d script (pfSense, minimal env)
-if [ -x /usr/sbin/service ]; then
-    /usr/sbin/service patchmon_agent restart 2>/dev/null || /usr/sbin/service patchmon_agent start 2>/dev/null
-else
-    /usr/local/etc/rc.d/patchmon_agent restart 2>/dev/null || /usr/local/etc/rc.d/patchmon_agent start 2>/dev/null
-fi
-rm -f "$0"
-`
+		helperScript := restartHelperFreeBSD
 		randomBytes := make([]byte, 8)
 		if _, err := rand.Read(randomBytes); err != nil {
 			randomBytes = []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
 		}
-		helperPath := filepath.Join("/etc/patchmon", fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
+		helperPath := filepath.Join(restartHelperDir, fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
 		dirInfo, err := os.Lstat("/etc/patchmon")
 		if err == nil && dirInfo.Mode()&os.ModeSymlink != 0 {
 			logger.Warn("Security: /etc/patchmon is a symlink, refusing to create helper script")
@@ -949,21 +1018,14 @@ rm -f "$0"
 		// 3) 0700 permissions on dir and file (owner-only)
 		// 4) Script is deleted immediately after execution
 		// 5) Verify no symlink attacks before execution
-		helperScript := `#!/bin/sh
-# Wait a moment for the current process to exit
-sleep 2
-# Restart the service using systemctl
-systemctl restart patchmon-agent 2>&1 || systemctl start patchmon-agent 2>&1
-# Clean up this script
-rm -f "$0"
-`
+		helperScript := restartHelperSystemd
 		// Generate random suffix to prevent predictable path attacks
 		randomBytes := make([]byte, 8)
 		if _, err := rand.Read(randomBytes); err != nil {
 			logger.WithError(err).Warn("Failed to generate random suffix, using fallback")
 			randomBytes = []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
 		}
-		helperPath := filepath.Join("/etc/patchmon", fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
+		helperPath := filepath.Join(restartHelperDir, fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
 
 		// SECURITY: Verify the directory is not a symlink (prevent symlink attacks)
 		dirInfo, err := os.Lstat("/etc/patchmon")
@@ -1061,21 +1123,14 @@ rm -f "$0"
 		// 3) 0700 permissions on dir and file (owner-only)
 		// 4) Script is deleted immediately after execution
 		// 5) Verify no symlink attacks before execution
-		helperScript := `#!/bin/sh
-# Wait a moment for the current process to exit
-sleep 2
-# Restart the service
-rc-service patchmon-agent restart 2>&1 || rc-service patchmon-agent start 2>&1
-# Clean up this script
-rm -f "$0"
-`
+		helperScript := restartHelperOpenRC
 		// Generate random suffix to prevent predictable path attacks
 		randomBytes := make([]byte, 8)
 		if _, err := rand.Read(randomBytes); err != nil {
 			logger.WithError(err).Warn("Failed to generate random suffix, using fallback")
 			randomBytes = []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
 		}
-		helperPath := filepath.Join("/etc/patchmon", fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
+		helperPath := filepath.Join(restartHelperDir, fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
 
 		// SECURITY: Verify the directory is not a symlink (prevent symlink attacks)
 		dirInfo, err := os.Lstat("/etc/patchmon")
@@ -1168,24 +1223,14 @@ rm -f "$0"
 		logger.WithError(err).Warn("Failed to create /etc/patchmon directory")
 	}
 
-	helperScript := `#!/bin/sh
-# Wait a moment for the current process to exit
-sleep 3
-# Kill any remaining patchmon-agent processes (in case the parent did not fully exit)
-pkill -f 'patchmon-agent serve' 2>/dev/null || true
-sleep 1
-# Start the new binary in the background
-/usr/local/bin/patchmon-agent serve </dev/null >/dev/null 2>&1 &
-# Clean up this script
-rm -f "$0"
-`
+	helperScript := restartHelperNoInit
 	// Generate random suffix to prevent predictable path attacks
 	randomBytes := make([]byte, 8)
 	if _, err := rand.Read(randomBytes); err != nil {
 		logger.WithError(err).Warn("Failed to generate random suffix, using fallback")
 		randomBytes = []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
 	}
-	helperPath := filepath.Join("/etc/patchmon", fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
+	helperPath := filepath.Join(restartHelperDir, fmt.Sprintf("restart-%s.sh", hex.EncodeToString(randomBytes)))
 
 	// SECURITY: Verify the directory is not a symlink (prevent symlink attacks)
 	dirInfo, err := os.Lstat("/etc/patchmon")
