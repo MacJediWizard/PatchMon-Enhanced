@@ -82,7 +82,12 @@ func TestRequest(t *testing.T) {
 			if tc.reply != nil {
 				agent.reply = func(id string) { tc.reply(s, id) }
 			}
-			got := s.Request(context.Background(), &models.Host{ID: "h", ApiID: "a"}, false)
+			outcomes := 0
+			s.WithOutcome(func(context.Context, store.AuditRulesRequest, Result) { outcomes++ })
+			got := s.Request(context.Background(), &models.Host{ID: "h", ApiID: "a"}, false, store.AuditRulesRequest{})
+			if outcomes != 0 {
+				t.Fatalf("a plain install reported %d outcomes; its handler audits it", outcomes)
+			}
 			if got.Code != tc.want || got.Message == "" || len(agent.sent) != tc.sent {
 				t.Fatalf("got %+v with %d sent, want %s with %d", got, len(agent.sent), tc.want, tc.sent)
 			}
@@ -110,16 +115,26 @@ func TestRequest(t *testing.T) {
 
 func TestRequestWithAuditd(t *testing.T) {
 	on := fakeSettings{enabled: true}
+	type outcome struct {
+		req store.AuditRulesRequest
+		res Result
+	}
+	var outcomes []outcome
 	setup := func(t *testing.T) (*Service, *fakeAgent, *miniredis.Miniredis) {
+		outcomes = nil
 		mr := miniredis.RunT(t)
 		rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 		t.Cleanup(func() { _ = rc.Close() })
 		agent := &fakeAgent{}
 		s := New(on, agent, store.NewIntegrationStatusStore(&hostctx.RedisResolver{Default: rc})).WithAckWait(100 * time.Millisecond)
 		s.ackPoll = 10 * time.Millisecond
+		s.WithOutcome(func(_ context.Context, req store.AuditRulesRequest, res Result) {
+			outcomes = append(outcomes, outcome{req, res})
+		})
 		return s, agent, mr
 	}
-	host := &models.Host{ID: "h", ApiID: "a"}
+	host := &models.Host{ID: "h", ApiID: "a", FriendlyName: "web-1"}
+	by := store.AuditRulesRequest{ActorID: "u1", IPAddress: "10.0.0.9"}
 	ctx := context.Background()
 
 	t.Run("a quick answer comes straight back", func(t *testing.T) {
@@ -127,8 +142,13 @@ func TestRequestWithAuditd(t *testing.T) {
 		agent.reply = func(id string) {
 			s.HandleAgentResult(ctx, "a", []byte(`{"request_id":"`+id+`","ok":true}`))
 		}
-		if got := s.Request(ctx, host, true); got.Code != CodeInstalled {
+		if got := s.Request(ctx, host, true, by); got.Code != CodeInstalled {
 			t.Fatalf("got %+v", got)
+		}
+		// The answer is reported once, with who asked and for which host.
+		if len(outcomes) != 1 || outcomes[0].res.Code != CodeInstalled ||
+			outcomes[0].req != (store.AuditRulesRequest{HostID: "h", HostName: "web-1", ActorID: "u1", IPAddress: "10.0.0.9"}) {
+			t.Fatalf("outcomes %+v", outcomes)
 		}
 		// The flag is the only addition: still no rules or commands travel.
 		m := agent.sent[0]
@@ -142,7 +162,7 @@ func TestRequestWithAuditd(t *testing.T) {
 
 	t.Run("a slow install is pending, then finishes", func(t *testing.T) {
 		s, agent, mr := setup(t)
-		got := s.Request(ctx, host, true)
+		got := s.Request(ctx, host, true, by)
 		if got.Code != CodePending || got.RequestID != agent.sent[0]["request_id"] {
 			t.Fatalf("got %+v", got)
 		}
@@ -158,7 +178,22 @@ func TestRequestWithAuditd(t *testing.T) {
 		if st := s.Status(ctx, &models.Host{ID: "h2", ApiID: "b"}, got.RequestID); st.Code != CodeNoResponse {
 			t.Fatalf("other host saw %+v", st)
 		}
-		s.HandleAgentResult(ctx, "a", []byte(`{"request_id":"`+got.RequestID+`","ok":false,"error":"no supported package manager"}`))
+		if len(outcomes) != 0 {
+			t.Fatalf("reported before the agent answered: %+v", outcomes)
+		}
+		// Nobody is polling when the agent answers: the outcome is still reported.
+		reply := []byte(`{"request_id":"` + got.RequestID + `","ok":false,"error":"no supported package manager"}`)
+		s.HandleAgentResult(ctx, "a", reply)
+		if len(outcomes) != 1 || outcomes[0].res.Code != CodeFailed || outcomes[0].res.Message != "no supported package manager" || outcomes[0].req.ActorID != "u1" {
+			t.Fatalf("outcomes %+v", outcomes)
+		}
+		// A repeated reply is not reported again.
+		s.HandleAgentResult(ctx, "a", reply)
+		if len(outcomes) != 1 {
+			t.Fatalf("reported %d times", len(outcomes))
+		}
+		// A slow poll still finds the reply.
+		mr.FastForward(4 * time.Minute)
 		if st := s.Status(ctx, host, got.RequestID); st.Code != CodeFailed || st.Message != "no supported package manager" {
 			t.Fatalf("status %+v", st)
 		}
@@ -170,7 +205,7 @@ func TestRequestWithAuditd(t *testing.T) {
 
 	t.Run("an expired or unknown request", func(t *testing.T) {
 		s, _, mr := setup(t)
-		got := s.Request(ctx, host, true)
+		got := s.Request(ctx, host, true, by)
 		mr.FastForward(pendingTTL + time.Second)
 		if st := s.Status(ctx, host, got.RequestID); st.Code != CodeNoResponse {
 			t.Fatalf("status %+v", st)
@@ -182,7 +217,7 @@ func TestRequestWithAuditd(t *testing.T) {
 
 	t.Run("without the flag a silent agent is no response", func(t *testing.T) {
 		s, _, mr := setup(t)
-		if got := s.Request(ctx, host, false); got.Code != CodeNoResponse || len(mr.Keys()) != 0 {
+		if got := s.Request(ctx, host, false, by); got.Code != CodeNoResponse || len(mr.Keys()) != 0 {
 			t.Fatalf("got %+v, keys %v", got, mr.Keys())
 		}
 	})
