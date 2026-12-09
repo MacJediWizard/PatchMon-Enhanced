@@ -397,6 +397,8 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 		Pattern string `json:"pattern"`
 		Key     string `json:"key"`
 		Comm    string `json:"comm"`
+		Proc    string `json:"proc"`
+		Addr    string `json:"addr"`
 	}
 	if err := json.Unmarshal(ev.Evidence, &e); err != nil {
 		return "", "", ErrSecurityNotAcceptable
@@ -406,7 +408,10 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 		if (e.Proto != "tcp" && e.Proto != "udp") || e.Port < 1 || e.Port > 65535 {
 			return "", "", ErrSecurityNotAcceptable
 		}
-		return "listener", security.Listener{Proto: e.Proto, Port: e.Port}.Key(), nil
+		if errors.Join(checkStr("listener proc", e.Proc), checkStr("listener addr", e.Addr)) != nil {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "listener", security.Listener{Proto: e.Proto, Port: e.Port, Proc: e.Proc, Addr: e.Addr}.BaselineKey(), nil
 	case "new_auth_source":
 		ip, err := normIP(e.IP)
 		if err != nil {

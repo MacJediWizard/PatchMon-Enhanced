@@ -4,13 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"slices"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtime"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
 	"github.com/google/uuid"
 )
 
@@ -75,9 +75,13 @@ func incidentIndicator(eventType string, evidence []byte) (kind, indicator strin
 		if proto == "" || port < 1 {
 			return "", "", false
 		}
-		kind, indicator = IncidentListener, fmt.Sprintf("%s:%d", proto, int(port))
-		if proc := str("proc"); proc != "" {
-			indicator += " " + proc
+		l := security.Listener{Proto: proto, Port: int(port), Proc: str("proc"), Addr: str("addr")}
+		kind, indicator = IncidentListener, l.Key()
+		if key := l.BaselineKey(); key != l.Key() {
+			// Random ports differ by host; the same program is what matches.
+			indicator = key
+		} else if l.Proc != "" {
+			indicator += " " + l.Proc
 		}
 	}
 	if kind == "" || indicator == "" {

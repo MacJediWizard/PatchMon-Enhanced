@@ -4,6 +4,7 @@ import {
 	describeEvent,
 	EVENT_TYPES,
 	FACTOR_EVENT_TYPE,
+	keyLabel,
 	PROCESS_PATTERNS,
 	processChain,
 } from "../../components/security/securityLabels";
@@ -157,5 +158,15 @@ describe("describeEvent for files and connections", () => {
 		expect(describeEvent("new_outbound", { comm: "nc", rport: 25 })).toBe(
 			"nc connected out to port 25 for the first time",
 		);
+	});
+});
+
+describe("keyLabel", () => {
+	it("names a program's random ports and leaves other keys as they are", () => {
+		expect(keyLabel("listener", "udp:ephemeral:node-MainThread")).toBe(
+			"UDP random ports · node-MainThread",
+		);
+		expect(keyLabel("listener", "tcp:22")).toBe("tcp:22");
+		expect(keyLabel("config", "tcp:ephemeral:x")).toBe("tcp:ephemeral:x");
 	});
 });

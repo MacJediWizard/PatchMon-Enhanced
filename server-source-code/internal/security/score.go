@@ -3,6 +3,7 @@ package security
 import (
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 )
@@ -70,10 +71,39 @@ type Listener struct {
 	Port  int
 	Proc  string
 	Pkg   string // package owning the process binary, "" if unknown
+	Addr  string // bound address, "" if unknown
 }
 
-// Key is the stable identity used in evidence and condition keys.
+// Key is the socket's protocol and port, as Docker publishes them.
 func (l Listener) Key() string { return fmt.Sprintf("%s:%d", l.Proto, l.Port) }
+
+// EphemeralPortMin is where the ports a system hands out at random begin:
+// 32768 on Linux, 49152 on macOS and Windows. A program that binds port 0
+// gets a new one from this range every time it starts.
+const EphemeralPortMin = 32768
+
+// EphemeralKey is the baseline key for any random-range port held by one
+// program: proto + ":ephemeral:" + program.
+func EphemeralKey(proto, proc string) string { return proto + ":ephemeral:" + proc }
+
+// BaselineKey is what the baseline learns and accepts a listener as. A
+// random-range port changes on every restart, so there the program is what
+// identifies it, but only where that is safe: a program names itself, so a
+// TCP port other hosts can reach stays keyed by number, as a bind shell
+// using a known program's name would otherwise go unseen. UDP sockets and
+// TCP bound to loopback are keyed by program. A socket with no known program
+// keeps its port.
+func (l Listener) BaselineKey() string {
+	if l.Port >= EphemeralPortMin && l.Proc != "" && (l.Proto == "udp" || loopback(l.Addr)) {
+		return EphemeralKey(l.Proto, l.Proc)
+	}
+	return l.Key()
+}
+
+func loopback(addr string) bool {
+	a, err := netip.ParseAddr(addr)
+	return err == nil && a.IsLoopback()
+}
 
 // ConfigChange is a watched config file whose hash moved.
 type ConfigChange struct {

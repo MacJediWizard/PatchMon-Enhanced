@@ -48,7 +48,7 @@ func TestScoreCapsAndDedup(t *testing.T) {
 		SensitiveFiles: []string{"/a", "/a", "/b"},
 		TmpExecs:       []string{"s1", "s2", "s3", "s1"},
 		NewAuthSources: []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"},
-		NewListeners:   []Listener{{"tcp", 1, "", ""}, {"tcp", 2, "", ""}, {"tcp", 3, "", ""}, {"tcp", 4, "", ""}},
+		NewListeners:   []Listener{{Proto: "tcp", Port: 1, Proc: "", Pkg: ""}, {Proto: "tcp", Port: 2, Proc: "", Pkg: ""}, {Proto: "tcp", Port: 3, Proc: "", Pkg: ""}, {Proto: "tcp", Port: 4, Proc: "", Pkg: ""}},
 		HighFDProcs:    []string{"a", "b", "c", "d", "e", "f"},
 		Zombies:        40,
 		Collectors:     map[string]string{"a": CollectorError, "b": CollectorUnavailable, "c": CollectorError, "d": CollectorError, "e": CollectorUnsupported},
@@ -76,7 +76,7 @@ func TestScoreLearnedGates(t *testing.T) {
 	}
 	base := Input{
 		NewAuthSources: []string{"198.51.100.4"},
-		NewListeners:   []Listener{{"tcp", 8080, "node", ""}},
+		NewListeners:   []Listener{{Proto: "tcp", Port: 8080, Proc: "node", Pkg: ""}},
 		PrivescEvents:  40,
 		PrivescStats:   stats,
 	}
@@ -100,7 +100,7 @@ func must(_ int, fs []Factor) []Factor { return fs }
 func TestScoreContextCancels(t *testing.T) {
 	in := Input{
 		SampleCount:   learnedN,
-		NewListeners:  []Listener{{"tcp", 8443, "docker-proxy", ""}},
+		NewListeners:  []Listener{{Proto: "tcp", Port: 8443, Proc: "docker-proxy", Pkg: ""}},
 		ConfigChanges: []ConfigChange{{Path: "/etc/nginx/nginx.conf", Pkg: "nginx"}},
 		Context: Context{
 			ContainerPorts:  map[string]bool{"tcp:8443": true},
@@ -158,7 +158,7 @@ func TestScorePatchMonFactors(t *testing.T) {
 		AuthFailures:   2,
 		FailureSources: []SourceFailures{{IP: "203.0.113.7", Failures: 2}},
 		TmpExecs:       []string{"abc"},
-		NewListeners:   []Listener{{"tcp", 4444, "nc", "netcat-openbsd"}, {"tcp", 4445, "nc", ""}},
+		NewListeners:   []Listener{{Proto: "tcp", Port: 4444, Proc: "nc", Pkg: "netcat-openbsd"}, {Proto: "tcp", Port: 4445, Proc: "nc", Pkg: ""}},
 		Context: Context{
 			VulnerablePkgs: map[string]bool{"netcat-openbsd": true},
 			FleetAttackers: map[string]bool{"203.0.113.7": true},
@@ -178,7 +178,7 @@ func TestScorePatchMonFactors(t *testing.T) {
 }
 
 func TestScoreVulnExposedCoversKnownListeners(t *testing.T) {
-	sshd := Listener{"tcp", 22, "sshd", "openssh-server"}
+	sshd := Listener{Proto: "tcp", Port: 22, Proc: "sshd", Pkg: "openssh-server"}
 	ctx := Context{VulnerablePkgs: map[string]bool{"openssh-server": true}}
 	for _, n := range []int{0, learnedN} {
 		risk, fs := Score(Input{SampleCount: n, Listeners: []Listener{sshd}, Context: ctx})
@@ -197,7 +197,7 @@ func TestScoreVulnExposedCoversKnownListeners(t *testing.T) {
 			t.Fatalf("evidence must be deduplicated: %v", f.Evidence)
 		}
 	}
-	if _, fs := Score(Input{SampleCount: learnedN, Listeners: []Listener{{"tcp", 22, "sshd", ""}}, Context: ctx}); len(fs) != 0 {
+	if _, fs := Score(Input{SampleCount: learnedN, Listeners: []Listener{{Proto: "tcp", Port: 22, Proc: "sshd", Pkg: ""}}, Context: ctx}); len(fs) != 0 {
 		t.Fatalf("a listener without a package cannot match: %+v", fs)
 	}
 }
@@ -367,7 +367,7 @@ func TestScoreSuspiciousProcessOrder(t *testing.T) {
 }
 
 func TestScoreLikelyCompromiseWithCriticalProcess(t *testing.T) {
-	listener := []Listener{{"tcp", 4444, "sh", ""}}
+	listener := []Listener{{Proto: "tcp", Port: 4444, Proc: "sh", Pkg: ""}}
 	crit := []SuspiciousProc{{Pattern: "web_shell", Severity: ProcCritical, Key: "web_shell:sh>nginx"}}
 	warn := []SuspiciousProc{{Pattern: "cron_downloader", Severity: ProcWarning, Key: "cron_downloader:curl>cron"}}
 
@@ -490,6 +490,30 @@ func TestScoreGapFactorOrder(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("codes %v, want %v", got, want)
+		}
+	}
+}
+
+func TestListenerBaselineKey(t *testing.T) {
+	cases := []struct {
+		l    Listener
+		want string
+	}{
+		{Listener{Proto: "tcp", Port: 22, Proc: "sshd", Addr: "0.0.0.0"}, "tcp:22"},
+		{Listener{Proto: "udp", Port: EphemeralPortMin - 1, Proc: "app", Addr: "0.0.0.0"}, "udp:32767"},
+		{Listener{Proto: "udp", Port: EphemeralPortMin, Proc: "node-MainThread", Addr: "0.0.0.0"}, "udp:ephemeral:node-MainThread"},
+		{Listener{Proto: "tcp", Port: 57047, Proc: "query-engine-de", Addr: "127.0.0.1"}, "tcp:ephemeral:query-engine-de"},
+		{Listener{Proto: "tcp", Port: 41000, Proc: "app", Addr: "::1"}, "tcp:ephemeral:app"},
+		// A program names itself, so TCP that other hosts can reach keeps its number.
+		{Listener{Proto: "tcp", Port: 39857, Proc: "promtail", Addr: "::"}, "tcp:39857"},
+		{Listener{Proto: "tcp", Port: 45000, Proc: "node", Addr: "192.168.1.5"}, "tcp:45000"},
+		{Listener{Proto: "tcp", Port: 45000, Proc: "node"}, "tcp:45000"},
+		// No program to tie it to: the port is all there is.
+		{Listener{Proto: "udp", Port: 56993, Addr: "0.0.0.0"}, "udp:56993"},
+	}
+	for _, c := range cases {
+		if got := c.l.BaselineKey(); got != c.want {
+			t.Errorf("%+v: got %q, want %q", c.l, got, c.want)
 		}
 	}
 }

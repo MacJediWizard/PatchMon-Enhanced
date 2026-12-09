@@ -202,6 +202,16 @@ export const KEY_KINDS = [
 	{ kind: "user", label: "Users" },
 ];
 
+// A port in the random range is learned by program, as
+// "<proto>:ephemeral:<program>", since it changes on every restart.
+const EPHEMERAL_KEY = /^(tcp|udp):ephemeral:(.+)$/;
+
+// keyLabel is how a baseline key reads in the UI.
+export function keyLabel(kind, key) {
+	const m = kind === "listener" ? EPHEMERAL_KEY.exec(key) : null;
+	return m ? `${m[1].toUpperCase()} random ports · ${m[2]}` : key;
+}
+
 export const KEY_SOURCES = {
 	learned: {
 		label: "Learned",
