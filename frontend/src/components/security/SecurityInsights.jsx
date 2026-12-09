@@ -9,6 +9,7 @@ import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	describeEvent,
 	EVENT_TYPES,
+	keyLabel,
 	NEEDS_ATTENTION,
 	POSTURE_ORDER,
 	POSTURES,
@@ -238,7 +239,7 @@ function incidentText(inc) {
 		case "listener":
 			return {
 				title: `The same new listening port on ${n} hosts`,
-				detail: `${inc.indicator} started listening, which these hosts had not done before.`,
+				detail: `${keyLabel("listener", inc.indicator)} started listening, which these hosts had not done before.`,
 			};
 		default:
 			return {

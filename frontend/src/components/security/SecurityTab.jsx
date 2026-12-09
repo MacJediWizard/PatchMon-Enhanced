@@ -30,6 +30,7 @@ import {
 	FACTOR_EVENT_TYPE,
 	KEY_KINDS,
 	KEY_SOURCES,
+	keyLabel,
 	POSTURES,
 	TONE_CLASSES,
 } from "./securityLabels";
@@ -503,7 +504,7 @@ function BaselineCard({ keys, canManage, busy, onChange }) {
 								return (
 									<tr key={id}>
 										<td className="break-all py-2 pr-4 font-mono text-xs text-secondary-900 dark:text-white">
-											{k.key}
+											{keyLabel(k.kind, k.key)}
 										</td>
 										<td className="py-2 pr-4">
 											<Badge tone={pinned ? "info" : "muted"} title={src.help}>

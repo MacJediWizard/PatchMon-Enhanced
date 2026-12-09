@@ -1228,6 +1228,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			if len(ls) > maxSecurityListeners {
 				return nil, invalidf("collector listeners: too many entries")
 			}
+			listenerSeen := map[string]bool{} // baseline keys sorted in this report
 			for _, l := range ls {
 				if l.Proto != "tcp" && l.Proto != "udp" {
 					return nil, invalidf("listener proto must be tcp or udp")
@@ -1238,7 +1239,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				if err := errors.Join(checkStr("listener proc", l.Proc), checkStr("listener pkg", l.Pkg), checkStr("listener addr", l.Addr)); err != nil {
 					return nil, err
 				}
-				sl := security.Listener{Proto: l.Proto, Port: l.Port, Proc: l.Proc, Pkg: l.Pkg}
+				sl := security.Listener{Proto: l.Proto, Port: l.Port, Proc: l.Proc, Pkg: l.Pkg, Addr: l.Addr}
 				if l.Proto == "tcp" {
 					listening[l.Port] = true
 				}
@@ -1248,10 +1249,23 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					// until the package is patched.
 					clean = false
 				}
-				key := sl.Key()
-				container := in.Context.ContainerPorts[key]
-				firstSeen := !known["listener"][key] && !autoLearn
-				if observe("listener", key, container) {
+				// A port Docker publishes is set in the container's config, so
+				// it keeps its number and never teaches its program's key.
+				container := in.Context.ContainerPorts[sl.Key()]
+				key := sl.BaselineKey()
+				if container {
+					key = sl.Key()
+				}
+				if listenerSeen[key] {
+					// Another random port of a program already sorted above.
+					continue
+				}
+				listenerSeen[key] = true
+				// A random-range port learned by its number before keys moved
+				// to the program teaches the program key, without an alert.
+				legacy := key != sl.Key() && known["listener"][sl.Key()]
+				firstSeen := !known["listener"][key] && !legacy && !autoLearn
+				if observe("listener", key, container || legacy) {
 					clean = false
 					in.NewListeners = append(in.NewListeners, sl)
 					events = append(events, secEvent{"new_listener", "warning", "lst:" + hostID + ":" + key,
