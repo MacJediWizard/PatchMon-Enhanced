@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -157,6 +158,9 @@ type secListener struct {
 	Port  int    `json:"port"`
 	Proc  string `json:"proc"`
 	Pkg   string `json:"pkg"`
+	// LibPkgs are the packages owning shared objects the process maps
+	// (Linux agents from PR B on); absent from older agents.
+	LibPkgs []string `json:"lib_pkgs,omitempty"`
 }
 
 type secConfig struct {
@@ -211,6 +215,7 @@ type secPeer struct {
 	LPort int    `json:"lport"`
 	Comm  string `json:"comm"`
 	Exe   string `json:"exe"`
+	Pkg   string `json:"pkg,omitempty"` // package owning exe, "" if unknown or an older agent
 	Count int    `json:"count"`
 }
 
@@ -759,9 +764,18 @@ func validateConnections(c *secConnectionsData) error {
 				return err
 			}
 		}
+		if len(p.Pkg) > maxPeerPkg {
+			return invalidf("connection pkg is too long")
+		}
+		if err := checkStr("connection pkg", p.Pkg); err != nil {
+			return err
+		}
 	}
 	return nil
 }
+
+// maxPeerPkg caps a connection's package name.
+const maxPeerPkg = 128
 
 // outboundDynamicPort is the start of the IANA dynamic port range. Remote
 // ports at or above it are grouped into one baseline key per program, so a
@@ -797,6 +811,9 @@ func peerEvidence(p secPeer) map[string]any {
 	if p.Exe != "" {
 		ev["exe"] = p.Exe
 	}
+	if p.Pkg != "" {
+		ev["pkg"] = p.Pkg
+	}
 	if p.LPort > 0 {
 		ev["lport"] = p.LPort
 	}
@@ -831,6 +848,9 @@ func checkConnections(ctx context.Context, q *db.Queries, hostID string, cd *sec
 		if a.IsGlobalUnicast() && !a.IsPrivate() {
 			ips = append(ips, p.RAddr)
 		}
+	}
+	if err := upsertHostSecurityPeers(ctx, q, hostID, outbound); err != nil {
+		return nil, err
 	}
 	if len(outbound) == 0 {
 		return nil, nil
@@ -892,24 +912,55 @@ func decode[T any](name string, raw json.RawMessage, out *T) error {
 	return nil
 }
 
+// containerBinding is one port a container publishes on the host.
+type containerBinding struct {
+	Proto    string
+	HostPort int
+	BindAddr string // normalised bind address; "" means all interfaces
+}
+
+// containerBindings parses one docker_containers.ports value
+// ({"80/tcp":"0.0.0.0:8080", "53/udp":"[::]:5353", "81/tcp":"8081"}).
+func containerBindings(raw []byte) []containerBinding {
+	var m map[string]string
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	var out []containerBinding
+	for k, v := range m {
+		_, proto, ok := strings.Cut(k, "/")
+		if !ok {
+			continue
+		}
+		i := strings.LastIndex(v, ":")
+		n, err := strconv.Atoi(v[i+1:])
+		if err != nil || n <= 0 {
+			continue
+		}
+		b := containerBinding{Proto: proto, HostPort: n}
+		if i > 0 {
+			host := strings.TrimSuffix(strings.TrimPrefix(v[:i], "["), "]")
+			if a, err := netip.ParseAddr(host); err == nil {
+				b.BindAddr = a.Unmap().String()
+			} else {
+				b.BindAddr = host
+			}
+		}
+		out = append(out, b)
+	}
+	slices.SortFunc(out, func(a, b containerBinding) int {
+		return cmp.Or(cmp.Compare(a.HostPort, b.HostPort), cmp.Compare(a.Proto, b.Proto), cmp.Compare(a.BindAddr, b.BindAddr))
+	})
+	return out
+}
+
 // containerPorts turns docker_containers.ports ({"80/tcp":"0.0.0.0:8080"})
 // into listener keys ("tcp:8080") for the host's published ports.
 func containerPorts(rows [][]byte) map[string]bool {
 	out := map[string]bool{}
 	for _, raw := range rows {
-		var m map[string]string
-		if json.Unmarshal(raw, &m) != nil {
-			continue
-		}
-		for k, v := range m {
-			_, proto, ok := strings.Cut(k, "/")
-			if !ok {
-				continue
-			}
-			port := v[strings.LastIndex(v, ":")+1:]
-			if n, err := strconv.Atoi(port); err == nil && n > 0 {
-				out[fmt.Sprintf("%s:%d", proto, n)] = true
-			}
+		for _, b := range containerBindings(raw) {
+			out[fmt.Sprintf("%s:%d", b.Proto, b.HostPort)] = true
 		}
 	}
 	return out
@@ -1104,6 +1155,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	}
 	accepted := map[string]string{}
 	_ = json.Unmarshal(state.AcceptedHashes, &accepted)
+	listenerFailures := -1 // set when this report changes the count
 	portRows, err := q.ListHostContainerPorts(ctx, hostID)
 	if err != nil {
 		return nil, err
@@ -1234,6 +1286,16 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				reasons[name] = c.Reason
 			}
 			delete(accepted, name)
+			if name == CollectorListeners {
+				// One failed report keeps the stored listening set; a second in
+				// a row drops it, so patch priority stops trusting old data.
+				listenerFailures = int(state.ListenerFailures) + 1
+				if listenerFailures >= 2 {
+					if err := q.DeleteHostSecurityListeners(ctx, hostID); err != nil {
+						return nil, err
+					}
+				}
+			}
 			continue
 		}
 		coverageOK++
@@ -1358,6 +1420,8 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				return nil, invalidf("collector listeners: too many entries")
 			}
 			listenerSeen := map[string]bool{} // baseline keys sorted in this report
+			var current []listenerRow         // the full set, stored after the loop
+			currentSeen := map[string]bool{}
 			for _, l := range ls {
 				if l.Proto != "tcp" && l.Proto != "udp" {
 					return nil, invalidf("listener proto must be tcp or udp")
@@ -1368,7 +1432,12 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				if err := errors.Join(checkStr("listener proc", l.Proc), checkStr("listener pkg", l.Pkg), checkStr("listener addr", l.Addr)); err != nil {
 					return nil, err
 				}
-				sl := security.Listener{Proto: l.Proto, Port: l.Port, Proc: l.Proc, Pkg: l.Pkg, Addr: l.Addr}
+				libs := cleanLibPkgs(l.LibPkgs)
+				if row := newListenerRow(l, libs); !currentSeen[row.id()] {
+					currentSeen[row.id()] = true
+					current = append(current, row)
+				}
+				sl := security.Listener{Proto: l.Proto, Port: l.Port, Proc: l.Proc, Pkg: l.Pkg, Addr: l.Addr, LibPkgs: libs}
 				if l.Proto == "tcp" {
 					listening[l.Port] = true
 				}
@@ -1405,6 +1474,10 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				}
 			}
 			metrics["listener_count"] = float64(len(ls))
+			if err := syncHostSecurityListeners(ctx, q, hostID, current); err != nil {
+				return nil, err
+			}
+			listenerFailures = 0
 		case CollectorConfigs:
 			var cs []secConfig
 			if err := decode(name, c.Data, &cs); err != nil {
@@ -1629,6 +1702,15 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			return nil, err
 		}
 	}
+	// Mark events whose package changed around now. A package update is seen
+	// only when the package owns a watched config file or systemd unit. The
+	// upsert keeps a stored flag and drops a new one on an event first seen
+	// outside the package window, so an old event never gains it later.
+	for _, e := range events {
+		if pkg, _ := e.evidence["pkg"].(string); pkg != "" && in.Context.UpdatedPackages[pkg] {
+			e.evidence["pkg_updated"] = true
+		}
+	}
 	opened := 0 // events opened by this report, not repeats of open ones
 	for _, e := range events {
 		ev, err := json.Marshal(e.evidence)
@@ -1637,6 +1719,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		}
 		row, err := q.UpsertHostSecurityEvent(ctx, db.UpsertHostSecurityEventParams{
 			ID: uuid.NewString(), HostID: hostID, Type: e.typ, Severity: e.severity, ConditionKey: e.key, Evidence: ev,
+			PkgSlackSecs: win.slack.Seconds(),
 		})
 		if err != nil {
 			return nil, err
@@ -1650,6 +1733,18 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		// Without the configs check the stored versions go stale, so the
 		// group drift check stops comparing this host's config files.
 		if err := syncHostSecurityConfigs(ctx, q, hostID, nil); err != nil {
+			return nil, err
+		}
+	}
+	if !enabled[CollectorListeners] {
+		// Without the listeners check the stored set goes stale, so patch
+		// priority stops ranking by it.
+		if err := q.DeleteHostSecurityListeners(ctx, hostID); err != nil {
+			return nil, err
+		}
+	}
+	if !enabled[CollectorConnections] {
+		if err := q.DeleteHostSecurityPeers(ctx, hostID); err != nil {
 			return nil, err
 		}
 	}
@@ -1725,6 +1820,13 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		ExpectedSaltID: expectedSalt, LastFactors: factorsJSON,
 	}); err != nil {
 		return nil, err
+	}
+	if listenerFailures >= 0 && listenerFailures != int(state.ListenerFailures) {
+		if _, err := q.SetHostSecurityListenerFailures(ctx, db.SetHostSecurityListenerFailuresParams{
+			N: int32(min(listenerFailures, 1<<20)), HostID: hostID,
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if in.Collectors[CollectorProcesses] != security.CollectorOK {
 		detail.Processes = nil

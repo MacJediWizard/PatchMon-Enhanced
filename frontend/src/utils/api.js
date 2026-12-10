@@ -177,6 +177,9 @@ export const securityAPI = {
 	getAiReviews: (params = {}) => api.get("/security/ai-reviews", { params }),
 	dismissAiReview: (id) => api.post(`/security/ai-reviews/${id}/dismiss`),
 	briefNow: (hours = 24) => api.post("/security/ai-brief", { hours }),
+	// Pending updates across all hosts, ordered by exposure (never by AI).
+	getPatchPriority: (limit = 50) =>
+		api.get("/security/patch-priority", { params: { limit } }),
 };
 
 // Host health checks: what each check finds now, for all hosts or one host.
@@ -198,6 +201,16 @@ export const adminHostsAPI = {
 		api.post(`/hosts/${hostId}/security/events/${eventId}/accept`),
 	resolveSecurityEvent: (hostId, eventId) =>
 		api.post(`/hosts/${hostId}/security/events/${eventId}/resolve`),
+	// What PatchMon knows about an event, plus the latest AI hint for it.
+	getSecurityEventContext: (hostId, eventId) =>
+		api.get(`/hosts/${hostId}/security/events/${eventId}/context`),
+	// Asks the AI for an opinion. It never accepts anything.
+	askSecurityEventHint: (hostId, eventId) =>
+		api.post(`/hosts/${hostId}/security/events/${eventId}/ai-hint`),
+	getPatchPriority: (hostId) =>
+		api.get(`/hosts/${hostId}/security/patch-priority`),
+	explainPatchPriority: (hostId) =>
+		api.post(`/hosts/${hostId}/security/patch-priority/explain`),
 	changeSecurityBaseline: (hostId, change) =>
 		api.post(`/hosts/${hostId}/security/baseline`, change),
 	installAuditRules: (hostId, { installAuditd = false } = {}) =>

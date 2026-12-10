@@ -69,7 +69,7 @@ func (h *procHost) connections(ctx context.Context, env Env) Result {
 	return Result{Status: StatusOK, Data: cs, Hashed: true}
 }
 
-func (h *procHost) collectConnections(_ context.Context, env Env) (*ConnectionStats, error) {
+func (h *procHost) collectConnections(ctx context.Context, env Env) (*ConnectionStats, error) {
 	var socks []tcpSock
 	listening := map[int]bool{}
 	found := false
@@ -94,7 +94,7 @@ func (h *procHost) collectConnections(_ context.Context, env Env) (*ConnectionSt
 	}
 
 	owner := h.socketOwners(socks)
-	type prog struct{ comm, exe string }
+	type prog struct{ comm, exe, pkg string }
 	progs := map[string]prog{}
 	rows := make([]connRow, 0, len(socks))
 	for _, s := range socks {
@@ -105,10 +105,11 @@ func (h *procHost) collectConnections(_ context.Context, env Env) (*ConnectionSt
 				p.comm = h.comm(pid)
 				if exe, _ := h.exeOf(pid); exe != "" {
 					p.exe = aliasHome(exe, env.Salt)
+					p.pkg = h.owner(ctx, exe)
 				}
 				progs[pid] = p
 			}
-			r.Comm, r.Exe = p.comm, p.exe
+			r.Comm, r.Exe, r.Pkg = p.comm, p.exe, p.pkg
 		}
 		rows = append(rows, r)
 	}

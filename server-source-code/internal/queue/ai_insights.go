@@ -459,6 +459,11 @@ func optString(s string) *string {
 // saveRun records one AI call in ai_runs. A failure is logged only: the run
 // is history, and losing it must not stop the alert.
 func saveRun(ctx context.Context, q *db.Queries, r insights.Run, log *slog.Logger) {
+	saveRunDigest(ctx, q, r, "", log)
+}
+
+// saveRunDigest records a run with the digest of the input it was given.
+func saveRunDigest(ctx context.Context, q *db.Queries, r insights.Run, digest string, log *slog.Logger) {
 	ms := r.Duration.Milliseconds()
 	if ms > 1<<31-1 {
 		ms = 1<<31 - 1
@@ -467,7 +472,7 @@ func saveRun(ctx context.Context, q *db.Queries, r insights.Run, log *slog.Logge
 		ID: r.ID, Feature: r.Feature, Status: r.Status, Provider: r.Provider, Model: r.Model,
 		PromptTokens: clampInt32(r.PromptTokens), CompletionTokens: clampInt32(r.CompletionTokens),
 		SubjectType: optString(r.SubjectType), SubjectID: optString(r.SubjectID), Output: r.OutputJSON(),
-		Error: optString(r.Error), DurationMs: int32(ms), CreatedAt: pgtime.From(r.CreatedAt),
+		Error: optString(r.Error), DurationMs: int32(ms), CreatedAt: pgtime.From(r.CreatedAt), InputDigest: digest,
 	}); err != nil {
 		log.Warn("ai: could not record run", "feature", r.Feature, "error", err)
 	}
@@ -679,4 +684,103 @@ func (a *AIInsights) Brief(ctx context.Context, d *database.DB, tenantHost strin
 	run := a.engine(tenantHost).Brief(ctx, s, in, insights.NewAliaser(b.Names))
 	saveRun(context.WithoutCancel(ctx), d.Queries, run, a.log)
 	return &run
+}
+
+// --- Accept hints and patch notes --------------------------------------------
+
+// cachedRun returns the latest ok run for a subject when it was given the
+// same input, so asking again with nothing changed spends nothing.
+func cachedRun(ctx context.Context, d *database.DB, feature, subjectType, subjectID, digest string) *insights.Run {
+	v, err := store.NewAIInsightsStore(d).LatestRun(ctx, feature, subjectType, subjectID)
+	if err != nil || v == nil || v.Status != insights.StatusOK || v.InputDigest == "" || v.InputDigest != digest {
+		return nil
+	}
+	run := &insights.Run{
+		ID: v.ID, Feature: v.Feature, Status: v.Status, Provider: v.Provider, Model: v.Model,
+		PromptTokens: v.PromptTokens, CompletionTokens: v.CompletionTokens,
+		Duration: time.Duration(v.DurationMs) * time.Millisecond, CreatedAt: v.CreatedAt,
+	}
+	if v.SubjectType != nil {
+		run.SubjectType = *v.SubjectType
+	}
+	if v.SubjectID != nil {
+		run.SubjectID = *v.SubjectID
+	}
+	if len(v.Output) > 0 {
+		var out insights.Output
+		if json.Unmarshal(v.Output, &out) != nil {
+			return nil
+		}
+		run.Output = &out
+	}
+	return run
+}
+
+// eventFromView converts the event a context was built for.
+func eventFromView(hostID string, v store.SecurityEventView) insights.Event {
+	var ev map[string]any
+	_ = json.Unmarshal(v.Evidence, &ev)
+	return insights.Event{
+		ID: v.ID, HostID: hostID, Type: v.Type, Severity: v.Severity, Evidence: ev,
+		FirstSeen: v.FirstSeen, LastSeen: v.LastSeen, Count: int(v.Count), Resolved: v.ResolvedAt != nil,
+	}
+}
+
+// AcceptHint asks the AI whether an event looks expected, given PatchMon's
+// facts. It returns nil when accept hints are off, and cached is true when
+// the facts have not changed since the last answer. The answer is advice
+// shown next to the facts; nothing here accepts or changes the event.
+func (a *AIInsights) AcceptHint(ctx context.Context, d *database.DB, tenantHost string, c *store.SecurityEventContext) (run *insights.Run, cached bool) {
+	s, on := a.featureOn(ctx, d, insights.FeatureAcceptHint)
+	if !on || c == nil || !c.HintEligible {
+		return nil, false
+	}
+	if r := cachedRun(ctx, d, insights.FeatureAcceptHint, insights.SubjectEvent, c.EventID, c.Digest); r != nil {
+		return r, true
+	}
+	names, err := hostNames(ctx, d.Queries)
+	if err != nil {
+		a.log.Warn("ai: accept hint host names failed", "error", err)
+		return nil, false
+	}
+	in := insights.HintInput{Event: eventFromView(c.HostID, c.Event()), MaxVerdict: c.MaxVerdict}
+	for _, f := range c.Facts {
+		in.Facts = append(in.Facts, insights.Fact{ID: f.ID, Code: f.Code, Params: f.Params, HostID: f.HostID})
+	}
+	r := a.engine(tenantHost).AcceptHint(ctx, s, in, insights.NewAliaser(names))
+	saveRunDigest(context.WithoutCancel(ctx), d.Queries, r, c.Digest, a.log)
+	return &r, false
+}
+
+// PatchNote asks the AI why a host's top-ranked updates matter. The order
+// always comes from the ranking, never from the AI. It returns nil when
+// patch notes are off.
+func (a *AIInsights) PatchNote(ctx context.Context, d *database.DB, tenantHost string, p *store.HostPatchPriority) (run *insights.Run, cached bool) {
+	s, on := a.featureOn(ctx, d, insights.FeaturePatchPriority)
+	if !on || p == nil || len(p.Items) == 0 {
+		return nil, false
+	}
+	if r := cachedRun(ctx, d, insights.FeaturePatchPriority, insights.SubjectHost, p.HostID, p.Digest); r != nil {
+		return r, true
+	}
+	names, err := hostNames(ctx, d.Queries)
+	if err != nil {
+		a.log.Warn("ai: patch note host names failed", "error", err)
+		return nil, false
+	}
+	now := a.now()
+	in := insights.PatchInput{HostID: p.HostID}
+	for _, it := range p.Items {
+		line := insights.PatchLine{
+			Package: it.Package, Current: it.Current, Available: it.Available, Tier: string(it.Tier),
+			Via: it.Via, Security: it.Security, Ports: it.Ports,
+		}
+		if it.PendingSince != nil {
+			line.PendingDays = max(0, int(now.Sub(*it.PendingSince).Hours()/24))
+		}
+		in.Items = append(in.Items, line)
+	}
+	r := a.engine(tenantHost).PatchNote(ctx, s, in, insights.NewAliaser(names))
+	saveRunDigest(context.WithoutCancel(ctx), d.Queries, r, p.Digest, a.log)
+	return &r, false
 }

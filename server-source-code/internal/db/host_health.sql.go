@@ -54,6 +54,53 @@ func (q *Queries) DeleteHostSecurityConfigsNotIn(ctx context.Context, arg Delete
 	return err
 }
 
+const deleteHostSecurityListeners = `-- name: DeleteHostSecurityListeners :exec
+DELETE FROM host_security_listeners WHERE host_id = $1
+`
+
+func (q *Queries) DeleteHostSecurityListeners(ctx context.Context, hostID string) error {
+	_, err := q.db.Exec(ctx, deleteHostSecurityListeners, hostID)
+	return err
+}
+
+const deleteHostSecurityListenersNotIn = `-- name: DeleteHostSecurityListenersNotIn :exec
+DELETE FROM host_security_listeners
+WHERE host_id = $1::TEXT
+  AND NOT ((proto || '|' || addr || '|' || port::TEXT) = ANY($2::TEXT[]))
+`
+
+type DeleteHostSecurityListenersNotInParams struct {
+	HostID string   `json:"host_id"`
+	Ids    []string `json:"ids"`
+}
+
+// Drops listeners the host no longer reports. ids are proto|addr|port.
+func (q *Queries) DeleteHostSecurityListenersNotIn(ctx context.Context, arg DeleteHostSecurityListenersNotInParams) error {
+	_, err := q.db.Exec(ctx, deleteHostSecurityListenersNotIn, arg.HostID, arg.Ids)
+	return err
+}
+
+const deleteHostSecurityPeers = `-- name: DeleteHostSecurityPeers :exec
+DELETE FROM host_security_peers WHERE host_id = $1
+`
+
+func (q *Queries) DeleteHostSecurityPeers(ctx context.Context, hostID string) error {
+	_, err := q.db.Exec(ctx, deleteHostSecurityPeers, hostID)
+	return err
+}
+
+const deleteOldHostSecurityPeers = `-- name: DeleteOldHostSecurityPeers :execrows
+DELETE FROM host_security_peers WHERE last_seen < NOW() - INTERVAL '30 days'
+`
+
+func (q *Queries) DeleteOldHostSecurityPeers(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldHostSecurityPeers)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const insertComplianceScoreHistory = `-- name: InsertComplianceScoreHistory :exec
 INSERT INTO compliance_score_history (host_id, profile_id, scan_id, score, passed, failed, total_rules, completed_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -533,6 +580,93 @@ func (q *Queries) ListHostInventoryFreshness(ctx context.Context, hostID *string
 	return items, nil
 }
 
+const listHostSecurityListeners = `-- name: ListHostSecurityListeners :many
+SELECT proto, addr, port, proc, pkg, lib_pkgs, updated_at FROM host_security_listeners
+WHERE host_id = $1 ORDER BY port, proto, addr
+`
+
+type ListHostSecurityListenersRow struct {
+	Proto     string           `json:"proto"`
+	Addr      string           `json:"addr"`
+	Port      int32            `json:"port"`
+	Proc      string           `json:"proc"`
+	Pkg       string           `json:"pkg"`
+	LibPkgs   []string         `json:"lib_pkgs"`
+	UpdatedAt pgtype.Timestamp `json:"updated_at"`
+}
+
+func (q *Queries) ListHostSecurityListeners(ctx context.Context, hostID string) ([]ListHostSecurityListenersRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityListeners, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityListenersRow
+	for rows.Next() {
+		var i ListHostSecurityListenersRow
+		if err := rows.Scan(
+			&i.Proto,
+			&i.Addr,
+			&i.Port,
+			&i.Proc,
+			&i.Pkg,
+			&i.LibPkgs,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostSecurityListenersOnPort = `-- name: ListHostSecurityListenersOnPort :many
+SELECT proto, addr, port, proc, pkg FROM host_security_listeners
+WHERE host_id = $1 AND port = $2 ORDER BY proto, addr
+`
+
+type ListHostSecurityListenersOnPortParams struct {
+	HostID string `json:"host_id"`
+	Port   int32  `json:"port"`
+}
+
+type ListHostSecurityListenersOnPortRow struct {
+	Proto string `json:"proto"`
+	Addr  string `json:"addr"`
+	Port  int32  `json:"port"`
+	Proc  string `json:"proc"`
+	Pkg   string `json:"pkg"`
+}
+
+func (q *Queries) ListHostSecurityListenersOnPort(ctx context.Context, arg ListHostSecurityListenersOnPortParams) ([]ListHostSecurityListenersOnPortRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityListenersOnPort, arg.HostID, arg.Port)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityListenersOnPortRow
+	for rows.Next() {
+		var i ListHostSecurityListenersOnPortRow
+		if err := rows.Scan(
+			&i.Proto,
+			&i.Addr,
+			&i.Port,
+			&i.Proc,
+			&i.Pkg,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostsRebootOverdue = `-- name: ListHostsRebootOverdue :many
 SELECT id AS host_id, friendly_name, hostname, reboot_reason,
        needs_reboot_since::TIMESTAMPTZ AS needs_reboot_since
@@ -634,6 +768,40 @@ func (q *Queries) ListHostsSecurityPendingSince(ctx context.Context, arg ListHos
 	return items, nil
 }
 
+const listPeerPortsToAddresses = `-- name: ListPeerPortsToAddresses :many
+SELECT DISTINCT rport FROM host_security_peers
+WHERE host_id = $1::TEXT AND exe = $2::TEXT
+  AND raddr = ANY($3::TEXT[]) AND last_seen >= NOW() - INTERVAL '30 days'
+ORDER BY rport
+`
+
+type ListPeerPortsToAddressesParams struct {
+	HostID string   `json:"host_id"`
+	Exe    string   `json:"exe"`
+	Addrs  []string `json:"addrs"`
+}
+
+// Distinct remote ports this exe reached on any of the given addresses in the window.
+func (q *Queries) ListPeerPortsToAddresses(ctx context.Context, arg ListPeerPortsToAddressesParams) ([]int32, error) {
+	rows, err := q.db.Query(ctx, listPeerPortsToAddresses, arg.HostID, arg.Exe, arg.Addrs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int32
+	for rows.Next() {
+		var rport int32
+		if err := rows.Scan(&rport); err != nil {
+			return nil, err
+		}
+		items = append(items, rport)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pruneComplianceScoreHistory = `-- name: PruneComplianceScoreHistory :exec
 DELETE FROM compliance_score_history c
 WHERE c.host_id = $1::TEXT AND c.profile_id = $2::TEXT
@@ -656,6 +824,23 @@ func (q *Queries) PruneComplianceScoreHistory(ctx context.Context, arg PruneComp
 	return err
 }
 
+const setHostSecurityListenerFailures = `-- name: SetHostSecurityListenerFailures :one
+UPDATE host_security_state SET listener_failures = $1::INT WHERE host_id = $2::TEXT
+RETURNING listener_failures
+`
+
+type SetHostSecurityListenerFailuresParams struct {
+	N      int32  `json:"n"`
+	HostID string `json:"host_id"`
+}
+
+func (q *Queries) SetHostSecurityListenerFailures(ctx context.Context, arg SetHostSecurityListenerFailuresParams) (int32, error) {
+	row := q.db.QueryRow(ctx, setHostSecurityListenerFailures, arg.N, arg.HostID)
+	var listener_failures int32
+	err := row.Scan(&listener_failures)
+	return listener_failures, err
+}
+
 const upsertHostSecurityConfigs = `-- name: UpsertHostSecurityConfigs :exec
 INSERT INTO host_security_configs (host_id, path, sha256, updated_at)
 SELECT $1::TEXT, i.path, i.sha256, NOW()
@@ -675,6 +860,47 @@ type UpsertHostSecurityConfigsParams struct {
 // [{path, sha256}]). updated_at moves only when the content changed.
 func (q *Queries) UpsertHostSecurityConfigs(ctx context.Context, arg UpsertHostSecurityConfigsParams) error {
 	_, err := q.db.Exec(ctx, upsertHostSecurityConfigs, arg.HostID, arg.Configs)
+	return err
+}
+
+const upsertHostSecurityListeners = `-- name: UpsertHostSecurityListeners :exec
+INSERT INTO host_security_listeners (host_id, proto, addr, port, proc, pkg, lib_pkgs, updated_at)
+SELECT $1::TEXT, i.proto, i.addr, i.port, i.proc, i.pkg, COALESCE(i.lib_pkgs, '{}'), NOW()
+FROM jsonb_to_recordset($2::JSONB) AS i(proto TEXT, addr TEXT, port INTEGER, proc TEXT, pkg TEXT, lib_pkgs TEXT[])
+ON CONFLICT (host_id, proto, addr, port) DO UPDATE SET
+    proc = EXCLUDED.proc, pkg = EXCLUDED.pkg, lib_pkgs = EXCLUDED.lib_pkgs,
+    updated_at = CASE WHEN host_security_listeners.proc = EXCLUDED.proc AND host_security_listeners.pkg = EXCLUDED.pkg
+                       AND host_security_listeners.lib_pkgs = EXCLUDED.lib_pkgs
+        THEN host_security_listeners.updated_at ELSE EXCLUDED.updated_at END
+`
+
+type UpsertHostSecurityListenersParams struct {
+	HostID    string `json:"host_id"`
+	Listeners []byte `json:"listeners"`
+}
+
+// Records the host's current listening set (listeners: [{proto, addr, port,
+// proc, pkg, lib_pkgs}]). updated_at moves only when the owner changed.
+func (q *Queries) UpsertHostSecurityListeners(ctx context.Context, arg UpsertHostSecurityListenersParams) error {
+	_, err := q.db.Exec(ctx, upsertHostSecurityListeners, arg.HostID, arg.Listeners)
+	return err
+}
+
+const upsertHostSecurityPeers = `-- name: UpsertHostSecurityPeers :exec
+INSERT INTO host_security_peers (host_id, exe, comm, raddr, rport, last_seen)
+SELECT $1::TEXT, i.exe, i.comm, i.raddr, i.rport, NOW()
+FROM jsonb_to_recordset($2::JSONB) AS i(exe TEXT, comm TEXT, raddr TEXT, rport INTEGER)
+ON CONFLICT (host_id, exe, raddr, rport) DO UPDATE SET last_seen = NOW(), comm = EXCLUDED.comm
+`
+
+type UpsertHostSecurityPeersParams struct {
+	HostID string `json:"host_id"`
+	Peers  []byte `json:"peers"`
+}
+
+// Records outbound destinations per program (peers: [{exe, comm, raddr, rport}]).
+func (q *Queries) UpsertHostSecurityPeers(ctx context.Context, arg UpsertHostSecurityPeersParams) error {
+	_, err := q.db.Exec(ctx, upsertHostSecurityPeers, arg.HostID, arg.Peers)
 	return err
 }
 

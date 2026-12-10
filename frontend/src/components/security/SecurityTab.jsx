@@ -19,7 +19,9 @@ import {
 } from "../../utils/api";
 import { HostAiHistory } from "./AiInsights";
 import { AUDIT_RULES, AUDIT_RULES_PATH } from "./auditRules";
+import { EventContext } from "./EventContext";
 import { HostHealthCard } from "./HostHealthCard";
+import { HostPatchPriorityCard } from "./PatchPriorityCard";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	AGENT_UPDATE_REASON,
@@ -324,11 +326,28 @@ function FactorList({ factors, eventFilter, onShowEvents }) {
 	);
 }
 
-function EventRow({ event, canManage, busy, onAccept, onResolve }) {
+// Event types the server builds "Why did this happen?" facts for
+// (factTypes in store/security_event_context.go).
+const CONTEXT_TYPES = new Set([
+	"new_outbound",
+	"new_listener",
+	"ssh_key_change",
+	"unit_change",
+	"new_kernel_module",
+	"setuid_change",
+]);
+
+function EventRow({ event, hostId, canManage, busy, onAccept, onResolve }) {
 	const open = !event.resolved_at;
+	const [showWhy, setShowWhy] = useState(false);
+	// Facts exist for open, acceptable events of the fact types. The panel
+	// sits under the event text, away from the Accept button, which it never
+	// touches.
+	const hasContext =
+		open && event.acceptable && CONTEXT_TYPES.has(event.type) && !!hostId;
 	return (
 		<li className="flex flex-wrap items-start justify-between gap-3 py-3">
-			<div className="min-w-0">
+			<div className="min-w-0 flex-1">
 				<div className="flex flex-wrap items-center gap-2">
 					<Badge
 						tone={
@@ -357,6 +376,23 @@ function EventRow({ event, canManage, busy, onAccept, onResolve }) {
 					{event.count > 1 &&
 						` · seen ${event.count} times, last ${formatRelativeTime(event.last_seen)}`}
 				</p>
+				{hasContext && (
+					<button
+						type="button"
+						className="mt-1 text-xs text-primary-600 hover:underline dark:text-primary-400"
+						aria-expanded={showWhy}
+						onClick={() => setShowWhy((v) => !v)}
+					>
+						Why did this happen?
+					</button>
+				)}
+				{hasContext && showWhy && (
+					<EventContext
+						hostId={hostId}
+						eventId={event.id}
+						canAsk={canManage && open && !!event.acceptable}
+					/>
+				)}
 			</div>
 			{canManage && open && (
 				<div className="flex gap-2">
@@ -992,6 +1028,7 @@ export default function SecurityTab({ hostId, canManage }) {
 
 			{(overview.settings.enabled || overview.state) && (
 				<>
+					<HostPatchPriorityCard hostId={hostId} />
 					<FactorList
 						factors={overview.latest?.factors}
 						eventFilter={eventFilter}
@@ -1003,6 +1040,7 @@ export default function SecurityTab({ hostId, canManage }) {
 						onFilter={setEventFilter}
 						showResolved={showResolved}
 						onShowResolved={setShowResolved}
+						hostId={hostId}
 						canManage={canManage}
 						busy={eventBusy}
 						onAccept={(id) => acceptMutation.mutate(id)}

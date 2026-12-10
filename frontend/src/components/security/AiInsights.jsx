@@ -23,16 +23,18 @@ const BRIEF_HOURS = [
 	{ hours: 168, label: "Last 7 days" },
 ];
 
-const FEATURE_LABELS = {
+export const FEATURE_LABELS = {
 	triage: "Alert check",
 	brief: "Summary",
 	correlation: "Incident name",
 	review: "Daily look",
+	accept_hint: "Accept hint",
+	patch_priority: "Patch note",
 };
 
 // A 403 or 404 means AI is not part of this install or not for this user:
 // the AI parts then stay out of the way.
-const unavailable = (err) => [403, 404].includes(err?.response?.status);
+export const unavailable = (err) => [403, 404].includes(err?.response?.status);
 
 export function AiWarning() {
 	return (
@@ -43,9 +45,17 @@ export function AiWarning() {
 	);
 }
 
-// The statements of one AI reply.
-function RunItems({ run }) {
+// The statements of one AI reply. budgetText replaces the generic failure
+// line when the day's budget for this feature is spent.
+export function RunItems({ run, budgetText }) {
 	const items = run.output?.items ?? [];
+	if (run.status === "budget" && budgetText) {
+		return (
+			<p className="text-sm text-secondary-500 dark:text-secondary-300">
+				{budgetText}
+			</p>
+		);
+	}
 	if (run.status !== "ok") {
 		return (
 			<p className="text-sm text-secondary-500 dark:text-secondary-300">

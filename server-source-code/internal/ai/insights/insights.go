@@ -1,6 +1,8 @@
-// Package insights runs the four read-only AI Insights features: triage of a
-// new security alert, the daily security brief, naming an incident shared by
-// several hosts, and the nightly review of learned hosts.
+// Package insights runs the read-only AI Insights features: triage of a new
+// security alert, the daily security brief, naming an incident shared by
+// several hosts, the nightly review of learned hosts, a hint next to Accept
+// on a new connection or listening port, and a note on which pending updates
+// to install first.
 //
 // It only reads plain input structs and returns a Run for the caller to store.
 // It must never import the database, store, queue or agent packages (see
@@ -32,6 +34,17 @@ const (
 	FeatureBrief       = "brief"
 	FeatureCorrelation = "correlation"
 	FeatureReview      = "review"
+	// FeatureAcceptHint is a one-sentence hint shown next to Accept. It never
+	// accepts anything; a person still clicks.
+	FeatureAcceptHint = "accept_hint"
+	// FeaturePatchPriority explains the deterministic patch ranking.
+	FeaturePatchPriority = "patch_priority"
+)
+
+// Verdicts an accept hint may give.
+const (
+	VerdictExpected    = "likely_expected"
+	VerdictInvestigate = "investigate"
 )
 
 // Run statuses, as stored in ai_runs.status.
@@ -49,6 +62,7 @@ const (
 	SubjectIncident = "security_incident"
 	SubjectReport   = "scheduled_report"
 	SubjectBrief    = "brief"
+	SubjectEvent    = "security_event"
 )
 
 // DefaultCallTimeout bounds one model call. The queue task timeout must be
@@ -66,10 +80,15 @@ type Item struct {
 	CitedIDs []string `json:"cited_ids"`
 }
 
-// Output is a validated reply. Title is set only for incident naming.
+// Output is a validated reply. Title is set only for incident naming and
+// Verdict only for accept hints. Downgraded and ModelVerdict are set by the
+// engine when the facts cap the model's verdict, never by the model.
 type Output struct {
-	Title string `json:"title,omitempty"`
-	Items []Item `json:"items"`
+	Title        string `json:"title,omitempty"`
+	Verdict      string `json:"verdict,omitempty"`
+	Downgraded   bool   `json:"downgraded,omitempty"`
+	ModelVerdict string `json:"model_verdict,omitempty"`
+	Items        []Item `json:"items"`
 }
 
 // Run is the record of one feature call, for the caller to store in ai_runs.
@@ -116,6 +135,10 @@ func Enabled(s *models.Settings, feature string) bool {
 		return s.AiCorrelationEnabled
 	case FeatureReview:
 		return s.AiReviewEnabled
+	case FeatureAcceptHint:
+		return s.AiAcceptHintsEnabled
+	case FeaturePatchPriority:
+		return s.AiPatchPriorityEnabled
 	}
 	return false
 }
@@ -141,12 +164,10 @@ type spec struct {
 	subjectType string
 	subjectID   string
 	system      string
-	data        any             // marshalled into the user message
-	known       map[string]bool // ids the reply may cite
-	maxItems    int
+	data        any   // marshalled into the user message
+	rules       Rules // how the reply is checked
 	maxTokens   int
-	wantTitle   bool // incident naming: a title is required
-	allowEmpty  bool // review: an empty list means nothing stood out
+	post        func(*Output) // runs on a valid reply before names are restored
 }
 
 // userMessage wraps the data so the model can tell it apart from the
@@ -218,9 +239,12 @@ func (e *Engine) run(ctx context.Context, s *models.Settings, sp spec, al *Alias
 	if genErr != nil {
 		return finish(StatusFailed, clipError(genErr))
 	}
-	o, reason := Validate(out.Text, sp.known, sp.maxItems, sp.wantTitle, sp.allowEmpty)
+	o, reason := ValidateWith(out.Text, sp.rules)
 	if o == nil {
 		return finish(StatusDropped, reason)
+	}
+	if sp.post != nil {
+		sp.post(o)
 	}
 	if al != nil {
 		o.Title = al.Restore(o.Title)

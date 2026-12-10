@@ -896,6 +896,10 @@ func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (in
 		func() (int64, error) {
 			return d.Queries.DeleteOldAIRuns(ctx, pgtime.From(now.Add(-aiRunRetention)))
 		},
+		func() (int64, error) {
+			// Program-to-destination history for the accept hint facts (30 days).
+			return d.Queries.DeleteOldHostSecurityPeers(ctx)
+		},
 	} {
 		n, err := del()
 		if err != nil {

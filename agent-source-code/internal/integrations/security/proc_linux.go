@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,13 +122,17 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 	for _, s := range socks {
 		want[s.inode] = true
 	}
-	owner := map[string]string{} // inode -> pid
+	// inode -> pid. systemd (pid 1) holds every socket-activated listener
+	// too; the daemon it hands the socket to is preferred when one runs, so
+	// ssh.socket on port 22 is credited to sshd and its package.
+	owner := map[string]string{}
+	settled := 0 // inodes owned by a process other than pid 1
 	pids, err := h.pids()
 	if err != nil {
 		return nil, err
 	}
 	for _, pid := range pids {
-		if len(owner) == len(want) {
+		if settled == len(want) {
 			break
 		}
 		fds, err := os.ReadDir(h.path("/proc/" + pid + "/fd"))
@@ -139,14 +145,18 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 				continue
 			}
 			if inode, ok := socketInode(link); ok && want[inode] {
-				if _, seen := owner[inode]; !seen {
+				if cur, seen := owner[inode]; !seen || cur == "1" {
 					owner[inode] = pid
+					if pid != "1" {
+						settled++
+					}
 				}
 			}
 		}
 	}
 
 	out := make([]Listener, 0, len(socks))
+	libs := map[string][]string{} // pid -> library packages, read once per scan
 	for _, s := range socks {
 		l := Listener{Proto: s.proto, Addr: s.addr, Port: s.port}
 		if pid, ok := owner[s.inode]; ok {
@@ -154,6 +164,12 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 			if exe, err := os.Readlink(h.path("/proc/" + pid + "/exe")); err == nil {
 				l.Pkg = h.owner(ctx, strings.TrimSuffix(exe, " (deleted)"))
 			}
+			ls, seen := libs[pid]
+			if !seen {
+				ls = h.libPkgs(ctx, pid, l.Pkg)
+				libs[pid] = ls
+			}
+			l.LibPkgs = ls
 		}
 		out = append(out, l)
 	}
@@ -421,4 +437,89 @@ func modTime(p string) *time.Time {
 	}
 	t := fi.ModTime().UTC().Truncate(time.Second)
 	return &t
+}
+
+// Limits on the shared objects read from one process's maps.
+const (
+	maxMapPaths = 256 // distinct .so paths looked up per process
+	maxLibPkgs  = 32  // packages sent per listener
+)
+
+// libPkgs returns the sorted packages owning shared objects that a process
+// maps, through the cached owner lookup, leaving out own (the package of the
+// executable itself). It is nil when the maps file cannot be read (another
+// user's process when the agent is not root).
+func (h *procHost) libPkgs(ctx context.Context, pid, own string) []string {
+	if h.pkgs == nil {
+		return nil
+	}
+	b, err := os.ReadFile(h.path("/proc/" + pid + "/maps"))
+	if err != nil {
+		return nil
+	}
+	pkgs := map[string]bool{}
+	for _, p := range parseMapsLibs(string(b), maxMapPaths) {
+		if pkg := h.owner(ctx, p); pkg != "" && pkg != own {
+			pkgs[pkg] = true
+		}
+	}
+	out := slices.Sorted(maps.Keys(pkgs))
+	if len(out) > maxLibPkgs {
+		// Keep the core libraries nearly every program uses, then the rest
+		// by name, so a cut never drops openssl or zlib for its spelling.
+		slices.SortStableFunc(out, func(a, b string) int {
+			switch ca, cb := coreLibPkg(a), coreLibPkg(b); {
+			case ca && !cb:
+				return -1
+			case cb && !ca:
+				return 1
+			}
+			return 0
+		})
+		out = out[:maxLibPkgs]
+		slices.Sort(out)
+	}
+	return out
+}
+
+// coreLibPkg reports whether pkg is a library nearly every program uses.
+// It matches the server's IsCoreLibrary list (dpkg and rpm names).
+func coreLibPkg(pkg string) bool {
+	switch pkg {
+	case "openssl", "openssl-libs", "glibc", "libc6", "libnss3", "nss", "systemd-libs", "libsystemd0":
+		return true
+	}
+	for _, p := range []string{"libssl", "zlib", "libcurl", "libgnutls", "gnutls"} {
+		if strings.HasPrefix(pkg, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseMapsLibs returns the distinct shared-object paths in a
+// /proc/PID/maps file, in first-seen order, at most limit of them.
+func parseMapsLibs(s string, limit int) []string {
+	seen := map[string]bool{}
+	var out []string
+	for line := range strings.Lines(s) {
+		i := strings.IndexByte(line, '/')
+		if i < 0 {
+			continue // anonymous, [heap], [stack], [vdso]
+		}
+		p := strings.TrimSuffix(strings.TrimRight(line[i:], "\n"), " (deleted)")
+		base := filepath.Base(p)
+		if !strings.HasSuffix(base, ".so") && !strings.Contains(base, ".so.") {
+			continue
+		}
+		if seen[p] {
+			continue
+		}
+		if len(out) >= limit {
+			break
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
 }

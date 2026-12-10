@@ -2,6 +2,7 @@ package security
 
 import (
 	"encoding/binary"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -38,7 +39,7 @@ garbage
 		t.Fatalf("got %d rows %+v, want %d", len(rows), rows, len(want))
 	}
 	for i := range want {
-		if rows[i] != want[i] {
+		if !reflect.DeepEqual(rows[i], want[i]) {
 			t.Errorf("row %d: %+v, want %+v", i, rows[i], want[i])
 		}
 	}

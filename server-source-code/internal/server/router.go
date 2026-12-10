@@ -320,10 +320,16 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	aiSvc := ai.NewService(enc)
 	aiHandler := handler.NewAIHandler(settingsStore, aiSvc, enc, redisResolver)
 	var aiBriefer handler.SecurityBriefer
+	var aiInsights *queue.AIInsights
 	if rdb != nil && queueClient != nil {
-		aiBriefer = queue.NewAIInsights(db, poolCache, rdb, queueClient, notifyEmit, aiSvc, log)
+		aiInsights = queue.NewAIInsights(db, poolCache, rdb, queueClient, notifyEmit, aiSvc, log)
+		aiBriefer = aiInsights
 	}
-	aiHandler.WithInsights(store.NewAIInsightsStore(dbProvider), securityStore, dbProvider, aiBriefer)
+	aiInsightsStore := store.NewAIInsightsStore(dbProvider)
+	aiHandler.WithInsights(aiInsightsStore, securityStore, dbProvider, aiBriefer)
+	// A nil *queue.AIInsights is safe: every call checks ready() first.
+	aiHandler.WithAdvisor(aiInsights)
+	securityHandler.WithAIRuns(aiInsightsStore, settingsStore)
 	aiHandler.WithAuditLog(auditLogsStore)
 	releaseNotesHandler := handler.NewReleaseNotesHandler()
 	releaseNotesAcceptanceHandler := handler.NewReleaseNotesAcceptanceHandler(releaseNotesAcceptanceStore, log)
@@ -613,6 +619,11 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/events/{eventId}/resolve", securityHandler.ResolveEvent)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/baseline", securityHandler.ChangeBaseline)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/summary", securityHandler.GetFleetSummary)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/events/{eventId}/context", securityHandler.EventContext)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/hosts/{hostId}/security/events/{eventId}/ai-hint", aiHandler.AcceptHintNow)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/patch-priority", securityHandler.PatchPriority)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/hosts/{hostId}/security/patch-priority/explain", aiHandler.PatchNoteNow)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/patch-priority", securityHandler.FleetPatchPriority)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/reports/host-health", hostHealthHandler.Report)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Post("/mobile/devices", mobileDevicesHandler.Register)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/mobile/devices", mobileDevicesHandler.List)

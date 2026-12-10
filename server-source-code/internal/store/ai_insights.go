@@ -3,11 +3,13 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtime"
+	"github.com/jackc/pgx/v5"
 )
 
 // AIInsightsStore reads AI Insights history and observations.
@@ -35,6 +37,8 @@ type AIRunView struct {
 	Error            *string         `json:"error"`
 	DurationMs       int             `json:"duration_ms"`
 	CreatedAt        time.Time       `json:"created_at"`
+	// InputDigest is the hash of the facts or ranking the run was given.
+	InputDigest string `json:"-"`
 }
 
 // AIRunFilter narrows ListRuns. Empty fields match everything.
@@ -72,17 +76,42 @@ func (s *AIInsightsStore) ListRuns(ctx context.Context, f AIRunFilter) ([]AIRunV
 	}
 	out := make([]AIRunView, len(rows))
 	for i, r := range rows {
-		out[i] = AIRunView{
+		out[i] = runView(db.AiRun{
 			ID: r.ID, Feature: r.Feature, Status: r.Status, Provider: r.Provider, Model: r.Model,
-			PromptTokens: int(r.PromptTokens), CompletionTokens: int(r.CompletionTokens),
-			SubjectType: r.SubjectType, SubjectID: r.SubjectID, Error: r.Error,
-			DurationMs: int(r.DurationMs), CreatedAt: r.CreatedAt.Time,
-		}
-		if len(r.Output) > 0 {
-			out[i].Output = json.RawMessage(r.Output)
-		}
+			PromptTokens: r.PromptTokens, CompletionTokens: r.CompletionTokens,
+			SubjectType: r.SubjectType, SubjectID: r.SubjectID, Output: r.Output, Error: r.Error,
+			DurationMs: r.DurationMs, CreatedAt: r.CreatedAt,
+		})
 	}
 	return out, nil
+}
+
+func runView(r db.AiRun) AIRunView {
+	v := AIRunView{
+		ID: r.ID, Feature: r.Feature, Status: r.Status, Provider: r.Provider, Model: r.Model,
+		PromptTokens: int(r.PromptTokens), CompletionTokens: int(r.CompletionTokens),
+		SubjectType: r.SubjectType, SubjectID: r.SubjectID, Error: r.Error,
+		DurationMs: int(r.DurationMs), CreatedAt: r.CreatedAt.Time, InputDigest: r.InputDigest,
+	}
+	if len(r.Output) > 0 {
+		v.Output = json.RawMessage(r.Output)
+	}
+	return v
+}
+
+// LatestRun returns the newest run of a feature for one subject, or nil.
+func (s *AIInsightsStore) LatestRun(ctx context.Context, feature, subjectType, subjectID string) (*AIRunView, error) {
+	r, err := s.db.DB(ctx).Queries.GetLatestAIRunForSubject(ctx, db.GetLatestAIRunForSubjectParams{
+		Feature: feature, SubjectType: &subjectType, SubjectID: &subjectID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	v := runView(r)
+	return &v, nil
 }
 
 // AIRunTotals is the number of calls and tokens for one feature and status.

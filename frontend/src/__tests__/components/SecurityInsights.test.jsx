@@ -23,6 +23,7 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		getAiReviews: vi.fn(),
 		dismissAiReview: vi.fn(),
 		briefNow: vi.fn(),
+		getPatchPriority: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -135,8 +136,21 @@ describe("SecurityInsights", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		securityAPI.getSummary.mockResolvedValue({ data: summary() });
+		securityAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {}, hosts_without_listeners: 0 },
+		});
 		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
 		mockAi();
+	});
+
+	it("renders the fleet patch card above AI notes", async () => {
+		renderWith(<SecurityInsights canManage />);
+		const patch = await screen.findByText("Patch these first");
+		const ai = await screen.findByText("AI notes");
+		expect(securityAPI.getPatchPriority).toHaveBeenCalledWith(50);
+		expect(
+			patch.compareDocumentPosition(ai) & Node.DOCUMENT_POSITION_FOLLOWING,
+		).toBeTruthy();
 	});
 
 	it("shows totals, statuses and hosts without rounding anything up", async () => {
@@ -364,6 +378,9 @@ describe("SecurityInsights AI notes", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		securityAPI.getSummary.mockResolvedValue({ data: summary() });
+		securityAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {}, hosts_without_listeners: 0 },
+		});
 		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
 	});
 

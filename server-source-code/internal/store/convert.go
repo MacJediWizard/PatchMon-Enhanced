@@ -86,6 +86,8 @@ func dbSettingToModel(s db.Setting) models.Settings {
 		AiBriefEnabled:                  s.AiBriefEnabled,
 		AiCorrelationEnabled:            s.AiCorrelationEnabled,
 		AiReviewEnabled:                 s.AiReviewEnabled,
+		AiAcceptHintsEnabled:            s.AiAcceptHintsEnabled,
+		AiPatchPriorityEnabled:          s.AiPatchPriorityEnabled,
 		AiDailyTokenBudget:              int(s.AiDailyTokenBudget),
 		AlertsEnabled:                   s.AlertsEnabled,
 		DiscordOAuthEnabled:             s.DiscordOauthEnabled,

@@ -306,6 +306,9 @@ type Listener struct {
 	Port  int    `json:"port"`
 	Proc  string `json:"proc"`
 	Pkg   string `json:"pkg"`
+	// LibPkgs are the packages owning shared objects the listening process
+	// maps, sorted. Linux only; empty elsewhere.
+	LibPkgs []string `json:"lib_pkgs,omitempty"`
 }
 
 // Config is one watched file, in the shape the server expects.
@@ -396,7 +399,8 @@ type ConnectionPeer struct {
 	RPort int    `json:"rport"`
 	LPort int    `json:"lport"`
 	Comm  string `json:"comm"`
-	Exe   string `json:"exe"` // home-directory names replaced
+	Exe   string `json:"exe"`           // home-directory names replaced
+	Pkg   string `json:"pkg,omitempty"` // package owning the executable, Linux only
 	Count int    `json:"count"`
 }
 

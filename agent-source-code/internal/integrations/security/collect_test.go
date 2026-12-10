@@ -83,7 +83,7 @@ func newTestRunner(h Host, s Server, enabled bool) *Runner {
 
 func baseHost() *stubHost {
 	return &stubHost{results: map[string]Result{
-		Listeners: {Status: StatusOK, Hashed: true, Data: []Listener{{"tcp", "0.0.0.0", 22, "sshd", "openssh-server"}}},
+		Listeners: {Status: StatusOK, Hashed: true, Data: []Listener{{Proto: "tcp", Addr: "0.0.0.0", Port: 22, Proc: "sshd", Pkg: "openssh-server"}}},
 		Configs:   {Status: StatusOK, Hashed: true, Data: []Config{{Path: "/etc/passwd", SHA256: strings.Repeat("a", 64), Mode: "0644", Owner: "root:root"}}},
 		Processes: {Status: StatusOK, Data: &ProcessStats{Total: 10, HighFD: []HighFD{}}},
 	}}
@@ -170,7 +170,7 @@ func TestRunnerOmitsUnchangedData(t *testing.T) {
 	}
 
 	// A change resends that check only.
-	h.results[Listeners] = Result{Status: StatusOK, Hashed: true, Data: []Listener{{"tcp", "0.0.0.0", 2222, "nc", ""}}}
+	h.results[Listeners] = Result{Status: StatusOK, Hashed: true, Data: []Listener{{Proto: "tcp", Addr: "0.0.0.0", Port: 2222, Proc: "nc", Pkg: ""}}}
 	r.Tick(context.Background())
 	third := s.sent[2]
 	if third.Collectors[Listeners].Data == nil || third.Collectors[Configs].Data != nil {

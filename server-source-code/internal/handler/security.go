@@ -22,6 +22,10 @@ type SecurityHandler struct {
 	reports    *store.ReportStore
 	auditRules *auditrules.Service
 	audit      *store.AuditLogsStore
+
+	// AI runs for the event context and patch priority reads; see WithAIRuns.
+	aiRuns   *store.AIInsightsStore
+	settings *store.SettingsStore
 }
 
 // NewSecurityHandler creates a SecurityHandler. reports is optional; when set,
