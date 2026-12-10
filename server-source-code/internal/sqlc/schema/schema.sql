@@ -142,7 +142,8 @@ CREATE TABLE IF NOT EXISTS settings (
     ai_patch_priority_enabled BOOLEAN NOT NULL DEFAULT false,
     ai_config_explain_enabled BOOLEAN NOT NULL DEFAULT false,
     ai_incident_story_enabled BOOLEAN NOT NULL DEFAULT false,
-    security_config_diffs_enabled BOOLEAN NOT NULL DEFAULT true
+    security_config_diffs_enabled BOOLEAN NOT NULL DEFAULT true,
+    ai_security_ask_enabled BOOLEAN NOT NULL DEFAULT false
 );
 
 -- host_groups
@@ -939,7 +940,7 @@ CREATE INDEX IF NOT EXISTS idx_security_incidents_unnamed ON security_incidents 
 -- One row per AI Insights call (see 000071).
 CREATE TABLE IF NOT EXISTS ai_runs (
     id TEXT PRIMARY KEY,
-    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review', 'accept_hint', 'patch_priority', 'config_explain', 'incident_story')),
+    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review', 'accept_hint', 'patch_priority', 'config_explain', 'incident_story', 'security_ask')),
     status TEXT NOT NULL CHECK (status IN ('ok', 'dropped', 'failed', 'budget', 'disabled')),
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
@@ -1252,6 +1253,8 @@ CREATE TABLE IF NOT EXISTS host_security_config_diffs (
 );
 CREATE INDEX IF NOT EXISTS idx_host_security_config_diffs_host_path ON host_security_config_diffs (host_id, path, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_host_security_config_diffs_host_created ON host_security_config_diffs (host_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_host_security_config_diffs_created ON host_security_config_diffs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_host_security_events_last ON host_security_events (last_seen DESC);
 
 -- Apple devices registered for push notifications (apple_push destinations).
 CREATE TABLE IF NOT EXISTS mobile_devices (

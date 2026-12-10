@@ -329,7 +329,7 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 	aiHandler.WithInsights(aiInsightsStore, securityStore, dbProvider, aiBriefer)
 	// A nil *queue.AIInsights is safe: every call checks ready() first.
 	aiHandler.WithAdvisor(aiInsights)
-	securityHandler.WithAIRuns(aiInsightsStore, settingsStore)
+	securityHandler.WithAIRuns(aiInsightsStore, settingsStore).WithRedis(redisResolver)
 	aiHandler.WithAuditLog(auditLogsStore)
 	releaseNotesHandler := handler.NewReleaseNotesHandler()
 	releaseNotesAcceptanceHandler := handler.NewReleaseNotesAcceptanceHandler(releaseNotesAcceptanceStore, log)
@@ -627,6 +627,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/hosts/{hostId}/security/events/{eventId}/ai-explain", aiHandler.ConfigExplainNow)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/incidents/{id}/timeline", securityHandler.IncidentTimeline)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/security/incidents/{id}/ai-story", aiHandler.IncidentStoryNow)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/ask/catalogue", securityHandler.AskCatalogue)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Post("/security/ask/run", securityHandler.AskRun)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/security/ask/interpret", aiHandler.AskInterpret)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/reports/host-health", hostHealthHandler.Report)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Post("/mobile/devices", mobileDevicesHandler.Register)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/mobile/devices", mobileDevicesHandler.List)

@@ -2,12 +2,14 @@
 // security alert, the daily security brief, naming an incident shared by
 // several hosts, the nightly review of learned hosts, a hint next to Accept
 // on a new connection or listening port, and a note on which pending updates
-// to install first.
+// to install first, and picking one saved security query for a question
+// (security_ask; the pick is only shown, and a person runs it).
 //
 // It only reads plain input structs and returns a Run for the caller to store.
 // It must never import the database, store, queue or agent packages (see
 // TestImportBan): AI output can describe and suggest, but nothing here can
-// act on a host or change data.
+// act on a host or change data. It may import the pure askcat catalogue,
+// which describes queries but cannot run them.
 //
 // Every call goes through the same steps: check the feature is on, reserve
 // tokens from the daily budget (refused when the budget is spent or cannot be
@@ -43,6 +45,9 @@ const (
 	FeatureConfigExplain = "config_explain"
 	// FeatureIncidentStory narrates an incident's deterministic timeline.
 	FeatureIncidentStory = "incident_story"
+	// FeatureSecurityAsk maps a question to one saved query. It only picks;
+	// a person clicks Run and the server runs the query.
+	FeatureSecurityAsk = "security_ask"
 )
 
 // Verdicts an accept hint may give.
@@ -67,6 +72,8 @@ const (
 	SubjectReport   = "scheduled_report"
 	SubjectBrief    = "brief"
 	SubjectEvent    = "security_event"
+	// SubjectSecurityAsk runs are keyed by the question digest's first 32 hex.
+	SubjectSecurityAsk = "security_ask"
 )
 
 // DefaultCallTimeout bounds one model call. The queue task timeout must be
@@ -93,6 +100,9 @@ type Output struct {
 	Downgraded   bool   `json:"downgraded,omitempty"`
 	ModelVerdict string `json:"model_verdict,omitempty"`
 	Items        []Item `json:"items"`
+	// Query is set only for security_ask: the validated pick. A nil Query
+	// on an ok run means no query fits the question.
+	Query *QueryPick `json:"query,omitempty"`
 }
 
 // Run is the record of one feature call, for the caller to store in ai_runs.
@@ -147,6 +157,8 @@ func Enabled(s *models.Settings, feature string) bool {
 		return s.AiConfigExplainEnabled
 	case FeatureIncidentStory:
 		return s.AiIncidentStoryEnabled
+	case FeatureSecurityAsk:
+		return s.AiSecurityAskEnabled
 	}
 	return false
 }
@@ -176,6 +188,9 @@ type spec struct {
 	rules       Rules // how the reply is checked
 	maxTokens   int
 	post        func(*Output) // runs on a valid reply before names are restored
+	// parse, when set, replaces ValidateWith. Its error text is stored as
+	// the dropped reason, so it must be fixed text, never the reply.
+	parse func(reply string) (*Output, error)
 }
 
 // userMessage wraps the data so the model can tell it apart from the
@@ -216,7 +231,7 @@ func (e *Engine) run(ctx context.Context, s *models.Settings, sp spec, al *Alias
 	if err != nil {
 		return finish(StatusFailed, "could not build the request: "+err.Error())
 	}
-	res, err := e.Budget.Reserve(ctx, s, sp.feature, estimateTokens(sp.system, user, sp.maxTokens))
+	res, err := e.Budget.Reserve(ctx, s, sp.feature, estimateTokens(sp.system, user, ai.EffectiveMaxTokens(s, sp.maxTokens)))
 	if err != nil {
 		if errors.Is(err, ErrBudgetSpent) {
 			return finish(StatusBudget, err.Error())
@@ -247,9 +262,17 @@ func (e *Engine) run(ctx context.Context, s *models.Settings, sp spec, al *Alias
 	if genErr != nil {
 		return finish(StatusFailed, clipError(genErr))
 	}
-	o, reason := ValidateWith(out.Text, sp.rules)
-	if o == nil {
-		return finish(StatusDropped, reason)
+	var o *Output
+	if sp.parse != nil {
+		var perr error
+		if o, perr = sp.parse(out.Text); perr != nil {
+			return finish(StatusDropped, perr.Error())
+		}
+	} else {
+		var reason string
+		if o, reason = ValidateWith(out.Text, sp.rules); o == nil {
+			return finish(StatusDropped, reason)
+		}
 	}
 	if sp.post != nil {
 		sp.post(o)

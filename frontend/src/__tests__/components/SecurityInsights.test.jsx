@@ -26,9 +26,14 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		getPatchPriority: vi.fn(),
 		getIncidentTimeline: vi.fn(),
 		askIncidentStory: vi.fn(),
+		askCatalogue: vi.fn(),
+		askRun: vi.fn(),
+		askInterpret: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
+	dashboardAPI: { getHostOptions: vi.fn().mockResolvedValue({ data: [] }) },
+	hostGroupsAPI: { list: vi.fn().mockResolvedValue({ data: [] }) },
 }));
 
 import { aiAPI, hostHealthAPI, securityAPI } from "../../utils/api";
@@ -142,7 +147,23 @@ describe("SecurityInsights", () => {
 			data: { items: [], counts: {}, hosts_without_listeners: 0 },
 		});
 		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
+		securityAPI.askCatalogue.mockResolvedValue({
+			data: { version: "1", ai_available: false, queries: [] },
+		});
 		mockAi();
+	});
+
+	it("renders ask box", async () => {
+		renderWith(<SecurityInsights />);
+		const box = await screen.findByText("Ask about your hosts' security");
+		const tiles = await screen.findByText("3 of 5");
+		expect(
+			screen.getByText("Plain-English questions are off. Pick a query below."),
+		).toBeInTheDocument();
+		expect(
+			box.compareDocumentPosition(tiles) & Node.DOCUMENT_POSITION_FOLLOWING,
+		).toBeTruthy();
+		expect(securityAPI.askRun).not.toHaveBeenCalled();
 	});
 
 	it("renders the fleet patch card above AI notes", async () => {

@@ -35,6 +35,13 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
+	securityAPI: {
+		askCatalogue: vi.fn().mockResolvedValue({
+			data: { version: "1", ai_available: false, queries: [] },
+		}),
+		askRun: vi.fn(),
+		askInterpret: vi.fn(),
+	},
 }));
 
 import { adminHostsAPI, aiAPI, hostHealthAPI } from "../../utils/api";
@@ -157,7 +164,7 @@ function overview(over = {}) {
 	};
 }
 
-function renderTab(canManage = true) {
+function renderTab(canManage = true, focusEventId = "") {
 	const queryClient = new QueryClient({
 		defaultOptions: {
 			queries: { retry: false },
@@ -167,7 +174,11 @@ function renderTab(canManage = true) {
 	return render(
 		<QueryClientProvider client={queryClient}>
 			<ToastProvider>
-				<SecurityTab hostId="host-1" canManage={canManage} />
+				<SecurityTab
+					hostId="host-1"
+					canManage={canManage}
+					focusEventId={focusEventId}
+				/>
 			</ToastProvider>
 		</QueryClientProvider>,
 	);
@@ -190,6 +201,14 @@ describe("SecurityTab", () => {
 		]) {
 			adminHostsAPI[fn].mockResolvedValue({ data: { success: true } });
 		}
+	});
+
+	it("a linked event is shown and marked even when resolved", async () => {
+		renderTab(true, "ev-old");
+		const text = await screen.findByText(/12 failed logins/);
+		const row = text.closest("li");
+		expect(row).toHaveAttribute("aria-current", "true");
+		expect(screen.getByLabelText("Show resolved")).not.toBeChecked();
 	});
 
 	it("shows posture, coverage, check reasons, factors and open events", async () => {

@@ -868,7 +868,7 @@ func TestUsageListsEveryFeature(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief, FeatureAcceptHint, FeaturePatchPriority,
-		FeatureConfigExplain, FeatureIncidentStory}
+		FeatureConfigExplain, FeatureIncidentStory, FeatureSecurityAsk}
 	if len(u) != len(want) {
 		t.Fatalf("%#v", u)
 	}
@@ -944,7 +944,7 @@ func TestOptInOnIncludesNewFeatures(t *testing.T) {
 
 func TestUsageOrderIncludesNewFeatures(t *testing.T) {
 	n := len(usageOrder)
-	if n < 2 || usageOrder[n-2] != FeatureConfigExplain || usageOrder[n-1] != FeatureIncidentStory {
+	if n < 3 || usageOrder[n-3] != FeatureConfigExplain || usageOrder[n-2] != FeatureIncidentStory || usageOrder[n-1] != FeatureSecurityAsk {
 		t.Errorf("%v", usageOrder)
 	}
 	for f := range Shares {

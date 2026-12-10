@@ -17,6 +17,37 @@ type Querier interface {
 	// skipped instead of failing every other host on the foreign key.
 	AddHostGroupMemberships(ctx context.Context, arg AddHostGroupMembershipsParams) error
 	AllowAutoPatchHost(ctx context.Context, arg AllowAutoPatchHostParams) (int64, error)
+	// As ListFleetAttackers, but scoped before GROUP BY so min_hosts counts only
+	// hosts in scope.
+	AskAttackers(ctx context.Context, arg AskAttackersParams) ([]AskAttackersRow, error)
+	// key_pattern is a LIKE pattern with \ escaping, or '' for any.
+	AskBaselineKeys(ctx context.Context, arg AskBaselineKeysParams) ([]AskBaselineKeysRow, error)
+	// No lines. path_pattern is a LIKE pattern with \ escaping, or '' for any.
+	AskConfigDiffMeta(ctx context.Context, arg AskConfigDiffMetaParams) ([]AskConfigDiffMetaRow, error)
+	// With lines, for the flag filter only. Lines never reach the client.
+	AskConfigDiffs(ctx context.Context, arg AskConfigDiffsParams) ([]AskConfigDiffsRow, error)
+	// Hosts in the selection, and how many sent a security report or a package
+	// report since the given time.
+	AskCoverage(ctx context.Context, arg AskCoverageParams) (AskCoverageRow, error)
+	// Only the whitelisted evidence fields user (stored hashed), path and scope.
+	AskEvents(ctx context.Context, arg AskEventsParams) ([]AskEventsRow, error)
+	// A group's member host ids; no row when the group does not exist.
+	AskGroupHosts(ctx context.Context, id string) ([]string, error)
+	AskGroupsExist(ctx context.Context, ids []string) ([]AskGroupsExistRow, error)
+	AskHostsExist(ctx context.Context, ids []string) ([]AskHostsExistRow, error)
+	AskHostsNotReporting(ctx context.Context, arg AskHostsNotReportingParams) ([]AskHostsNotReportingRow, error)
+	// host_names line up with host_ids; a deleted host shows its id.
+	AskIncidents(ctx context.Context, arg AskIncidentsParams) ([]AskIncidentsRow, error)
+	// Read-only inputs for the Ask catalogue (internal/security/askcat). Every
+	// query is scoped by all_hosts/host_ids and limited by row_limit (filtered
+	// in SQL, called with limit+1) or input_cap (filtered in Go).
+	AskListeners(ctx context.Context, arg AskListenersParams) ([]AskListenersRow, error)
+	// program_like is the program with LIKE characters escaped.
+	AskPeers(ctx context.Context, arg AskPeersParams) ([]AskPeersRow, error)
+	// listen_addrs are the addresses of listeners whose program package or
+	// linked libraries include the package.
+	AskPendingPackage(ctx context.Context, arg AskPendingPackageParams) ([]AskPendingPackageRow, error)
+	AskPendingSecurityCounts(ctx context.Context, arg AskPendingSecurityCountsParams) ([]AskPendingSecurityCountsRow, error)
 	// Bulk insert N host_packages rows in a single statement. Replaces the legacy
 	// InsertHostPackage and InsertHostPackageWithWUA per-row inserts — one path
 	// now covers Linux/FreeBSD (all wua_* columns NULL) and Windows (wua_* set).
@@ -643,6 +674,8 @@ type Querier interface {
 	ListHostBaselineKeysWithPrefix(ctx context.Context, arg ListHostBaselineKeysWithPrefixParams) ([]string, error)
 	ListHostContainerPorts(ctx context.Context, hostID string) ([][]byte, error)
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
+	// Every host group name, so the Ask question can replace them.
+	ListHostGroupsForAliasing(ctx context.Context) ([]ListHostGroupsForAliasingRow, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
 	ListHostIDsWithPendingAutoPatchRuns(ctx context.Context) ([]string, error)
 	// When each active host last sent or confirmed its package list: a full

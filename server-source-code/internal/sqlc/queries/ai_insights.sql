@@ -16,6 +16,7 @@ UPDATE settings SET
     ai_patch_priority_enabled = sqlc.arg(ai_patch_priority_enabled),
     ai_config_explain_enabled = sqlc.arg(ai_config_explain_enabled),
     ai_incident_story_enabled = sqlc.arg(ai_incident_story_enabled),
+    ai_security_ask_enabled = sqlc.arg(ai_security_ask_enabled),
     ai_daily_token_budget = sqlc.arg(ai_daily_token_budget),
     updated_at = NOW()
 WHERE id = sqlc.arg(id);
@@ -115,3 +116,7 @@ ORDER BY s.host_id;
 -- name: ListHostNamesForAliasing :many
 -- Every host name and friendly name, so AI prompts can replace them.
 SELECT id, friendly_name, hostname FROM hosts;
+
+-- name: ListHostGroupsForAliasing :many
+-- Every host group name, so the Ask question can replace them.
+SELECT id, name FROM host_groups;

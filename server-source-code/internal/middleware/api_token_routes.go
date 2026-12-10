@@ -99,6 +99,10 @@ var apiTokenRoutes = routeSet(
 	"GET /security/ai-overview",
 	"GET /security/ai-reviews",
 	"POST /security/ai-reviews/{id}/dismiss",
+	// Ask a security question: the catalogue and running a saved query are
+	// facts. interpret sends the question to the AI provider; tokens get facts only.
+	"GET /security/ask/catalogue",
+	"POST /security/ask/run",
 	"GET /reports/host-health",
 	"POST /mobile/devices",
 	"GET /mobile/devices",

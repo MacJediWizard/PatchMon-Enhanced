@@ -90,6 +90,7 @@ func dbSettingToModel(s db.Setting) models.Settings {
 		AiPatchPriorityEnabled:          s.AiPatchPriorityEnabled,
 		AiConfigExplainEnabled:          s.AiConfigExplainEnabled,
 		AiIncidentStoryEnabled:          s.AiIncidentStoryEnabled,
+		AiSecurityAskEnabled:            s.AiSecurityAskEnabled,
 		SecurityConfigDiffsEnabled:      s.SecurityConfigDiffsEnabled,
 		AiDailyTokenBudget:              int(s.AiDailyTokenBudget),
 		AlertsEnabled:                   s.AlertsEnabled,

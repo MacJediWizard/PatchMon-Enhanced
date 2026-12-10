@@ -163,6 +163,22 @@ func (d *DB) BeginLong(ctx context.Context) (pgx.Tx, error) {
 	return tx, nil
 }
 
+// BeginReadOnly starts a read-only transaction with a statement timeout of
+// timeoutMs. Unlike BeginLong there is no fallback: if the timeout cannot be
+// set, the transaction is rolled back and the error returned.
+func (d *DB) BeginReadOnly(ctx context.Context, timeoutMs int) (pgx.Tx, error) {
+	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	// SET LOCAL takes no placeholders; timeoutMs is an int from the caller.
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.Itoa(timeoutMs)); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
+}
+
 // Raw executes a raw query using the pgx pool (for information_schema, etc).
 func (d *DB) Raw(ctx context.Context, query string, args ...interface{}) (pgx.Rows, error) {
 	return d.pool.Query(ctx, query, args...)

@@ -7,6 +7,7 @@ import { AiWarning, SecurityAiCard } from "./AiInsights";
 import { HostHealthCard } from "./HostHealthCard";
 import { IncidentTimeline } from "./IncidentTimeline";
 import { FleetPatchPriorityCard } from "./PatchPriorityCard";
+import SecurityAsk from "./SecurityAsk";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	describeEvent,
@@ -445,6 +446,7 @@ export default function SecurityInsights({ canManage = false }) {
 
 	return (
 		<div className="space-y-6">
+			<SecurityAsk />
 			<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
 				<Tile
 					label="Hosts watched"

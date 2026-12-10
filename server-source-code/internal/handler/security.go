@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/auditrules"
+	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/util"
 	"github.com/go-chi/chi/v5"
@@ -26,6 +27,9 @@ type SecurityHandler struct {
 	// AI runs for the event context and patch priority reads; see WithAIRuns.
 	aiRuns   *store.AIInsightsStore
 	settings *store.SettingsStore
+
+	// rdb limits Ask runs per caller; see WithRedis.
+	rdb *hostctx.RedisResolver
 }
 
 // NewSecurityHandler creates a SecurityHandler. reports is optional; when set,

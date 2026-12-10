@@ -50,3 +50,20 @@ func TestApiTokenStillRefusesSensitiveRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestAPITokenAllowsAskCatalogueAndRun(t *testing.T) {
+	for _, r := range [][2]string{{"GET", "/security/ask/catalogue"}, {"POST", "/security/ask/run"}} {
+		if !ApiTokenRouteAllowed(r[0], r[1]) {
+			t.Errorf("%s %s is not allowed for API tokens", r[0], r[1])
+		}
+	}
+}
+
+func TestAPITokenBlocksAskInterpret(t *testing.T) {
+	if ApiTokenRouteAllowed("POST", "/security/ask/interpret") {
+		t.Fatal("interpret is allowed for API tokens")
+	}
+	if ApiTokenRouteAllowed("GET", "/security/ask/run") {
+		t.Fatal("GET run is allowed for API tokens")
+	}
+}

@@ -123,6 +123,20 @@ var anthropicMinMaxTokens = map[string]int{
 	"claude-opus-5-5": 16000,
 }
 
+// EffectiveMaxTokens is the max_tokens a call with maxTokens actually sends:
+// the Anthropic provider raises it to the model's minimum (callAnthropic),
+// so a budget reservation must use the raised value.
+func EffectiveMaxTokens(s *models.Settings, maxTokens int) int {
+	if s == nil || s.AiProvider != "anthropic" {
+		return maxTokens
+	}
+	model := ResolveModel("anthropic", deref(s.AiModel))
+	if model == "" {
+		model = providers["anthropic"].defaultModel
+	}
+	return max(maxTokens, anthropicMinMaxTokens[model])
+}
+
 var reasoningEffort = map[string]map[string]string{
 	"openrouter": {
 		"google/gemini-3.8-flash": "low",
