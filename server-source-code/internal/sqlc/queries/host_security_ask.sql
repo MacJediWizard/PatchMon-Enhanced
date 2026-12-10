@@ -162,12 +162,29 @@ LIMIT sqlc.arg(row_limit)::INT;
 
 -- name: AskCoverage :one
 -- Hosts in the selection, and how many sent a security report or a package
--- report since the given time.
+-- report since the given time. check_checked narrows security_checked to
+-- hosts whose newest report has the named check working ("ok"). For
+-- listeners it also needs a stored listening set: an accepted hash (a clean
+-- report, which covers a host with no listeners) or stored rows (a host
+-- with unaccepted listeners keeps sending them in full). Right after
+-- migration 78 a host has neither until it resends. An empty check equals
+-- security_checked.
 SELECT count(*)::INT AS hosts,
        (count(*) FILTER (WHERE h.security_enabled AND s.last_report_at >= sqlc.arg(since)::TIMESTAMP))::INT AS security_checked,
+       (count(*) FILTER (WHERE h.security_enabled AND s.last_report_at >= sqlc.arg(since)::TIMESTAMP
+            AND (sqlc.arg(check_name)::TEXT = ''
+                 OR (r.collector_status ->> sqlc.arg(check_name)::TEXT = 'ok'
+                     AND (sqlc.arg(check_name)::TEXT <> 'listeners' OR s.accepted_hashes ? 'listeners'
+                          OR EXISTS (SELECT 1 FROM host_security_listeners l WHERE l.host_id = h.id))))))::INT AS check_checked,
        (count(*) FILTER (WHERE h.last_update >= sqlc.arg(since)::TIMESTAMP))::INT AS packages_checked
 FROM hosts h
 LEFT JOIN host_security_state s ON s.host_id = h.id
+LEFT JOIN LATERAL (
+    SELECT collector_status FROM host_security_reports
+    WHERE host_id = h.id
+    ORDER BY collected_at DESC
+    LIMIT 1
+) r ON TRUE
 WHERE (sqlc.arg(all_hosts)::BOOLEAN OR h.id = ANY(sqlc.arg(host_ids)::TEXT[]));
 
 -- name: AskGroupHosts :one

@@ -378,6 +378,70 @@ func TestAskCoverageCounts(t *testing.T) {
 	}
 }
 
+// TestAskCoverageByCheck: a query that reads one check counts only hosts
+// whose newest report has that check working. Listener queries also need a
+// stored listening set (empty right after migration 78 until the host resends).
+func TestAskCoverageByCheck(t *testing.T) {
+	d := pgtest.Open(t)
+	s := NewSecurityStore(d)
+	report := func(host, status string, age string) {
+		t.Helper()
+		run(t, d, `INSERT INTO host_security_reports (id, host_id, collected_at, schema_version, posture, collector_status)
+			VALUES ($1, $2, now() - $3::interval, 1, 'HEALTHY', $4::jsonb)`, uuid.NewString(), host, age, status)
+	}
+	ok, withHash := askHost(t, d, "cov-ok"), askHost(t, d, "cov-nohash")
+	failing, turnedOff, none := askHost(t, d, "cov-err"), askHost(t, d, "cov-off"), askHost(t, d, "cov-none")
+	report(ok, `{"listeners":"ok","connections":"ok"}`, "1 minute")
+	run(t, d, `UPDATE host_security_state SET accepted_hashes = '{"listeners":"h"}' WHERE host_id = $1`, ok)
+	report(withHash, `{"listeners":"ok","connections":"ok"}`, "1 minute") // no stored listening set yet
+	// Unaccepted listeners: no hash, but the full set is stored.
+	unclean := askHost(t, d, "cov-unclean")
+	report(unclean, `{"listeners":"ok"}`, "1 minute")
+	run(t, d, `INSERT INTO host_security_listeners (host_id, proto, addr, port, proc, pkg, updated_at)
+		VALUES ($1, 'tcp', '0.0.0.0', 9999, 'promtail', '', now())`, unclean)
+	report(failing, `{"listeners":"error","connections":"unavailable"}`, "1 minute")
+	run(t, d, `UPDATE host_security_state SET accepted_hashes = '{"listeners":"h"}' WHERE host_id = $1`, failing)
+	report(turnedOff, `{"listeners":"ok","connections":"ok"}`, "1 hour") // older report had it on
+	report(turnedOff, `{"auth":"ok"}`, "1 minute")
+	run(t, d, `UPDATE host_security_state SET accepted_hashes = '{"listeners":"h"}' WHERE host_id = $1`, turnedOff)
+	all := sc(ok, withHash, failing, turnedOff, none, unclean)
+
+	cases := []struct {
+		id      string
+		params  askcat.Params
+		checked int
+		check   string
+	}{
+		{"listeners_on_port", askcat.Params{"port": 22}, 2, askcat.CheckListeners},
+		{"peers_to_port", askcat.Params{"port": 443}, 2, askcat.CheckConnections},
+		{"events_open", askcat.Params{}, 6, ""},
+	}
+	for _, c := range cases {
+		res := ask(t, s, c.id, c.params, all)
+		if res.HostsInScope != 6 || res.HostsChecked != c.checked || res.HostsWithoutData != 6-c.checked || res.Check != c.check {
+			t.Errorf("%s: checked %d of %d, without %d, check %q", c.id, res.HostsChecked, res.HostsInScope, res.HostsWithoutData, res.Check)
+		}
+	}
+}
+
+// TestAskChecksAreCollectors keeps askcat's check names in step with the
+// collectors a host can report.
+func TestAskChecksAreCollectors(t *testing.T) {
+	n := 0
+	for _, q := range askcat.UIQueries() {
+		if q.Check == "" {
+			continue
+		}
+		n++
+		if !slices.Contains(SecurityCollectors, q.Check) {
+			t.Errorf("%s: check %q is not a collector", q.ID, q.Check)
+		}
+	}
+	if n == 0 {
+		t.Fatal("no query names a check")
+	}
+}
+
 func TestAskSSHKeyForms(t *testing.T) {
 	d := pgtest.Open(t)
 	s := NewSecurityStore(d)

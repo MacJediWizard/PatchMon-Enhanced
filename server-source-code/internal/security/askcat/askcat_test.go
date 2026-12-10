@@ -35,9 +35,9 @@ func hash(b []byte) string {
 // Recorded catalogue hashes. A change to any query, param, enum, column or
 // note changes these: bump Version, then record the new hashes.
 const (
-	pinnedVersion  = "2"
+	pinnedVersion  = "3"
 	pinnedDescribe = "fd39cbffcf9342fe56ea444d4167fa0491ac677f9efa7de9b193e4673eb16afa"
-	pinnedUI       = "b00589537c285523fae5a600a17555eb12d287034f893b6883b7d0fa8ffac7c0"
+	pinnedUI       = "30926ef49ded669c3622670e1d0012f21aeb9471a67cec4f0c7f82dfb19f4bec"
 )
 
 func TestCatalogueVersionPinned(t *testing.T) {
