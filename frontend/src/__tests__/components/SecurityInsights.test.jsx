@@ -249,6 +249,50 @@ describe("SecurityInsights", () => {
 		);
 	});
 
+	it("explains SSH key and privileged program incidents", async () => {
+		const inc = (id, kind, indicator) => ({
+			id,
+			kind,
+			indicator,
+			host_ids: ["h-high", "h-stale"],
+			host_names: ["web-1", "db-1"],
+			event_count: 2,
+			first_seen: now,
+			last_seen: now,
+			status: "open",
+			resolved_at: null,
+		});
+		securityAPI.getSummary.mockResolvedValue({
+			data: summary({
+				incidents: [
+					inc("inc-ssh", "ssh_key", "SHA256:abcdef"),
+					inc("inc-suid", "setuid", "/usr/bin/su@0123abcd"),
+				],
+			}),
+		});
+		renderWith(<SecurityInsights />);
+		expect(
+			await screen.findByText("The same SSH key was added on 2 hosts"),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(
+				"Key fingerprint SHA256:abcdef. Fine if you rolled it out yourself; otherwise someone may be spreading access.",
+			),
+		).toBeInTheDocument();
+		// The path, not the internal path@hash key.
+		expect(
+			screen.getByText("/usr/bin/su changed the same way on 2 hosts"),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(
+				"A program that runs with elevated rights changed to identical content outside a package update.",
+			),
+		).toBeInTheDocument();
+		const [sshBadge, suidBadge] = screen.getAllByText("Open");
+		expect(sshBadge.className).toMatch(/bg-warning-50/);
+		expect(suidBadge.className).toMatch(/bg-red-50/);
+	});
+
 	it("says when nothing is shared across hosts", async () => {
 		renderWith(<SecurityInsights />);
 		expect(

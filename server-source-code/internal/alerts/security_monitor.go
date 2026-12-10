@@ -121,6 +121,37 @@ var securityChecks = []securityCheck{
 			return fmt.Sprintf("New outbound connection from %s", host),
 				fmt.Sprintf("%s on %s connected to %s port %s, a port it has not used before.", connectionProgram(ev), host, ev.str("ip"), ev.num("port"))
 		}),
+	eventCheckWithSeverity("ssh_key_change", "warning", "New SSH key", "The key was removed or accepted", sshKeyText),
+	eventCheck("unit_change", "warning", "systemd unit changed", "The unit is back to a known version",
+		func(host string, ev evidence) (string, string) {
+			title := fmt.Sprintf("systemd unit changed on %s", host)
+			if link := ev.opt("link"); link != "" {
+				return title, fmt.Sprintf("%s on %s now points to %s (enabled or masked outside a package update).", ev.str("path"), host, link)
+			}
+			return title, fmt.Sprintf("%s changed on %s outside a package update.", ev.str("path"), host)
+		}),
+	eventCheck("new_kernel_module", "warning", "New kernel module", "The module was unloaded or accepted",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("New kernel module on %s", host),
+				fmt.Sprintf("%s (%s: out-of-tree/unsigned) was loaded on %s; this host has not loaded it before.", ev.str("module"), ev.str("taint"), host)
+		}),
+	eventCheck("kernel_taint", "warning", "Hidden kernel module", "The host rebooted or the taint was accepted",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Kernel taint with no visible module on %s", host),
+				fmt.Sprintf("The kernel on %s is tainted (%s) but no loaded module accounts for it; a module may be hiding itself.", host, ev.str("flags"))
+		}),
+	eventCheckWithSeverity("setuid_change", "critical", "Setuid program added or changed", "The file is back to a known version",
+		func(host string, ev evidence) (string, string) {
+			title := fmt.Sprintf("Privileged program changed on %s", host)
+			if isNew, _ := ev["new"].(bool); isNew {
+				mode := ev.str("mode")
+				if caps := ev.opt("caps"); caps != "" {
+					mode += ", capabilities " + caps
+				}
+				return title, fmt.Sprintf("%s on %s is a new program that runs with elevated rights (mode %s).", ev.str("path"), host, mode)
+			}
+			return title, fmt.Sprintf("%s on %s changed outside a package update and runs with elevated rights.", ev.str("path"), host)
+		}),
 	{
 		alertType: "security_risk_high", resolvedType: "security_risk_high_resolved",
 		label: "High security risk", defaultSeverity: "warning",
@@ -228,6 +259,41 @@ func eventAlertSeverity(sev string) string {
 		return "informational"
 	}
 	return ""
+}
+
+// sshKeyText describes an ssh_key_change event: a CA, a symlink, a file too
+// large to read, or new login entries for one user.
+func sshKeyText(host string, ev evidence) (string, string) {
+	title := fmt.Sprintf("New SSH key on %s", host)
+	path := ev.str("path")
+	var shown []string
+	keys, _ := ev["keys"].([]interface{})
+	for _, k := range keys {
+		if m, ok := k.(map[string]interface{}); ok {
+			t, _ := m["type"].(string)
+			fp, _ := m["fp"].(string)
+			shown = append(shown, strings.TrimSpace(t+" "+fp))
+		}
+	}
+	switch {
+	case ev.str("scope") == "ca":
+		return title, fmt.Sprintf("A new trusted SSH certificate authority (%s) was added on %s; any certificate it signs can log in.", strings.Join(shown, ", "), host)
+	case ev.opt("link_target") != "":
+		return title, fmt.Sprintf("%s on %s is a symlink to %s; sshd will read whatever it points to.", path, host, ev.str("link_target"))
+	case ev["big"] == true:
+		return title, fmt.Sprintf("%s on %s is too large to check.", path, host)
+	}
+	accept, _ := ev["accept"].([]interface{})
+	n := len(accept)
+	entries := "entries"
+	if n == 1 {
+		entries = "entry"
+	}
+	what := strings.Join(shown, ", ")
+	if what == "" {
+		what = "unreadable lines or principals"
+	}
+	return title, fmt.Sprintf("%d new login %s for %s in %s on %s: %s.", n, entries, ev.str("user"), path, host, what)
 }
 
 // suspiciousProcessPatterns names each process_tree pattern in plain words.
@@ -426,6 +492,13 @@ func incidentText(kind, indicator, hosts string, n int) (string, string) {
 	case store.IncidentListener:
 		return fmt.Sprintf("The same new listening port on %d hosts", n),
 			fmt.Sprintf("%s started listening on %s, which these hosts had not done before.", indicator, hosts)
+	case store.IncidentSSHKey:
+		return fmt.Sprintf("The same new SSH key on %d hosts", n),
+			fmt.Sprintf("The same SSH login key (%s) was added on %s. A planned key rollout looks like this; an unexpected one can mean an attacker is keeping access.", indicator, hosts)
+	case store.IncidentSetuid:
+		path, sha, _ := strings.Cut(indicator, "@")
+		return fmt.Sprintf("The same privileged program on %d hosts", n),
+			fmt.Sprintf("%s changed to the same content (sha256 %s) on %s and runs with elevated rights.", path, sha, hosts)
 	}
 	return fmt.Sprintf("Same problem on %d hosts", n), fmt.Sprintf("%s (%s) on %s.", indicator, kind, hosts)
 }
@@ -866,6 +939,12 @@ func (ev evidence) str(k string) string {
 		return s
 	}
 	return "?"
+}
+
+// opt is str for optional fields: empty, not "?", when missing.
+func (ev evidence) opt(k string) string {
+	s, _ := ev[k].(string)
+	return s
 }
 
 func (ev evidence) num(k string) string {

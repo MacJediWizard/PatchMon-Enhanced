@@ -102,6 +102,13 @@ ON CONFLICT (host_id, kind, key) DO UPDATE SET last_seen = CURRENT_TIMESTAMP;
 UPDATE host_security_baseline_keys SET last_seen = CURRENT_TIMESTAMP
 WHERE host_id = $1 AND kind = $2 AND key = $3;
 
+-- name: RefreshHostSecurityBaselineKeysByKind :execrows
+-- Keeps a check's learned keys alive while it reports "unchanged" (hash
+-- only): the accepted hash means every key is still there. Only rows not
+-- refreshed since $3 are written.
+UPDATE host_security_baseline_keys SET last_seen = CURRENT_TIMESTAMP
+WHERE host_id = $1 AND kind = $2 AND last_seen < $3;
+
 -- name: SetHostSecurityBaselineKeySource :exec
 INSERT INTO host_security_baseline_keys (host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id)
 VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $5)
@@ -248,6 +255,11 @@ DELETE FROM host_security_hourly WHERE hour < $1;
 
 -- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
 DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1;
+
+-- name: DeleteStaleHostSecurityFDBaselines :execrows
+-- Per-program open-file baselines of programs no report has shown lately,
+-- so retired or attacker-chosen names free their slot.
+DELETE FROM host_security_baselines WHERE metric LIKE 'fd:%' AND updated_at < $1;
 
 -- name: LockHostForSecurityIngest :one
 -- Serialises reports from one host so baselines are updated one at a time.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,6 +17,24 @@ type fakePkgDB struct {
 	changed     map[string]time.Time
 	ownerCalls  int
 	changeCalls int
+	batchCalls  int
+	batchPaths  []string
+	block       bool // Owners waits for the deadline, like a hung dpkg-query
+}
+
+// Owners implements batchOwner.
+func (f *fakePkgDB) Owners(ctx context.Context, paths []string) (map[string]string, error) {
+	f.batchCalls++
+	f.batchPaths = append(f.batchPaths, paths...)
+	if f.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	m := make(map[string]string, len(paths))
+	for _, p := range paths {
+		m[p] = f.owners[p]
+	}
+	return m, nil
 }
 
 func (f *fakePkgDB) Owner(_ context.Context, p string) string {
@@ -204,8 +223,33 @@ func TestProcHostProcesses(t *testing.T) {
 	if ps.Total != 3 || ps.Zombies != 1 {
 		t.Errorf("total %d zombies %d", ps.Total, ps.Zombies)
 	}
-	if len(ps.HighFD) != 1 || ps.HighFD[0] != (HighFD{"mysqld", 150}) {
+	if len(ps.HighFD) != 1 || ps.HighFD[0] != (HighFD{Name: "mysqld", FDs: 150, Exe: "/usr/sbin/mysqld (deleted)"}) {
 		t.Errorf("high_fd %+v", ps.HighFD)
+	}
+}
+
+func TestHighFDExeAliasedAndDeletedMarker(t *testing.T) {
+	root := fixtureRoot(t)
+	write(t, root, "/proc/400/comm", "nginx\n", 0o444)
+	write(t, root, "/proc/400/stat", "400 (nginx) S 1 400 400", 0o444)
+	link(t, root, "/proc/400/exe", "/home/alice/bin/srv")
+	for i := range highFDFloor {
+		link(t, root, "/proc/400/fd/"+strconv.Itoa(i), "/dev/null")
+	}
+	salt := []byte("salt")
+	res := newProcHost(root, nil, nil, "").Collect(context.Background(), Processes, Env{Salt: salt})
+	got := map[string]string{}
+	for _, h := range res.Data.(*ProcessStats).HighFD {
+		got[h.Name] = h.Exe
+	}
+	if want := "/home/" + HashUser(salt, "alice") + "/bin/srv"; got["nginx"] != want {
+		t.Errorf("nginx exe %q, want %q", got["nginx"], want)
+	}
+	if strings.Contains(got["nginx"], "alice") {
+		t.Error("home folder name leaked")
+	}
+	if got["mysqld"] != "/usr/sbin/mysqld (deleted)" {
+		t.Errorf("mysqld exe %q, want the deleted marker kept", got["mysqld"])
 	}
 }
 

@@ -62,7 +62,7 @@ const (
 var SecurityCollectors = []string{
 	CollectorAuth, CollectorPrivesc, CollectorFileAccess, CollectorTmpExec,
 	CollectorListeners, CollectorConfigs, CollectorProcesses, CollectorProcessTree,
-	CollectorConnections,
+	CollectorConnections, CollectorSSHKeys, CollectorSystemdUnits, CollectorKernelModules, CollectorSetuid,
 }
 
 // RecommendedSecurityCollectors are the collectors that need nothing extra on
@@ -71,7 +71,7 @@ var SecurityCollectors = []string{
 // host without auditd into a coverage gap.
 var RecommendedSecurityCollectors = []string{
 	CollectorAuth, CollectorListeners, CollectorConfigs, CollectorProcesses, CollectorProcessTree,
-	CollectorConnections,
+	CollectorConnections, CollectorSSHKeys, CollectorSystemdUnits, CollectorKernelModules, CollectorSetuid,
 }
 
 // securityLateCollectors are checks added after the first agents shipped. An
@@ -79,8 +79,12 @@ var RecommendedSecurityCollectors = []string{
 // of these means the agent is too old, not that the check broke: it shows as
 // unsupported with this reason and adds no coverage gap.
 var securityLateCollectors = map[string]string{
-	CollectorProcessTree: "update the PatchMon agent to use this check",
-	CollectorConnections: "update the PatchMon agent to use this check",
+	CollectorProcessTree:   "update the PatchMon agent to use this check",
+	CollectorConnections:   "update the PatchMon agent to use this check",
+	CollectorSSHKeys:       "update the PatchMon agent to use this check",
+	CollectorSystemdUnits:  "update the PatchMon agent to use this check",
+	CollectorKernelModules: "update the PatchMon agent to use this check",
+	CollectorSetuid:        "update the PatchMon agent to use this check",
 }
 
 // ErrSecurityDisabled means the host has security monitoring turned off.
@@ -165,16 +169,22 @@ type secConfig struct {
 }
 
 type secProcessData struct {
-	Total   int `json:"total"`
-	Zombies int `json:"zombies"`
-	HighFD  []struct {
-		Name string `json:"name"`
-		FDs  int    `json:"fds"`
-	} `json:"high_fd"`
+	Total   int         `json:"total"`
+	Zombies int         `json:"zombies"`
+	HighFD  []secHighFD `json:"high_fd"`
 	// Sent by newer agents; an older agent's report leaves them zero.
 	Stuck       int              `json:"stuck"`
 	LongRunning int              `json:"long_running"`
 	HighMem     []secHighMemProc `json:"high_mem"`
+}
+
+// secHighFD is a process with many open files. Exe is /proc/<pid>/exe with
+// home folders aliased, and the kernel's " (deleted)" suffix kept; older
+// agents and FreeBSD leave it empty.
+type secHighFD struct {
+	Name string `json:"name"`
+	FDs  int    `json:"fds"`
+	Exe  string `json:"exe"`
 }
 
 // secHighMemProc is a process using 1 GiB or more of RAM. Exe has home
@@ -535,6 +545,51 @@ func validateProcessTree(p *secProcessTreeData) error {
 }
 
 // isHashedUser matches the agent's HashUser output: "user_" + 8 hex.
+// keyRefreshEvery bounds how often an unchanged check rewrites its keys
+// last_seen.
+const keyRefreshEvery = 24 * time.Hour
+
+// refreshCollectorKeys marks every baseline key of the kinds a check
+// feeds as seen now.
+func refreshCollectorKeys(ctx context.Context, q *db.Queries, hostID, collector string, now time.Time) error {
+	for _, kind := range slices.Sorted(maps.Keys(securityKeyCollector)) {
+		if securityKeyCollector[kind] != collector {
+			continue
+		}
+		if _, err := q.RefreshHostSecurityBaselineKeysByKind(ctx, db.RefreshHostSecurityBaselineKeysByKindParams{
+			HostID: hostID, Kind: kind, LastSeen: pgtime.From(now.Add(-keyRefreshEvery))}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sshSetComplete says whether an ssh_keys report holds every key file in
+// full: not truncated and with no file that could not be read. Only such a
+// set can replace the keys learned under the old salt.
+func sshSetComplete(data json.RawMessage) bool {
+	if len(data) == 0 || string(data) == "null" {
+		return false
+	}
+	var d secSSHKeysData
+	if err := json.Unmarshal(data, &d); err != nil || d.Truncated {
+		return false
+	}
+	return !slices.ContainsFunc(d.Files, func(f secSSHKeyFile) bool { return f.Unreadable || f.Truncated })
+}
+
+// sshRelearnMetric marks a salt rotation whose SSH key relearn still waits
+// for a report with the full key set (n 1 = waiting, 0 = done).
+const sshRelearnMetric = "ssh_relearn_pending"
+
+func setSSHRelearnPending(ctx context.Context, q *db.Queries, hostID string, on bool) error {
+	n := int32(0)
+	if on {
+		n = 1
+	}
+	return q.UpsertHostSecurityBaseline(ctx, db.UpsertHostSecurityBaselineParams{HostID: hostID, Metric: sshRelearnMetric, N: n})
+}
+
 func isHashedUser(v string) bool {
 	if len(v) != 13 || !strings.HasPrefix(v, "user_") {
 		return false
@@ -867,20 +922,25 @@ type secEvent struct {
 
 // securityEventSources maps each collector to the event types it opens.
 var securityEventSources = map[string][]string{
-	CollectorAuth:        {"brute_force", "new_auth_source"},
-	CollectorListeners:   {"new_listener"},
-	CollectorConfigs:     {"config_drift", "password_change", "config_world_writable"},
-	CollectorPrivesc:     {"privesc_anomaly"},
-	CollectorTmpExec:     {"tmp_exec"},
-	CollectorProcessTree: {"suspicious_process"},
-	CollectorConnections: {"attacker_contact", "new_outbound"},
+	CollectorAuth:          {"brute_force", "new_auth_source"},
+	CollectorListeners:     {"new_listener"},
+	CollectorConfigs:       {"config_drift", "password_change", "config_world_writable"},
+	CollectorPrivesc:       {"privesc_anomaly"},
+	CollectorTmpExec:       {"tmp_exec"},
+	CollectorProcessTree:   {"suspicious_process"},
+	CollectorConnections:   {"attacker_contact", "new_outbound"},
+	CollectorSSHKeys:       {"ssh_key_change", "persistence_note"},
+	CollectorSystemdUnits:  {"unit_change", "persistence_note"},
+	CollectorKernelModules: {"new_kernel_module", "kernel_taint", "persistence_note"},
+	CollectorSetuid:        {"setuid_change", "persistence_note"},
 }
 
 // securityOneShotEvents record something that happened once, such as a
 // program run from /tmp. They stay open for a day after the last repeat so
 // the alert is seen; every other event is a condition that closes once
 // reports stop repeating it for securityQuietIntervals report intervals.
-var securityOneShotEvents = map[string]bool{"tmp_exec": true, "password_change": true, "salt_rotated": true, "suspicious_process": true}
+var securityOneShotEvents = map[string]bool{"tmp_exec": true, "password_change": true, "salt_rotated": true, "suspicious_process": true,
+	"persistence_note": true}
 
 const (
 	securityQuietIntervals = 3
@@ -931,7 +991,7 @@ func resolveQuietEvents(ctx context.Context, q *db.Queries, hostID string, enabl
 	return nil
 }
 
-// thresholds returns the brute-force and open-file limits an admin set in the
+// thresholds returns the brute-force limit and the open-file floor an admin set in the
 // alert settings, or the defaults.
 func (s *SecurityStore) thresholds(ctx context.Context, q *db.Queries) (bruteForceHits, fdThreshold int, err error) {
 	bruteForceHits, fdThreshold = security.DefaultBruteForceHits, s.FDThreshold
@@ -1017,19 +1077,30 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		return nil, err
 	}
 	stats := map[string]security.Stats{}
+	seenAt := map[string]time.Time{} // metric -> last update, before this report
 	for _, b := range baseRows {
 		stats[b.Metric] = security.Stats{N: int(b.N), Mean: b.Mean, M2: b.M2, EWMAMean: b.EwmaMean, EWMAVar: b.EwmaVar}
+		seenAt[b.Metric] = b.UpdatedAt.Time
 	}
 	keyRows, err := q.ListHostSecurityBaselineKeys(ctx, hostID)
 	if err != nil {
 		return nil, err
 	}
 	known := map[string]map[string]bool{}
+	keySource := map[string]map[string]string{}         // kind -> key -> source
+	lastSeenByPath := map[string]map[string]time.Time{} // kind -> path -> newest last_seen
 	for _, k := range keyRows {
 		if known[k.Kind] == nil {
 			known[k.Kind] = map[string]bool{}
+			keySource[k.Kind] = map[string]string{}
+			lastSeenByPath[k.Kind] = map[string]time.Time{}
 		}
 		known[k.Kind][k.Key] = true
+		keySource[k.Kind][k.Key] = k.Source
+		path, _ := splitPathKey(k.Key)
+		if t := k.LastSeen.Time; t.After(lastSeenByPath[k.Kind][path]) {
+			lastSeenByPath[k.Kind][path] = t
+		}
 	}
 	accepted := map[string]string{}
 	_ = json.Unmarshal(state.AcceptedHashes, &accepted)
@@ -1091,13 +1162,46 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	// that were hashed with the old salt.
 	saltMatches := rep.SaltID == salt.SaltID
 	expectedSalt := state.ExpectedSaltID
+	var relearnSSH map[string]bool // fingerprints known before a salt rotation
 	if saltMatches {
-		if expectedSalt != nil && *expectedSalt != salt.SaltID {
+		rotated := expectedSalt != nil && *expectedSalt != salt.SaltID
+		if rotated {
 			if err := q.DeleteHostSecurityBaselineKeysByKind(ctx, db.DeleteHostSecurityBaselineKeysByKindParams{HostID: hostID, Kind: "user"}); err != nil {
 				return nil, err
 			}
 			events = append(events, secEvent{"salt_rotated", "info", "salt:" + hostID + ":" + salt.SaltID,
 				map[string]any{"old_salt_id": *expectedSalt, "salt_id": salt.SaltID}})
+		}
+		// SSH keys carry hashed users and options: after a rotation they are
+		// relearned by fingerprint, so only keys that are new alert. That
+		// needs the full set, so until a report carries it the old keys stay
+		// and the relearn waits.
+		pending := stats[sshRelearnMetric].N > 0
+		if rotated || pending {
+			c, ok := rep.Collectors[CollectorSSHKeys]
+			hasSet := enabled[CollectorSSHKeys] && ok && c.Status == security.CollectorOK && sshSetComplete(c.Data)
+			switch {
+			case hasSet:
+				relearnSSH = map[string]bool{}
+				for k := range known["ssh_key"] {
+					if fp := sshKeyFP(k); fp != "" {
+						relearnSSH[fp] = true
+					}
+				}
+				if err := q.DeleteHostSecurityBaselineKeysByKind(ctx, db.DeleteHostSecurityBaselineKeysByKindParams{HostID: hostID, Kind: "ssh_key"}); err != nil {
+					return nil, err
+				}
+				known["ssh_key"], keySource["ssh_key"] = nil, nil
+				if pending {
+					if err := setSSHRelearnPending(ctx, q, hostID, false); err != nil {
+						return nil, err
+					}
+				}
+			case !pending:
+				if err := setSSHRelearnPending(ctx, q, hostID, true); err != nil {
+					return nil, err
+				}
+			}
 		}
 		expectedSalt = &salt.SaltID
 	}
@@ -1107,6 +1211,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	// The previous detail stays when a check reports "unchanged" (no data).
 	var detail SecurityLatestDetail
 	_ = unmarshalIfSet(state.LatestDetail, &detail)
+	// baselineOnly samples are learned like metrics but kept out of the
+	// report's Metrics: "seen:<check>" counters and per-program fd counts.
+	baselineOnly := map[string]float64{}
+	var prune [][2]string // superseded (kind, key) to delete
+	win := pkgWindow{lastSeenByPath: lastSeenByPath, seenAt: seenAt, collectedAt: rep.CollectedAt, slack: 2 * interval}
 	for name := range enabled {
 		c, ok := rep.Collectors[name]
 		if reason, late := securityLateCollectors[name]; !ok && late {
@@ -1128,6 +1237,13 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			continue
 		}
 		coverageOK++
+		if name == CollectorSSHKeys && !saltMatches {
+			// Users and options are hashed with a salt the server no longer
+			// expects: every entry would look new. The agent resends once it
+			// fetches the current salt.
+			delete(accepted, name)
+			continue
+		}
 		if len(c.Data) == 0 || string(c.Data) == "null" {
 			// Unchanged since the last accepted set, or the agent must resend.
 			if c.Hash == "" || accepted[name] != c.Hash {
@@ -1135,10 +1251,23 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			} else {
 				// An accepted hash means every member was known: nothing open.
 				observed[name] = true
+				if seenCollectors[name] {
+					baselineOnly["seen:"+name] = 1
+				}
+				if keyLearnCollectors[name] {
+					// Every learned key is still there: keep them from aging
+					// out while the set stays unchanged.
+					if err := refreshCollectorKeys(ctx, q, hostID, name, now); err != nil {
+						return nil, err
+					}
+				}
 			}
 			continue
 		}
 		observed[name] = true
+		if seenCollectors[name] {
+			baselineOnly["seen:"+name] = 1
+		}
 		clean := true // every member known or explained: the hash can be accepted
 		switch name {
 		case CollectorAuth:
@@ -1284,7 +1413,6 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			if len(cs) > maxSecurityConfigs {
 				return nil, invalidf("collector configs: too many entries")
 			}
-			window := 2 * interval
 			for _, cf := range cs {
 				if err := errors.Join(checkPath("config path", cf.Path), checkSHA("config sha256", cf.SHA256), checkStr("config pkg", cf.Pkg),
 					checkStr("config mode", cf.Mode), checkStr("config owner", cf.Owner)); err != nil {
@@ -1299,7 +1427,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					events = append(events, secEvent{"config_world_writable", "warning", "ww:" + hostID + ":" + cf.Path,
 						map[string]any{"path": cf.Path, "mode": cf.Mode, "owner": cf.Owner}})
 				}
-				updated := cf.Pkg != "" && cf.PkgChangedAt != nil && rep.CollectedAt.Sub(*cf.PkgChangedAt).Abs() <= window
+				updated := win.explains("config", CollectorConfigs, cf.Path, cf.Pkg, cf.PkgChangedAt)
 				if updated {
 					in.Context.UpdatedPackages[cf.Pkg] = true
 				}
@@ -1348,14 +1476,12 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			for _, h := range p.HighMem {
 				in.HighMem = append(in.HighMem, highMemLabel(h))
 			}
-			for _, h := range p.HighFD {
-				if err := checkStr("process name", h.Name); err != nil {
-					return nil, err
-				}
-				if h.FDs > fdThreshold {
-					in.HighFDProcs = append(in.HighFDProcs, h.Name)
-				}
+			fdProcs, fdSamples, err := highFDProcs(p.HighFD, stats, fdThreshold)
+			if err != nil {
+				return nil, err
 			}
+			in.HighFDProcs = append(in.HighFDProcs, fdProcs...)
+			maps.Copy(baselineOnly, fdSamples)
 		case CollectorProcessTree:
 			var p secProcessTreeData
 			if err := decode(name, c.Data, &p); err != nil {
@@ -1400,6 +1526,38 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			// Never accept the hash: the attack list changes between reports,
 			// so the same connections must be checked again each time.
 			clean = false
+		case CollectorSSHKeys, CollectorSystemdUnits, CollectorKernelModules, CollectorSetuid:
+			learning := autoLearn || (keyLearnCollectors[name] && security.AutoLearnKeys(stats["seen:"+name].N))
+			var relearn map[string]bool
+			if name == CollectorSSHKeys {
+				relearn = relearnSSH
+			}
+			pr, err := ingestPersist(name, hostID, c.Data, known, keySource, learning, relearn, stats[setuidSweptMetric].N > 0, win, &in)
+			if err != nil {
+				return nil, err
+			}
+			if pr.swept {
+				baselineOnly[setuidSweptMetric] = 1
+			}
+			touch = append(touch, pr.scan.touch...)
+			refresh = append(refresh, pr.scan.refresh...)
+			events = append(events, pr.scan.finish()...)
+			clean = clean && pr.scan.clean
+			metrics[persistMetrics[name]] = pr.metric
+			for _, k := range pr.prune {
+				prune = append(prune, [2]string{pr.scan.kind, k})
+			}
+			if detail.Notes == nil {
+				detail.Notes = map[string]string{}
+			}
+			detail.Notes[name] = pr.note
+			if pr.truncated {
+				// Keep full reports coming so the factor stays while the
+				// check is still cut short.
+				clean = false
+				in.TruncatedChecks = append(in.TruncatedChecks, name)
+				detail.Notes[name] = persistTruncatedReason
+			}
 		}
 		if c.Hash != "" && clean {
 			accepted[name] = c.Hash
@@ -1446,6 +1604,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	}
 
 	for metric, v := range metrics {
+		baselineOnly[metric] = v
+	}
+	for metric, v := range baselineOnly {
 		st := stats[metric].Update(v)
 		if err := q.UpsertHostSecurityBaseline(ctx, db.UpsertHostSecurityBaselineParams{
 			HostID: hostID, Metric: metric, N: int32(min(st.N, 1<<30)), Mean: st.Mean, M2: st.M2, EwmaMean: st.EWMAMean, EwmaVar: st.EWMAVar,
@@ -1460,6 +1621,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	}
 	for _, k := range refresh {
 		if _, err := q.RefreshHostSecurityBaselineKey(ctx, db.RefreshHostSecurityBaselineKeyParams{HostID: hostID, Kind: k[0], Key: k[1]}); err != nil {
+			return nil, err
+		}
+	}
+	for _, k := range prune {
+		if err := deleteBaselineKeys(ctx, q, hostID, k[0], []string{k[1]}); err != nil {
 			return nil, err
 		}
 	}
@@ -1518,6 +1684,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if factors == nil {
 		factorsJSON = []byte("[]")
 	}
+	for name, note := range detail.Notes {
+		if in.Collectors[name] == security.CollectorOK && note != "" && reasons[name] == "" {
+			reasons[name] = note
+		}
+	}
 	statusJSON, err := json.Marshal(in.Collectors)
 	if err != nil {
 		return nil, err
@@ -1561,8 +1732,13 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if in.Collectors[CollectorConnections] != security.CollectorOK {
 		detail.Connections = nil
 	}
+	for name, note := range detail.Notes {
+		if in.Collectors[name] != security.CollectorOK || note == "" {
+			delete(detail.Notes, name)
+		}
+	}
 	var detailJSON []byte
-	if detail.Processes != nil || detail.Connections != nil {
+	if detail.Processes != nil || detail.Connections != nil || len(detail.Notes) > 0 {
 		if detailJSON, err = json.Marshal(detail); err != nil {
 			return nil, err
 		}

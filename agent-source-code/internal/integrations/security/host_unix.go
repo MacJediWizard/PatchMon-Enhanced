@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -23,6 +24,13 @@ type pkgDB interface {
 	ChangedAt(ctx context.Context, pkg string) *time.Time
 }
 
+// batchOwner is a pkgDB that can look up many paths in one call. The map
+// holds every path it answered ("" = no package owns it); a path left out
+// was not answered. An error means none of them were.
+type batchOwner interface {
+	Owners(ctx context.Context, paths []string) (map[string]string, error)
+}
+
 // procHost collects on Linux and FreeBSD. Config hashing, SSH login counts
 // and saved read positions are shared; listeners, processes and system facts
 // come from each OS's own file. root is "/" in production and a fixture
@@ -35,8 +43,12 @@ type procHost struct {
 	now      func() time.Time
 
 	mu      sync.Mutex
-	owners  map[string]string // exe or config path -> package ("" = none)
-	configs map[string]Config // path -> last result, reused while the file is unchanged
+	owners  map[string]string      // exe or config path -> package ("" = none)
+	configs map[string]Config      // path -> last result, reused while the file is unchanged
+	units   map[string]Unit        // path -> last result, package reused while the hash is unchanged
+	setuid  map[string]setuidEntry // host path -> last result, rehashed only when the file changed
+	sweep   sweepState             // background mount sweep for setuid files
+	hashes  int                    // files hashed by the persistence checks (for tests)
 
 	authMu  sync.Mutex
 	authPos *authPos // nil until loaded from stateDir
@@ -49,7 +61,8 @@ type procHost struct {
 
 func newProcHost(root string, pkgs pkgDB, j journal, stateDir string) *procHost {
 	return &procHost{root: root, pkgs: pkgs, journal: j, stateDir: stateDir, now: time.Now,
-		owners: map[string]string{}, configs: map[string]Config{}}
+		owners: map[string]string{}, configs: map[string]Config{}, units: map[string]Unit{},
+		setuid: map[string]setuidEntry{}}
 }
 
 // Collect implements Host. Checks this OS cannot run report unsupported
@@ -89,6 +102,14 @@ func (h *procHost) Collect(ctx context.Context, check string, env Env) Result {
 		return Result{Status: StatusOK, Data: t}
 	case Connections:
 		return h.connections(ctx, env)
+	case SSHKeys:
+		return h.sshKeys(ctx, env)
+	case SystemdUnits:
+		return h.systemdUnits(ctx, env)
+	case KernelModules:
+		return h.kernelModules(ctx)
+	case Setuid:
+		return h.setuidCheck(ctx, env)
 	default:
 		return unsupported("not available in this agent version")
 	}
@@ -140,6 +161,116 @@ func (h *procHost) owner(ctx context.Context, path string) string {
 	h.owners[path] = pkg
 	h.mu.Unlock()
 	return pkg
+}
+
+// ownersOf resolves package owners for paths in batches under one per-scan
+// deadline. Paths whose lookup failed or ran out of time are in unknown; an
+// owner of "" in owners means no package owns the path. Paths no package
+// owns are retried once under their pre-merged-/usr name (/usr/bin/x as
+// /bin/x), which is how dpkg records them on merged-/usr systems. Nothing
+// is cached, so an unknown path is asked again next scan.
+func (h *procHost) ownersOf(ctx context.Context, paths []string) (owners map[string]string, unknown map[string]bool) {
+	owners, unknown = map[string]string{}, map[string]bool{}
+	if len(paths) == 0 {
+		return owners, unknown
+	}
+	if h.pkgs == nil {
+		for _, p := range paths {
+			owners[p] = ""
+		}
+		return owners, unknown
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownerDeadline)
+	defer cancel()
+	got, missed := lookupOwners(ctx, h.pkgs, paths)
+	for _, p := range missed {
+		unknown[p] = true
+	}
+	aliases := map[string]string{} // alias -> path
+	var retry []string
+	for p, pkg := range got {
+		owners[p] = cleanString(pkg)
+		if a, ok := preMergedUsr(p); ok && pkg == "" {
+			aliases[a] = p
+			retry = append(retry, a)
+		}
+	}
+	if len(retry) > 0 {
+		slices.Sort(retry)
+		again, missedAgain := lookupOwners(ctx, h.pkgs, retry)
+		for a, pkg := range again {
+			if pkg != "" {
+				owners[aliases[a]] = cleanString(pkg)
+			}
+		}
+		for _, a := range missedAgain {
+			delete(owners, aliases[a])
+			unknown[aliases[a]] = true
+		}
+	}
+	return owners, unknown
+}
+
+// lookupOwners asks db about paths, in batches when it can, until ctx ends.
+func lookupOwners(ctx context.Context, db pkgDB, paths []string) (got map[string]string, missed []string) {
+	got = map[string]string{}
+	b, batched := db.(batchOwner)
+	for start := 0; start < len(paths); {
+		if ctx.Err() != nil {
+			return got, append(missed, paths[start:]...)
+		}
+		if !batched {
+			p := paths[start]
+			pkg := db.Owner(ctx, p)
+			if ctx.Err() != nil {
+				missed = append(missed, p) // "" may be the timeout, not "no package"
+			} else {
+				got[p] = pkg
+			}
+			start++
+			continue
+		}
+		end := min(start+ownerBatch, len(paths))
+		chunk := paths[start:end]
+		start = end
+		res, err := b.Owners(ctx, chunk)
+		if err != nil || ctx.Err() != nil {
+			missed = append(missed, chunk...)
+			continue
+		}
+		for _, p := range chunk {
+			if pkg, ok := res[p]; ok {
+				got[p] = pkg
+			} else {
+				missed = append(missed, p)
+			}
+		}
+	}
+	return got, missed
+}
+
+// preMergedUsr is the name dpkg may have recorded for p before /bin, /sbin
+// and /lib were merged into /usr.
+func preMergedUsr(p string) (string, bool) {
+	for _, d := range []string{"/usr/bin/", "/usr/sbin/", "/usr/lib/"} {
+		if rest, ok := strings.CutPrefix(p, d); ok {
+			return strings.TrimPrefix(d, "/usr") + rest, true
+		}
+	}
+	return "", false
+}
+
+// pkgChangedAt asks when pkg last changed, once per pkg per scan.
+func (h *procHost) pkgChangedAt(ctx context.Context, cache map[string]*time.Time, pkg string) *time.Time {
+	if pkg == "" || h.pkgs == nil {
+		return nil
+	}
+	if t, ok := cache[pkg]; ok {
+		return t
+	}
+	t := h.pkgs.ChangedAt(ctx, pkg)
+	cache[pkg] = t
+	return t
 }
 
 func (h *procHost) configsCheck(ctx context.Context) ([]Config, error) {

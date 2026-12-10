@@ -212,6 +212,16 @@ function HostLinks({ ids, names }) {
 	));
 }
 
+// indicatorPath is the path of a "<path>@<sha256>" incident indicator.
+function indicatorPath(indicator) {
+	const at = indicator.lastIndexOf("@");
+	return at > 0 ? indicator.slice(0, at) : indicator;
+}
+
+// Incident kinds shown as "bad" while open: the same file run or installed
+// on several hosts can mean an attack is spreading.
+const BAD_INCIDENT_KINDS = new Set(["tmp_program", "setuid"]);
+
 // What the hosts of an incident share, in plain words.
 function incidentText(inc) {
 	const n = inc.host_ids.length;
@@ -227,15 +237,23 @@ function incidentText(inc) {
 				title: `The same program ran from a temp folder on ${n} hosts`,
 				detail: `File fingerprint (sha256) ${inc.indicator}. The same file on several hosts can mean an attack is spreading.`,
 			};
-		case "config_change": {
-			const at = inc.indicator.lastIndexOf("@");
-			const path = at > 0 ? inc.indicator.slice(0, at) : inc.indicator;
+		case "config_change":
 			return {
-				title: `${path} changed the same way on ${n} hosts`,
+				title: `${indicatorPath(inc.indicator)} changed the same way on ${n} hosts`,
 				detail:
 					"Changed to identical content outside a package update. Fine if you rolled it out yourself.",
 			};
-		}
+		case "ssh_key":
+			return {
+				title: `The same SSH key was added on ${n} hosts`,
+				detail: `Key fingerprint ${inc.indicator}. Fine if you rolled it out yourself; otherwise someone may be spreading access.`,
+			};
+		case "setuid":
+			return {
+				title: `${indicatorPath(inc.indicator)} changed the same way on ${n} hosts`,
+				detail:
+					"A program that runs with elevated rights changed to identical content outside a package update.",
+			};
 		case "listener":
 			return {
 				title: `The same new listening port on ${n} hosts`,
@@ -266,7 +284,11 @@ function IncidentList({ incidents }) {
 					<li key={inc.id} className="flex flex-wrap items-start gap-2 py-2">
 						<Badge
 							tone={
-								open ? (inc.kind === "tmp_program" ? "bad" : "warn") : "muted"
+								open
+									? BAD_INCIDENT_KINDS.has(inc.kind)
+										? "bad"
+										: "warn"
+									: "muted"
 							}
 						>
 							{open ? "Open" : "Closed"}

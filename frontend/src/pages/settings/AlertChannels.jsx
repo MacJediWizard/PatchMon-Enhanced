@@ -139,6 +139,31 @@ export const EVENT_TYPES = [
 		value: "security_new_outbound_resolved",
 		label: "New outbound connection cleared",
 	},
+	{ value: "security_ssh_key_change", label: "New SSH key" },
+	{ value: "security_ssh_key_change_resolved", label: "New SSH key cleared" },
+	{ value: "security_unit_change", label: "systemd unit changed" },
+	{
+		value: "security_unit_change_resolved",
+		label: "systemd unit changed cleared",
+	},
+	{ value: "security_new_kernel_module", label: "Out-of-tree kernel module" },
+	{
+		value: "security_new_kernel_module_resolved",
+		label: "Out-of-tree kernel module cleared",
+	},
+	{ value: "security_kernel_taint", label: "Hidden kernel module" },
+	{
+		value: "security_kernel_taint_resolved",
+		label: "Hidden kernel module cleared",
+	},
+	{
+		value: "security_setuid_change",
+		label: "Privileged program added or changed",
+	},
+	{
+		value: "security_setuid_change_resolved",
+		label: "Privileged program added or changed cleared",
+	},
 	{ value: "security_report_stale", label: "Security reports stopped" },
 	{
 		value: "security_report_stale_resolved",

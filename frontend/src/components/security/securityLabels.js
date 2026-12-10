@@ -47,6 +47,26 @@ export const COLLECTORS = [
 		label: "Outbound connections",
 		help: "Lists the open network connections and which program made them, and flags contact with addresses that attacked your hosts. Never sends what was sent over them.",
 	},
+	{
+		name: "ssh_keys",
+		label: "SSH keys",
+		help: "Alerts when a new key, certificate authority or unreadable line can grant login to any account. Only key fingerprints and salted hashes are sent. Fingerprints can be matched against public keys published elsewhere. Keys served by AuthorizedKeysCommand (for example from LDAP) are not checked.",
+	},
+	{
+		name: "systemd_units",
+		label: "Services and timers",
+		help: "Alerts when a systemd unit or generator is added, changed or enabled outside a package or snap update. Units created at runtime in /run are not checked.",
+	},
+	{
+		name: "kernel_modules",
+		label: "Kernel modules",
+		help: "Alerts when an out-of-tree or unsigned module loads, or the kernel is tainted by a module that is not listed. In-tree modules loaded on demand are recorded without alerting. FreeBSD loads are recorded only.",
+	},
+	{
+		name: "setuid",
+		label: "Privileged programs",
+		help: "Alerts when a setuid, setgid or file-capability program appears or changes outside a package update. Known system folders are checked every report; the rest of the disk is swept in the background.",
+	},
 ];
 
 // The reason the server gives a check an old agent does not know yet.
@@ -142,6 +162,11 @@ export const FACTOR_EVENT_TYPE = {
 	SUSPICIOUS_PROCESS: "suspicious_process",
 	WORLD_WRITABLE_CONFIG: "config_world_writable",
 	ATTACKER_CONTACT: "attacker_contact",
+	NEW_SSH_KEY: "ssh_key_change",
+	UNIT_CHANGE: "unit_change",
+	NEW_KERNEL_MODULE: "new_kernel_module",
+	HIDDEN_KERNEL_TAINT: "kernel_taint",
+	SETUID_CHANGE: "setuid_change",
 };
 
 // Fallback names for factor codes, used only when the server sends no label.
@@ -166,6 +191,12 @@ export const FACTOR_LABELS = {
 	LIKELY_COMPROMISE: "Likely break-in",
 	FLEET_ATTACKER: "Address attacking several hosts",
 	VULN_EXPOSED: "Open port with known vulnerabilities",
+	NEW_SSH_KEY: "New SSH key",
+	UNIT_CHANGE: "systemd unit changed",
+	NEW_KERNEL_MODULE: "Out-of-tree kernel module",
+	HIDDEN_KERNEL_TAINT: "Hidden kernel module",
+	SETUID_CHANGE: "Privileged program added or changed",
+	CHECK_TRUNCATED: "Check hit a size limit",
 };
 
 // Labels for the suspicious_process patterns the agent (and server) report.
@@ -192,6 +223,12 @@ export const EVENT_TYPES = {
 	config_world_writable: "Config file anyone can change",
 	attacker_contact: "Contact with an attacking address",
 	new_outbound: "New outbound connection",
+	ssh_key_change: "New SSH key",
+	unit_change: "systemd unit changed",
+	new_kernel_module: "Out-of-tree kernel module",
+	kernel_taint: "Hidden kernel module",
+	setuid_change: "Privileged program added or changed",
+	persistence_note: "Recorded change",
 };
 
 export const KEY_KINDS = [
@@ -200,16 +237,65 @@ export const KEY_KINDS = [
 	{ kind: "process", label: "Programs" },
 	{ kind: "ip", label: "Login sources" },
 	{ kind: "user", label: "Users" },
+	{ kind: "outbound", label: "Outbound" },
+	{ kind: "ssh_key", label: "SSH keys" },
+	{ kind: "unit", label: "Services" },
+	{ kind: "module", label: "Kernel modules" },
+	{ kind: "setuid", label: "Privileged programs" },
 ];
 
 // A port in the random range is learned by program, as
 // "<proto>:ephemeral:<program>", since it changes on every restart.
 const EPHEMERAL_KEY = /^(tcp|udp):ephemeral:(.+)$/;
 
+// sshKeyLabel reads an ssh_key baseline key: "<user>|<fp>|<opts>",
+// "<user>|bad:<h>", "<user>|principal:<h>", "<user>|big:<path>",
+// "<user>|link:<path>#<id>" or "ca|<fp>".
+function sshKeyLabel(key) {
+	const bar = key.indexOf("|");
+	if (bar < 0) return key;
+	const user = key.slice(0, bar);
+	const rest = key.slice(bar + 1);
+	if (user === "ca") return `trusted CA ${rest}`;
+	if (rest.startsWith("bad:")) return `${user} unreadable line`;
+	if (rest.startsWith("principal:")) return `${user} principal`;
+	if (rest.startsWith("big:")) return `${user} file too large`;
+	if (rest.startsWith("link:")) {
+		const target = rest.slice(5);
+		const hash = target.lastIndexOf("#");
+		return `${user} symlink ${hash > 0 ? target.slice(0, hash) : target}`;
+	}
+	return `${user} ${rest.split("|")[0]}`;
+}
+
+// pathKeyLabel reads a unit or setuid key, "<path>@<sha256>[;caps=<caps>]".
+function pathKeyLabel(key) {
+	const at = key.lastIndexOf("@");
+	if (at <= 0) return key;
+	const [sha, ...extra] = key.slice(at + 1).split(";caps=");
+	const caps = extra.join(";caps=");
+	return `${key.slice(0, at)} · ${sha.slice(0, 12)}${caps ? ` · ${caps}` : ""}`;
+}
+
 // keyLabel is how a baseline key reads in the UI.
 export function keyLabel(kind, key) {
-	const m = kind === "listener" ? EPHEMERAL_KEY.exec(key) : null;
-	return m ? `${m[1].toUpperCase()} random ports · ${m[2]}` : key;
+	switch (kind) {
+		case "listener": {
+			const m = EPHEMERAL_KEY.exec(key);
+			return m ? `${m[1].toUpperCase()} random ports · ${m[2]}` : key;
+		}
+		case "ssh_key":
+			return sshKeyLabel(key);
+		case "unit":
+		case "setuid":
+			return pathKeyLabel(key);
+		case "module": {
+			const m = /^taint:[^:]*:(.+)$/.exec(key);
+			return m ? `kernel taint ${m[1]} (this boot)` : key;
+		}
+		default:
+			return key;
+	}
 }
 
 export const KEY_SOURCES = {
@@ -259,6 +345,57 @@ function remote(ip, port) {
 	if (!str(ip)) return null;
 	const host = String(ip).includes(":") ? `[${ip}]` : ip;
 	return str(port) !== null ? `${host}:${port}` : host;
+}
+
+// shortSha is the first 12 characters of a sha256, or "".
+function shortSha(sha) {
+	return str(sha) ? String(sha).slice(0, 12) : "";
+}
+
+function describeSSHKey(e) {
+	const who =
+		e.scope === "ca"
+			? "trusted certificate authorities"
+			: `${str(e.user) ?? "a user"}'s login keys`;
+	const path = str(e.path) ?? "an SSH key file";
+	if (str(e.link_target)) {
+		return `${path} is a symlink to ${e.link_target}, so its keys cannot be checked`;
+	}
+	if (e.big) return `${path} is too large to check`;
+	const keys = Array.isArray(e.keys) ? e.keys : [];
+	const parts = [];
+	if (keys.length === 1) {
+		const k = keys[0] ?? {};
+		parts.push(`${str(k.type) ?? "key"} ${str(k.fp) ?? ""}`.trim());
+	} else if (keys.length > 1) {
+		parts.push(`${keys.length} keys`);
+	}
+	if (e.bad > 0)
+		parts.push(`${e.bad} unreadable line${e.bad === 1 ? "" : "s"}`);
+	if (e.principals > 0)
+		parts.push(`${e.principals} principal${e.principals === 1 ? "" : "s"}`);
+	const what = parts.length ? parts.join(", ") : "a new entry";
+	if (e.scope === "ca") {
+		return `New ${what} added to ${who} (${path}): it can sign logins for any account`;
+	}
+	return `New ${what} added to ${who} (${path})`;
+}
+
+function describeNote(e) {
+	switch (e.reason) {
+		case "module_loaded":
+			return `Kernel module ${e.module ?? "?"} loaded (in-tree and signed)`;
+		case "user_unit":
+			return `${e.path ?? "A user unit"} added or changed${str(e.link) ? ` (links to ${e.link})` : ""}; it runs only as that user`;
+		case "setuid_explained":
+			return `${e.path ?? "A privileged program"} changed with an update of package ${e.pkg ?? "?"}`;
+		case "setuid_unprivileged": {
+			const mode = fileMode(e.mode);
+			return `${e.path ?? "A program"} runs as its owner ${e.owner ?? "?"}${mode ? ` (mode ${mode})` : ""}, which is not a system account`;
+		}
+		default:
+			return EVENT_TYPES.persistence_note;
+	}
 }
 
 function describeProcess(e) {
@@ -329,6 +466,27 @@ export function describeEvent(type, evidence) {
 				: "";
 			return `${who} connected out to port ${port ?? "?"} for the first time${to}`;
 		}
+		case "ssh_key_change":
+			return describeSSHKey(e);
+		case "unit_change": {
+			const sha = shortSha(e.sha256);
+			const pkg = str(e.pkg) ? `, owned by package ${e.pkg}` : "";
+			const link = str(e.link) ? ` (enabled, links to ${e.link})` : "";
+			return `${e.path ?? "A systemd unit"} was added or changed outside a package update${link}${pkg}${sha ? ` (sha256 ${sha}…)` : ""}`;
+		}
+		case "new_kernel_module":
+			return `Kernel module ${e.module ?? "?"} loaded${str(e.taint) ? ` (taint ${e.taint}: out-of-tree, unsigned or proprietary)` : ""}`;
+		case "kernel_taint":
+			return `The kernel is tainted (${str(e.flags) ?? e.bits ?? "?"}) by a module that is not listed, which can mean a hidden module`;
+		case "setuid_change": {
+			const sha = shortSha(e.sha256);
+			const caps = str(e.caps) ? ` with capabilities ${e.caps}` : "";
+			const how = e.new ? "appeared" : "changed";
+			const owner = str(e.owner) ? `, owned by ${e.owner}` : "";
+			return `Privileged program ${e.path ?? "?"} ${how}${caps}${owner}${sha ? ` (sha256 ${sha}…)` : ""}`;
+		}
+		case "persistence_note":
+			return describeNote(e);
 		default:
 			return EVENT_TYPES[type] ?? type;
 	}

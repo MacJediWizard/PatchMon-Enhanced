@@ -890,6 +890,8 @@ func corsOriginResolver(ctxRegistry *hostctx.Registry) middleware.OriginResolver
 	}
 }
 
-// securityReportBodyLimit caps one watchdog report. A full snapshot of every
-// collector is well under 256 KiB on a busy host.
-const securityReportBodyLimit = 1 << 20
+// securityReportBodyLimit caps one watchdog report. A full snapshot is about
+// 200 KiB on a typical host (systemd units are most of it), but at the
+// agent's own caps (3000 units, 5000 SSH keys, 1000 setuid files) it can
+// reach about 2.5 MiB; a rejected report would stop all checks on that host.
+const securityReportBodyLimit = 4 << 20

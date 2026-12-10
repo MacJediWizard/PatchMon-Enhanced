@@ -4,6 +4,8 @@ import {
 	describeEvent,
 	EVENT_TYPES,
 	FACTOR_EVENT_TYPE,
+	FACTOR_LABELS,
+	KEY_KINDS,
 	keyLabel,
 	PROCESS_PATTERNS,
 	processChain,
@@ -168,5 +170,246 @@ describe("keyLabel", () => {
 		);
 		expect(keyLabel("listener", "tcp:22")).toBe("tcp:22");
 		expect(keyLabel("config", "tcp:ephemeral:x")).toBe("tcp:ephemeral:x");
+	});
+});
+
+const SHA = "ab".repeat(32);
+const FP = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+
+describe("persistence checks", () => {
+	it("names the four checks after connections", () => {
+		const names = COLLECTORS.map((c) => c.name);
+		expect(names.slice(names.indexOf("connections") + 1)).toEqual([
+			"ssh_keys",
+			"systemd_units",
+			"kernel_modules",
+			"setuid",
+		]);
+		const help = Object.fromEntries(COLLECTORS.map((c) => [c.name, c.help]));
+		expect(help.ssh_keys).toMatch(/AuthorizedKeysCommand/);
+		expect(help.systemd_units).toMatch(/\/run are not checked/);
+		expect(help.kernel_modules).toMatch(/FreeBSD loads are recorded only/);
+		expect(help.setuid).toMatch(/swept in the background/);
+	});
+
+	it("labels the event types, factors and key kinds", () => {
+		expect(EVENT_TYPES).toMatchObject({
+			ssh_key_change: "New SSH key",
+			unit_change: "systemd unit changed",
+			new_kernel_module: "Out-of-tree kernel module",
+			kernel_taint: "Hidden kernel module",
+			setuid_change: "Privileged program added or changed",
+			persistence_note: "Recorded change",
+		});
+		expect(FACTOR_EVENT_TYPE).toMatchObject({
+			NEW_SSH_KEY: "ssh_key_change",
+			UNIT_CHANGE: "unit_change",
+			NEW_KERNEL_MODULE: "new_kernel_module",
+			HIDDEN_KERNEL_TAINT: "kernel_taint",
+			SETUID_CHANGE: "setuid_change",
+		});
+		for (const [code, type] of Object.entries(FACTOR_EVENT_TYPE).filter(([c]) =>
+			[
+				"NEW_SSH_KEY",
+				"UNIT_CHANGE",
+				"NEW_KERNEL_MODULE",
+				"HIDDEN_KERNEL_TAINT",
+				"SETUID_CHANGE",
+			].includes(c),
+		)) {
+			expect(FACTOR_LABELS[code]).toBe(EVENT_TYPES[type]);
+		}
+		expect(FACTOR_LABELS.CHECK_TRUNCATED).toBe("Check hit a size limit");
+		expect(
+			Object.fromEntries(KEY_KINDS.map((k) => [k.kind, k.label])),
+		).toMatchObject({
+			outbound: "Outbound",
+			ssh_key: "SSH keys",
+			unit: "Services",
+			module: "Kernel modules",
+			setuid: "Privileged programs",
+		});
+	});
+
+	it("labels the alert types and their cleared forms", () => {
+		for (const t of [
+			"security_ssh_key_change",
+			"security_unit_change",
+			"security_new_kernel_module",
+			"security_kernel_taint",
+			"security_setuid_change",
+		]) {
+			const label = formatAlertType(t);
+			expect(label).not.toMatch(/^Security /);
+			expect(formatAlertType(`${t}_resolved`)).toBe(`${label} cleared`);
+		}
+	});
+
+	it("reads every ssh_key key form", () => {
+		const u = "user_ab12cd34";
+		expect(keyLabel("ssh_key", `${u}|${FP}|`)).toBe(`${u} ${FP}`);
+		expect(keyLabel("ssh_key", `${u}|${FP}|0123456789abcdef`)).toBe(
+			`${u} ${FP}`,
+		);
+		expect(keyLabel("ssh_key", `${u}|bad:0123456789abcdef`)).toBe(
+			`${u} unreadable line`,
+		);
+		expect(keyLabel("ssh_key", `${u}|principal:0123456789abcdef`)).toBe(
+			`${u} principal`,
+		);
+		expect(
+			keyLabel("ssh_key", `${u}|big:/home/${u}/.ssh/authorized_keys`),
+		).toBe(`${u} file too large`);
+		expect(
+			keyLabel(
+				"ssh_key",
+				`${u}|link:/home/${u}/.ssh/authorized_keys#0123456789abcdef`,
+			),
+		).toBe(`${u} symlink /home/${u}/.ssh/authorized_keys`);
+		expect(keyLabel("ssh_key", `ca|${FP}`)).toBe(`trusted CA ${FP}`);
+	});
+
+	it("reads unit, setuid and module keys", () => {
+		expect(keyLabel("unit", `/etc/systemd/system/x@.service@${SHA}`)).toBe(
+			`/etc/systemd/system/x@.service · ${SHA.slice(0, 12)}`,
+		);
+		expect(keyLabel("setuid", `/usr/bin/ping@${SHA};caps=cap_net_raw+ep`)).toBe(
+			`/usr/bin/ping · ${SHA.slice(0, 12)} · cap_net_raw+ep`,
+		);
+		expect(keyLabel("setuid", `/usr/bin/su@${SHA}`)).toBe(
+			`/usr/bin/su · ${SHA.slice(0, 12)}`,
+		);
+		expect(keyLabel("module", "nvidia")).toBe("nvidia");
+		expect(keyLabel("module", "taint:0123456789abcdef:1000")).toBe(
+			"kernel taint 1000 (this boot)",
+		);
+	});
+});
+
+describe("describeEvent for persistence checks", () => {
+	it("describes SSH key events and their variants", () => {
+		const base = {
+			path: "/root/.ssh/authorized_keys",
+			user: "root",
+			scope: "",
+		};
+		expect(
+			describeEvent("ssh_key_change", {
+				...base,
+				keys: [{ fp: FP, type: "ssh-ed25519", opts: "" }],
+			}),
+		).toBe(
+			`New ssh-ed25519 ${FP} added to root's login keys (/root/.ssh/authorized_keys)`,
+		);
+		expect(
+			describeEvent("ssh_key_change", {
+				...base,
+				keys: [{}, {}],
+				bad: 1,
+				principals: 2,
+			}),
+		).toBe(
+			"New 2 keys, 1 unreadable line, 2 principals added to root's login keys (/root/.ssh/authorized_keys)",
+		);
+		expect(
+			describeEvent("ssh_key_change", { ...base, link_target: "/opt/keys" }),
+		).toBe(
+			"/root/.ssh/authorized_keys is a symlink to /opt/keys, so its keys cannot be checked",
+		);
+		expect(describeEvent("ssh_key_change", { ...base, big: true })).toBe(
+			"/root/.ssh/authorized_keys is too large to check",
+		);
+		expect(
+			describeEvent("ssh_key_change", {
+				path: "/etc/ssh/ca.pub",
+				scope: "ca",
+				keys: [{ fp: FP, type: "ssh-rsa" }],
+			}),
+		).toMatch(
+			/trusted certificate authorities .*can sign logins for any account/,
+		);
+		expect(describeEvent("ssh_key_change", {})).toMatch(
+			/^New a new entry added/,
+		);
+	});
+
+	it("describes unit, module, taint and setuid events", () => {
+		expect(
+			describeEvent("unit_change", {
+				path: "/etc/systemd/system/x.service",
+				sha256: SHA,
+				pkg: "",
+			}),
+		).toBe(
+			`/etc/systemd/system/x.service was added or changed outside a package update (sha256 ${SHA.slice(0, 12)}…)`,
+		);
+		expect(
+			describeEvent("unit_change", {
+				path: "/etc/systemd/system/multi-user.target.wants/x.service",
+				link: "/opt/x.service",
+			}),
+		).toMatch(/\(enabled, links to \/opt\/x\.service\)/);
+		expect(
+			describeEvent("new_kernel_module", { module: "rk", taint: "OE" }),
+		).toBe(
+			"Kernel module rk loaded (taint OE: out-of-tree, unsigned or proprietary)",
+		);
+		expect(describeEvent("kernel_taint", { bits: "1000", flags: "O" })).toBe(
+			"The kernel is tainted (O) by a module that is not listed, which can mean a hidden module",
+		);
+		expect(
+			describeEvent("setuid_change", {
+				path: "/tmp/.x/sh",
+				sha256: SHA,
+				owner: "root",
+				new: true,
+			}),
+		).toBe(
+			`Privileged program /tmp/.x/sh appeared, owned by root (sha256 ${SHA.slice(0, 12)}…)`,
+		);
+		expect(
+			describeEvent("setuid_change", {
+				path: "/usr/bin/ping",
+				caps: "cap_net_raw+ep",
+				new: false,
+			}),
+		).toBe(
+			"Privileged program /usr/bin/ping changed with capabilities cap_net_raw+ep",
+		);
+	});
+
+	it("describes each persistence_note reason", () => {
+		expect(
+			describeEvent("persistence_note", {
+				reason: "module_loaded",
+				module: "overlay",
+			}),
+		).toBe("Kernel module overlay loaded (in-tree and signed)");
+		expect(
+			describeEvent("persistence_note", {
+				reason: "user_unit",
+				path: "/home/user_ab12cd34/.config/systemd/user/x.service",
+			}),
+		).toMatch(/runs only as that user$/);
+		expect(
+			describeEvent("persistence_note", {
+				reason: "setuid_explained",
+				path: "/usr/bin/sudo",
+				pkg: "sudo",
+			}),
+		).toBe("/usr/bin/sudo changed with an update of package sudo");
+		expect(
+			describeEvent("persistence_note", {
+				reason: "setuid_unprivileged",
+				path: "/opt/x/run",
+				mode: "4755",
+				owner: "user_ab12cd34",
+			}),
+		).toBe(
+			"/opt/x/run runs as its owner user_ab12cd34 (mode 4755), which is not a system account",
+		);
+		expect(describeEvent("persistence_note", { reason: "other" })).toBe(
+			"Recorded change",
+		);
 	});
 });

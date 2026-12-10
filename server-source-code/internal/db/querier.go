@@ -265,6 +265,9 @@ type Querier interface {
 	DeleteStaleContainers(ctx context.Context, arg DeleteStaleContainersParams) error
 	DeleteStaleDockerHostImages(ctx context.Context, arg DeleteStaleDockerHostImagesParams) error
 	DeleteStaleDockerImageChecks(ctx context.Context, arg DeleteStaleDockerImageChecksParams) error
+	// Per-program open-file baselines of programs no report has shown lately,
+	// so retired or attacker-chosen names free their slot.
+	DeleteStaleHostSecurityFDBaselines(ctx context.Context, updatedAt pgtype.Timestamp) (int64, error)
 	DeleteStaleLearnedHostSecurityBaselineKeys(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
 	DeleteStaleNetworks(ctx context.Context, arg DeleteStaleNetworksParams) error
 	DeleteStaleVolumes(ctx context.Context, arg DeleteStaleVolumesParams) error
@@ -742,6 +745,10 @@ type Querier interface {
 	// Keeps the newest 50 scores per host and profile.
 	PruneComplianceScoreHistory(ctx context.Context, arg PruneComplianceScoreHistoryParams) error
 	RefreshHostSecurityBaselineKey(ctx context.Context, arg RefreshHostSecurityBaselineKeyParams) (int64, error)
+	// Keeps a check's learned keys alive while it reports "unchanged" (hash
+	// only): the accepted hash means every key is still there. Only rows not
+	// refreshed since $3 are written.
+	RefreshHostSecurityBaselineKeysByKind(ctx context.Context, arg RefreshHostSecurityBaselineKeysByKindParams) (int64, error)
 	ReissueHostApiKey(ctx context.Context, arg ReissueHostApiKeyParams) (int64, error)
 	RemoveHostGroupMemberships(ctx context.Context, arg RemoveHostGroupMembershipsParams) error
 	RequeuePatchRun(ctx context.Context, arg RequeuePatchRunParams) (int64, error)

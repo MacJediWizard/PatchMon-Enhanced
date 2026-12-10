@@ -34,6 +34,12 @@ const (
 	CodeVulnExposed       = "VULN_EXPOSED"
 	CodeLikelyCompromise  = "LIKELY_COMPROMISE"
 	CodeFleetAttacker     = "FLEET_ATTACKER"
+	CodeNewSSHKey         = "NEW_SSH_KEY"
+	CodeUnitChange        = "UNIT_CHANGE"
+	CodeNewKernelModule   = "NEW_KERNEL_MODULE"
+	CodeHiddenKernelTaint = "HIDDEN_KERNEL_TAINT"
+	CodeSetuidChange      = "SETUID_CHANGE"
+	CodeCheckTruncated    = "CHECK_TRUNCATED"
 	OriginCSentinel       = "c-sentinel"
 	OriginPatchMon        = "patchmon"
 	MaxRisk               = 100
@@ -111,6 +117,14 @@ type ConfigChange struct {
 	Pkg  string // owning package, "" if unknown
 }
 
+// SetuidChange is a privileged (setuid, setgid or file-capability) program
+// that is not in the baseline. New is true when the path itself is new, not
+// just its content.
+type SetuidChange struct {
+	Path string
+	New  bool
+}
+
 // Suspicious-process severities.
 const (
 	ProcCritical = "critical"
@@ -160,6 +174,15 @@ type Input struct {
 	// AttackerContacts lists outbound connections to addresses that failed
 	// logins on a watched host: "<ip>:<port> <program>".
 	AttackerContacts []string
+
+	// Persistence checks. Each holds only what is new and unexplained.
+	NewSSHKeys      []string       // labels of new SSH login entries
+	UnitChanges     []string       // systemd unit paths changed outside a package update
+	NewModules      []string       // out-of-tree or unsigned kernel modules loaded
+	HiddenTaint     bool           // kernel taint no listed module accounts for
+	SetuidChanges   []SetuidChange // privileged programs added or changed
+	ExplainedFiles  []string       // unit and setuid changes explained by a package update
+	TruncatedChecks []string       // checks that hit a size limit
 
 	SuspiciousProcs []SuspiciousProc // process_tree matches not in the baseline
 	Shells          int              // shells running, from process_tree
@@ -315,14 +338,54 @@ func Score(in Input) (risk int, factors []Factor) {
 		add(CodeConfigDrift, OriginCSentinel, min(drift, 20),
 			plural(len(drifted), "watched config file")+" changed", sorted(drifted)...)
 	}
-	if len(explained) > 0 {
+	if explained = dedup(append(explained, in.ExplainedFiles...)); len(explained) > 0 {
 		add(CodeDriftByUpdate, OriginPatchMon, 0,
-			plural(len(explained), "config change")+" explained by a package update", sorted(explained)...)
+			plural(len(explained), "file change")+" explained by a package update", explained...)
 	}
 
 	if ww := dedup(in.WorldWritable); len(ww) > 0 {
 		add(CodeWorldWritable, OriginCSentinel, min(10*len(ww), 20),
 			plural(len(ww), "watched config file")+" anyone can change", ww...)
+	}
+
+	// Persistence checks learn per check, so these are empty while a check
+	// is still learning; they are not gated on the host's phase.
+	if keys := dedup(in.NewSSHKeys); len(keys) > 0 {
+		add(CodeNewSSHKey, OriginPatchMon, min(10*len(keys), 20),
+			plural(len(keys), "new SSH login entry")+" allowed", keys...)
+	}
+	if units := dedup(in.UnitChanges); len(units) > 0 {
+		add(CodeUnitChange, OriginPatchMon, min(8*len(units), 16),
+			plural(len(units), "systemd unit")+" changed", units...)
+	}
+	anyNewPrivSetuid := false
+	if len(in.SetuidChanges) > 0 {
+		newPaths := map[string]bool{}
+		for _, c := range in.SetuidChanges {
+			newPaths[c.Path] = newPaths[c.Path] || c.New
+		}
+		points := 0
+		for _, isNew := range newPaths {
+			if isNew {
+				anyNewPrivSetuid = true
+				points += 15
+			} else {
+				points += 10
+			}
+		}
+		add(CodeSetuidChange, OriginPatchMon, min(points, 30),
+			plural(len(newPaths), "privileged program")+" added or changed", slices.Sorted(maps.Keys(newPaths))...)
+	}
+	if mods := dedup(in.NewModules); len(mods) > 0 {
+		add(CodeNewKernelModule, OriginPatchMon, min(5*len(mods), 15),
+			plural(len(mods), "out-of-tree or unsigned kernel module")+" loaded", mods...)
+	}
+	if in.HiddenTaint {
+		add(CodeHiddenKernelTaint, OriginPatchMon, 15, "Kernel is tainted by a module that is not in the module list")
+	}
+	if checks := dedup(in.TruncatedChecks); len(checks) > 0 {
+		add(CodeCheckTruncated, OriginPatchMon, min(3*len(checks), 9),
+			plural(len(checks), "check")+" hit a size limit", checks...)
 	}
 
 	if learned {
@@ -388,9 +451,9 @@ func Score(in Input) (risk int, factors []Factor) {
 			plural(len(gaps), "enabled check")+" not reporting", sorted(gaps)...)
 	}
 
-	if (len(tmp) > 0 || anyCriticalProc) && (newListener || pwChanged) {
+	if (len(tmp) > 0 || anyCriticalProc) && (newListener || pwChanged || len(in.NewSSHKeys) > 0 || anyNewPrivSetuid) {
 		add(CodeLikelyCompromise, OriginPatchMon, 20,
-			"Suspicious program or temp-folder run together with a new port or password change")
+			"Suspicious program or temp-folder run together with a new port, password change, SSH key or setuid program")
 	}
 
 	if len(attackerIPs) > 0 {
@@ -432,6 +495,9 @@ func plural(n int, noun string) string {
 	}
 	if strings.HasSuffix(noun, "s") {
 		return fmt.Sprintf("%d %ses", n, noun)
+	}
+	if stem, ok := strings.CutSuffix(noun, "ry"); ok {
+		return fmt.Sprintf("%d %sries", n, stem)
 	}
 	return fmt.Sprintf("%d %ss", n, noun)
 }

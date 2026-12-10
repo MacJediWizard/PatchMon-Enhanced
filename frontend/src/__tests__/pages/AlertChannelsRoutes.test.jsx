@@ -183,6 +183,11 @@ describe("new security alert types", () => {
 		"security_config_world_writable",
 		"security_attacker_contact",
 		"security_new_outbound",
+		"security_ssh_key_change",
+		"security_unit_change",
+		"security_new_kernel_module",
+		"security_kernel_taint",
+		"security_setuid_change",
 	];
 
 	it("can be routed, with their cleared events", () => {
