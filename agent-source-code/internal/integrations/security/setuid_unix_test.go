@@ -281,8 +281,15 @@ func TestSetuidEntryBound(t *testing.T) {
 		write(t, root, fmt.Sprintf("/usr/bin/s%04d", i), "x", suid)
 	}
 	d := collectSetuid(t, newProcHost(root, &fakePkgDB{}, nil, ""))
-	if len(d.Files) != maxSetuid || !d.Truncated {
-		t.Fatalf("got %d files, truncated %v", len(d.Files), d.Truncated)
+	// Files made by a uid of 1000 or more (a CI runner) are people's own: they
+	// have a smaller budget and, by design, never mark the report truncated
+	// (TestSetuidUnprivilegedCannotCrowdOutPrivileged).
+	want, trunc := maxSetuid, true
+	if os.Geteuid() >= 1000 {
+		want, trunc = maxSetuidUnpriv, false
+	}
+	if len(d.Files) != want || d.Truncated != trunc {
+		t.Fatalf("got %d files, truncated %v; want %d, %v", len(d.Files), d.Truncated, want, trunc)
 	}
 }
 
