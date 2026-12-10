@@ -1,13 +1,17 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
+	"github.com/google/uuid"
 )
 
 func factCodes(fs []SecurityFact) []string {
@@ -508,5 +512,238 @@ func TestFactsDigestStable(t *testing.T) {
 	sev.Severity = "critical"
 	if factsDigest(a, ev) == factsDigest(a, sev) {
 		t.Fatal("digest did not change with the severity")
+	}
+}
+
+// --- config diffs ----------------------------------------------------------------
+
+const ctxLines = `[{"op":"-","n":1,"text":"0 1 * * * root /usr/bin/backup"},{"op":"+","n":1,"text":"0 1 * * * root /tmp/x.sh"}]`
+
+type ctxDiffEnv struct {
+	t    *testing.T
+	ctx  context.Context
+	d    *database.DB
+	s    *SecurityStore
+	host string
+}
+
+func newCtxDiffEnv(t *testing.T) *ctxDiffEnv {
+	t.Helper()
+	ctx, d, s, host := newIngestHost(t)
+	return &ctxDiffEnv{t: t, ctx: ctx, d: d, s: s, host: host}
+}
+
+func (e *ctxDiffEnv) exec(q string, args ...any) {
+	e.t.Helper()
+	if _, err := e.d.Exec(e.ctx, q, args...); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// event adds an event first seen ago minutes before now.
+func (e *ctxDiffEnv) event(typ, evidence string, agoMin int, resolved bool) string {
+	e.t.Helper()
+	id := uuid.NewString()
+	e.exec(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, resolved_at)
+		VALUES ($1, $2, $3, 'warning', $1, $4, now() - make_interval(mins => $5), now(), CASE WHEN $6 THEN now() END)`,
+		id, e.host, typ, evidence, agoMin, resolved)
+	return id
+}
+
+// diff adds a captured change agoMin minutes ago.
+func (e *ctxDiffEnv) diff(source, path, before, after, status string, lines string, agoMin int) string {
+	e.t.Helper()
+	id := uuid.NewString()
+	l := "[]"
+	if lines != "" {
+		l = lines
+	}
+	e.exec(`INSERT INTO host_security_config_diffs (id, host_id, path, source, sha256_before, sha256_after, status, lines, added, removed, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 1, 1, now() - make_interval(mins => $9))`,
+		id, e.host, path, source, before, after, status, l, agoMin)
+	return id
+}
+
+func (e *ctxDiffEnv) context(id string) *SecurityEventContext {
+	e.t.Helper()
+	c, err := e.s.EventContext(e.ctx, e.host, id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c
+}
+
+func cronEvidence(sha, pkg string) string {
+	return fmt.Sprintf(`{"path":"/etc/cron.d/backup","sha256":%q,"pkg":%q}`, sha, pkg)
+}
+
+func TestEventContextConfigDiffs(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	id := e.event("config_drift", cronEvidence(sha('c'), ""), 30, false)
+	e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 29)
+	cur := e.diff("config", "/etc/cron.d/backup", sha('b'), sha('c'), "ok", ctxLines, 5)
+	e.diff("config", "/etc/cron.d/backup", sha('z'), sha('a'), "ok", ctxLines, 120) // before the event
+	e.diff("config", "/etc/cron.d/other", sha('a'), sha('c'), "ok", ctxLines, 5)    // another path
+	c := e.context(id)
+	if len(c.ConfigDiffs) != 2 || c.ConfigDiffs[0].ID != cur || !c.ConfigDiffs[0].Current || c.ConfigDiffs[1].Current {
+		t.Fatalf("diffs newest first, current marked: %+v", c.ConfigDiffs)
+	}
+	d := c.ConfigDiffs[0]
+	if len(d.Lines) != 2 || d.Lines[1].Text != "0 1 * * * root /tmp/x.sh" || !slices.ContainsFunc(d.Flags, func(f security.ConfigFlag) bool { return f.Code == "cron_tmp_exec" }) {
+		t.Fatalf("lines or flags: %+v", d)
+	}
+	if !c.ExplainEligible || c.ExplainDigest == "" {
+		t.Fatalf("explain: %v %q", c.ExplainEligible, c.ExplainDigest)
+	}
+	b, _ := json.Marshal(c)
+	if !strings.Contains(string(b), `"config_diffs":[{`) {
+		t.Fatalf("json %s", b)
+	}
+}
+
+func TestEventContextConfigDiffsResolvedEvent(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	id := e.event("config_drift", cronEvidence(sha('b'), ""), 30, true)
+	e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 10)
+	c := e.context(id)
+	if len(c.ConfigDiffs) != 1 || !c.ConfigDiffs[0].Current {
+		t.Fatalf("resolved event still shows what changed: %+v", c.ConfigDiffs)
+	}
+	if c.Eligible || c.HintEligible {
+		t.Fatalf("resolved event offers accept facts: %+v", c)
+	}
+}
+
+func TestEventContextUnitDiffBySha(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	const unit = "/etc/systemd/system/app.service"
+	id := e.event("unit_change", fmt.Sprintf(`{"path":%q,"sha256":%q}`, unit, sha('c')), 30, false)
+	e.diff("unit", unit, sha('a'), sha('b'), "ok", ctxLines, 20)
+	want := e.diff("unit", unit, sha('b'), sha('c'), "ok", ctxLines, 10)
+	e.diff("unit", unit, sha('c'), sha('d'), "ok", ctxLines, 5)
+	c := e.context(id)
+	if len(c.ConfigDiffs) != 1 || c.ConfigDiffs[0].ID != want || !c.ConfigDiffs[0].Current {
+		t.Fatalf("unit diffs %+v", c.ConfigDiffs)
+	}
+}
+
+func TestEventContextConfigDiffsEmptyArrayNot404(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	for _, typ := range []string{"config_drift", "unit_change", "brute_force"} {
+		id := e.event(typ, cronEvidence(sha('b'), ""), 5, false)
+		c, err := e.s.EventContext(e.ctx, e.host, id)
+		if err != nil || errors.Is(err, ErrSecurityNotFound) {
+			t.Fatalf("%s: %v", typ, err)
+		}
+		b, _ := json.Marshal(c)
+		if c.ConfigDiffs == nil || !strings.Contains(string(b), `"config_diffs":[]`) || c.ExplainEligible || c.ExplainDigest != "" {
+			t.Fatalf("%s: %s", typ, b)
+		}
+	}
+}
+
+func TestEventContextExplainEligibleOnlyWithOkDiff(t *testing.T) {
+	for _, c := range []struct {
+		status, lines string
+		want          bool
+	}{
+		{"ok", ctxLines, true},
+		{"ok", `[{"op":" ","n":1,"text":"same"}]`, false},
+		{"hidden_only", "", false},
+		{"too_large", "", false},
+		{"withheld", "", false},
+		{"binary", "", false},
+	} {
+		e := newCtxDiffEnv(t)
+		id := e.event("config_drift", cronEvidence(sha('b'), ""), 30, false)
+		e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), c.status, c.lines, 5)
+		got := e.context(id)
+		if got.ExplainEligible != c.want || len(got.ConfigDiffs) != 1 {
+			t.Errorf("%s %s: eligible %v, diffs %d", c.status, c.lines, got.ExplainEligible, len(got.ConfigDiffs))
+		}
+	}
+	// A diff that is not the current file is not explained.
+	e := newCtxDiffEnv(t)
+	id := e.event("config_drift", cronEvidence(sha('c'), ""), 30, false)
+	e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 5)
+	if got := e.context(id); got.ExplainEligible || got.ExplainDigest != "" {
+		t.Errorf("stale diff explained: %+v", got)
+	}
+}
+
+func TestEventContextPkgNote(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	owned := e.event("config_drift", cronEvidence(sha('b'), "cron"), 30, false)
+	e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 5)
+	c := e.context(owned)
+	if note := c.ConfigDiffs[0].PkgNote; note != "Owned by cron. PatchMon did not see an update to cron around this change." {
+		t.Fatalf("owned: %q", note)
+	}
+	e2 := newCtxDiffEnv(t)
+	loose := e2.event("config_drift", cronEvidence(sha('b'), ""), 30, false)
+	e2.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 5)
+	if note := e2.context(loose).ConfigDiffs[0].PkgNote; note != "No installed package owns this file." {
+		t.Fatalf("no owner: %q", note)
+	}
+	// The package is part of the digest.
+	if c.ExplainDigest == e2.context(loose).ExplainDigest {
+		t.Fatal("digest ignores the package")
+	}
+}
+
+// A change seen again after its first event resolved reuses the stored row
+// (same before and after hash), so the new event must still find it.
+func TestEventContextConfigDiffsRecurringChange(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	own := e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 100)
+	id := e.event("config_drift", cronEvidence(sha('b'), ""), 10, false)
+	c := e.context(id)
+	if len(c.ConfigDiffs) != 1 || c.ConfigDiffs[0].ID != own || !c.ConfigDiffs[0].Current {
+		t.Fatalf("recurring change not listed as current: %+v", c.ConfigDiffs)
+	}
+	if !c.ExplainEligible || c.ExplainDigest == "" {
+		t.Fatalf("recurring change not explainable: %v %q", c.ExplainEligible, c.ExplainDigest)
+	}
+}
+
+// A resolved event lists only the changes made while it was open, and a
+// later change that ends at the same hash never becomes its current diff.
+func TestEventContextConfigDiffsResolvedEventIgnoresLaterChanges(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	id := uuid.NewString()
+	e.exec(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, resolved_at)
+		VALUES ($1, $2, 'config_drift', 'warning', $1, $3, now() - interval '120 minutes', now() - interval '90 minutes', now() - interval '90 minutes')`,
+		id, e.host, cronEvidence(sha('b'), ""))
+	own := e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 119)
+	e.diff("config", "/etc/cron.d/backup", sha('b'), sha('c'), "ok", ctxLines, 30)
+	e.diff("config", "/etc/cron.d/backup", sha('c'), sha('b'), "ok", ctxLines, 10)
+	c := e.context(id)
+	if len(c.ConfigDiffs) != 1 || c.ConfigDiffs[0].ID != own || !c.ConfigDiffs[0].Current {
+		t.Fatalf("resolved event diffs %+v, want only %s", c.ConfigDiffs, own)
+	}
+	if cur := c.CurrentDiff(); cur == nil || cur.ID != own {
+		t.Fatalf("current diff %+v", cur)
+	}
+}
+
+// A resolved event whose own change was first stored for an earlier event
+// (outside its window) still gets that row, not a later change that ended
+// at the same content after it resolved.
+func TestEventContextConfigDiffsResolvedFallbackIgnoresLaterSameContent(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	id := uuid.NewString()
+	e.exec(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, resolved_at)
+		VALUES ($1, $2, 'config_drift', 'warning', $1, $3, now() - interval '120 minutes', now() - interval '90 minutes', now() - interval '90 minutes')`,
+		id, e.host, cronEvidence(sha('b'), ""))
+	own := e.diff("config", "/etc/cron.d/backup", sha('a'), sha('b'), "ok", ctxLines, 300)
+	e.diff("config", "/etc/cron.d/backup", sha('c'), sha('b'), "ok", ctxLines, 10)
+	c := e.context(id)
+	if cur := c.CurrentDiff(); cur == nil || cur.ID != own {
+		t.Fatalf("current diff %+v, want %s", cur, own)
+	}
+	for _, d := range c.ConfigDiffs {
+		if d.ID != own {
+			t.Errorf("later change %s listed for resolved event", d.ID)
+		}
 	}
 }

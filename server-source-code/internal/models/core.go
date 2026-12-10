@@ -159,6 +159,9 @@ type Settings struct {
 	AiReviewEnabled                 bool       `db:"ai_review_enabled"`
 	AiAcceptHintsEnabled            bool       `db:"ai_accept_hints_enabled"`
 	AiPatchPriorityEnabled          bool       `db:"ai_patch_priority_enabled"`
+	AiConfigExplainEnabled          bool       `db:"ai_config_explain_enabled"`
+	AiIncidentStoryEnabled          bool       `db:"ai_incident_story_enabled"`
+	SecurityConfigDiffsEnabled      bool       `db:"security_config_diffs_enabled"`
 	AiDailyTokenBudget              int        `db:"ai_daily_token_budget"`
 	AlertsEnabled                   bool       `db:"alerts_enabled"`
 	DiscordOAuthEnabled             bool       `db:"discord_oauth_enabled"`

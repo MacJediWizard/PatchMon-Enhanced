@@ -29,6 +29,7 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		auditRulesInstallStatus: vi.fn(),
 		getSecurityEventContext: vi.fn(),
 		askSecurityEventHint: vi.fn(),
+		askSecurityEventExplain: vi.fn(),
 		getPatchPriority: vi.fn(),
 		explainPatchPriority: vi.fn(),
 	},
@@ -851,5 +852,84 @@ describe("SecurityTab event context", () => {
 				"ev-out",
 			),
 		);
+	});
+});
+
+describe("SecurityTab what changed", () => {
+	const DRIFT = {
+		id: "ev-drift",
+		type: "config_drift",
+		severity: "warning",
+		evidence: { path: "/etc/cron.d/backup", sha256: "b".repeat(64) },
+		first_seen: now,
+		last_seen: now,
+		count: 1,
+		resolved_at: null,
+		acceptable: true,
+	};
+	const UNIT = {
+		id: "ev-unit",
+		type: "unit_change",
+		severity: "warning",
+		evidence: { path: "/etc/systemd/system/app.service" },
+		first_seen: now,
+		last_seen: now,
+		count: 1,
+		resolved_at: now,
+		acceptable: false,
+	};
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: { config_diffs: [], facts: [] },
+		});
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: overview({ events: [DRIFT, UNIT] }),
+		});
+	});
+
+	it("What changed toggle on config_drift and unit_change", async () => {
+		renderTab();
+		fireEvent.click(await screen.findByText("Show resolved"));
+		const toggles = await screen.findAllByText("What changed?");
+		expect(toggles).toHaveLength(2);
+		const first = toggles[0].closest("button");
+		expect(first).toHaveAttribute("aria-expanded", "false");
+		fireEvent.click(first);
+		expect(first).toHaveAttribute("aria-expanded", "true");
+		await screen.findByText(/PatchMon did not capture this change/);
+		expect(adminHostsAPI.getSecurityEventContext).toHaveBeenCalledWith(
+			"host-1",
+			"ev-drift",
+		);
+		fireEvent.click(toggles[1].closest("button"));
+		await waitFor(() =>
+			expect(adminHostsAPI.getSecurityEventContext).toHaveBeenCalledWith(
+				"host-1",
+				"ev-unit",
+			),
+		);
+	});
+
+	it("What changed is not in the accept action row", async () => {
+		renderTab();
+		const toggle = (await screen.findByText("What changed?")).closest("button");
+		const accept = screen.getByText("Accept as normal").closest("button");
+		const actionRow = accept.parentElement;
+		expect(actionRow.contains(toggle)).toBe(false);
+		fireEvent.click(toggle);
+		const panel = await screen.findByTestId("config-diff");
+		expect(actionRow.contains(panel)).toBe(false);
+		// The panel sits below the row's own text.
+		const text = screen.getByText(/First seen/);
+		expect(
+			text.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING,
+		).toBeTruthy();
 	});
 });

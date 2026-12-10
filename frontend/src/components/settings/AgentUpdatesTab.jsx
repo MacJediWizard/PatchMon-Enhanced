@@ -7,12 +7,14 @@ const AgentUpdatesTab = () => {
 	const updateIntervalId = useId();
 	const autoUpdateId = useId();
 	const aptDisableRetriesId = useId();
+	const configDiffsId = useId();
 	const [formData, setFormData] = useState({
 		updateInterval: 60,
 		autoUpdate: false,
 		packageCacheRefreshMode: "always",
 		packageCacheRefreshMaxAge: 60,
 		aptDisableRetries: true,
+		securityConfigDiffsEnabled: true,
 	});
 	const [uninstallOs, setUninstallOs] = useState("linux");
 	const [errors, setErrors] = useState({});
@@ -104,6 +106,8 @@ const AgentUpdatesTab = () => {
 			packageCacheRefreshMode: settings.package_cache_refresh_mode || "always",
 			packageCacheRefreshMaxAge: settings.package_cache_refresh_max_age || 60,
 			aptDisableRetries: settings.apt_disable_retries ?? true,
+			securityConfigDiffsEnabled:
+				settings.security_config_diffs_enabled ?? true,
 		});
 	}, [settings, isDirty]);
 
@@ -568,6 +572,50 @@ const AgentUpdatesTab = () => {
 						<span
 							className={`pointer-events-none inline-block h-5 w-5 transform rounded-md bg-white shadow ring-0 transition duration-200 ease-in-out ${
 								formData.aptDisableRetries ? "translate-x-5" : "translate-x-0"
+							}`}
+						/>
+					</button>
+				</div>
+
+				<div className="flex items-start justify-between gap-4 p-4 bg-secondary-50 dark:bg-secondary-800/50 rounded-lg border border-secondary-200 dark:border-secondary-700">
+					<div className="flex-1">
+						<label
+							htmlFor={configDiffsId}
+							className="text-sm font-medium text-secondary-900 dark:text-secondary-100"
+						>
+							Capture config file changes
+						</label>
+						<p className="mt-1 text-sm text-secondary-500 dark:text-white">
+							Agents send a redacted diff when an SSH, sudo, PAM, cron, preload
+							or systemd unit file changes. Passwords, keys and tokens are
+							hidden first, and password files are never read. The redacted
+							content of sudoers and cron files becomes visible to every user
+							who can view hosts and to API tokens. Turn this off to keep only
+							file hashes.
+						</p>
+					</div>
+					<button
+						type="button"
+						id={configDiffsId}
+						role="switch"
+						aria-checked={formData.securityConfigDiffsEnabled}
+						onClick={() =>
+							handleInputChange(
+								"securityConfigDiffsEnabled",
+								!formData.securityConfigDiffsEnabled,
+							)
+						}
+						className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-md border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 ${
+							formData.securityConfigDiffsEnabled
+								? "bg-primary-600 dark:bg-primary-500"
+								: "bg-secondary-200 dark:bg-secondary-600"
+						}`}
+					>
+						<span
+							className={`pointer-events-none inline-block h-5 w-5 transform rounded-md bg-white shadow ring-0 transition duration-200 ease-in-out ${
+								formData.securityConfigDiffsEnabled
+									? "translate-x-5"
+									: "translate-x-0"
 							}`}
 						/>
 					</button>

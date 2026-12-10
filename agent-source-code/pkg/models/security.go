@@ -10,6 +10,9 @@ type SecurityConfig struct {
 	Salt       string   `json:"salt"` // base64
 	SaltID     string   `json:"salt_id"`
 	IntervalS  int      `json:"interval_s"`
+	// ConfigDiffs lets the agent send redacted diffs of changed config and
+	// unit files. Older servers never send it, so they never get content.
+	ConfigDiffs bool `json:"config_diffs"`
 }
 
 // SecurityReport is the body of POST /api/v1/hosts/security/report (schema 1).

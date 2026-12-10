@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -302,7 +303,7 @@ func TestBudget(t *testing.T) {
 		t.Error("the day's counters must expire")
 	}
 	u, err := b.Usage(ctx, s)
-	if err != nil || len(u) != 6 || u[0].Feature != FeatureTriage || u[0].Used != 3500 || u[0].Limit != 4000 {
+	if err != nil || len(u) != len(usageOrder) || u[0].Feature != FeatureTriage || u[0].Used != 3500 || u[0].Limit != 4000 {
 		t.Errorf("usage %#v %v", u, err)
 	}
 	// The next day starts fresh, and the default context has its own key.
@@ -841,6 +842,9 @@ func TestBudgetNormalisedOverEnabledFeatures(t *testing.T) {
 	all := hintSettings()
 	var sum int64
 	for f := range Shares {
+		if slices.Contains(optInShares, f) && !optInOn(all, f) {
+			continue // off: it never runs, so its own share is not spent
+		}
 		sum += Limit(daily, f, all)
 	}
 	if sum > daily {
@@ -863,13 +867,89 @@ func TestUsageListsEveryFeature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief, FeatureAcceptHint, FeaturePatchPriority}
+	want := []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief, FeatureAcceptHint, FeaturePatchPriority,
+		FeatureConfigExplain, FeatureIncidentStory}
 	if len(u) != len(want) {
 		t.Fatalf("%#v", u)
 	}
 	for i, f := range want {
 		if u[i].Feature != f || u[i].Limit != Limit(100_000, f, hintSettings()) {
 			t.Errorf("row %d = %#v, want %s", i, u[i], f)
+		}
+	}
+}
+
+// --- config_explain and incident_story switches and budget ---
+
+func newFeatureSettings() *models.Settings {
+	s := settings()
+	s.AiConfigExplainEnabled = true
+	s.AiIncidentStoryEnabled = true
+	return s
+}
+
+func TestEnabledNewFeatures(t *testing.T) {
+	s := settings()
+	for _, f := range []string{FeatureConfigExplain, FeatureIncidentStory} {
+		if Enabled(s, f) {
+			t.Errorf("%s on without its own switch", f)
+		}
+	}
+	s = newFeatureSettings()
+	for _, f := range []string{FeatureConfigExplain, FeatureIncidentStory} {
+		if !Enabled(s, f) {
+			t.Errorf("%s off with its switch on", f)
+		}
+	}
+	s.AiInsightsEnabled = false
+	if Enabled(s, FeatureConfigExplain) || Enabled(s, FeatureIncidentStory) {
+		t.Error("on with AI Insights off")
+	}
+}
+
+func TestBudgetOptInSharesIncludeNewFeatures(t *testing.T) {
+	for _, f := range []string{FeatureConfigExplain, FeatureIncidentStory} {
+		if !slices.Contains(optInShares, f) || Shares[f] != 10 {
+			t.Errorf("%s: opt-in %v share %d", f, slices.Contains(optInShares, f), Shares[f])
+		}
+	}
+	const daily = 200_000
+	off := settings()
+	if got := Limit(daily, FeatureTriage, off); got != 80_000 {
+		t.Errorf("triage with every opt-in off = %d, want 80000", got)
+	}
+	on := newFeatureSettings()
+	if got := Limit(daily, FeatureTriage, on); got != daily*40/120 {
+		t.Errorf("triage with both new features on = %d", got)
+	}
+	if got := Limit(daily, FeatureConfigExplain, on); got != daily*10/120 {
+		t.Errorf("config explain = %d", got)
+	}
+}
+
+func TestOptInOnIncludesNewFeatures(t *testing.T) {
+	s := settings()
+	if optInOn(s, FeatureConfigExplain) || optInOn(s, FeatureIncidentStory) {
+		t.Error("on by default")
+	}
+	s.AiConfigExplainEnabled = true
+	if !optInOn(s, FeatureConfigExplain) || optInOn(s, FeatureIncidentStory) {
+		t.Error("config explain switch")
+	}
+	s.AiIncidentStoryEnabled = true
+	if !optInOn(s, FeatureIncidentStory) {
+		t.Error("incident story switch")
+	}
+}
+
+func TestUsageOrderIncludesNewFeatures(t *testing.T) {
+	n := len(usageOrder)
+	if n < 2 || usageOrder[n-2] != FeatureConfigExplain || usageOrder[n-1] != FeatureIncidentStory {
+		t.Errorf("%v", usageOrder)
+	}
+	for f := range Shares {
+		if !slices.Contains(usageOrder, f) {
+			t.Errorf("%s missing from usageOrder", f)
 		}
 	}
 }

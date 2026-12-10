@@ -19,6 +19,7 @@ import {
 } from "../../utils/api";
 import { HostAiHistory } from "./AiInsights";
 import { AUDIT_RULES, AUDIT_RULES_PATH } from "./auditRules";
+import { ConfigDiff } from "./ConfigDiff";
 import { EventContext } from "./EventContext";
 import { HostHealthCard } from "./HostHealthCard";
 import { HostPatchPriorityCard } from "./PatchPriorityCard";
@@ -337,9 +338,15 @@ const CONTEXT_TYPES = new Set([
 	"setuid_change",
 ]);
 
+// Event types whose captured file change "What changed?" shows.
+const DIFF_TYPES = new Set(["config_drift", "unit_change"]);
+
 function EventRow({ event, hostId, canManage, busy, onAccept, onResolve }) {
 	const open = !event.resolved_at;
 	const [showWhy, setShowWhy] = useState(false);
+	const [showDiff, setShowDiff] = useState(false);
+	// Captured changes exist for file events, open or resolved.
+	const hasDiff = DIFF_TYPES.has(event.type) && !!hostId;
 	// Facts exist for open, acceptable events of the fact types. The panel
 	// sits under the event text, away from the Accept button, which it never
 	// touches.
@@ -392,6 +399,19 @@ function EventRow({ event, hostId, canManage, busy, onAccept, onResolve }) {
 						eventId={event.id}
 						canAsk={canManage && open && !!event.acceptable}
 					/>
+				)}
+				{hasDiff && (
+					<button
+						type="button"
+						className="mt-1 block text-xs text-primary-600 hover:underline dark:text-primary-400"
+						aria-expanded={showDiff}
+						onClick={() => setShowDiff((v) => !v)}
+					>
+						What changed?
+					</button>
+				)}
+				{hasDiff && showDiff && (
+					<ConfigDiff hostId={hostId} eventId={event.id} canAsk />
 				)}
 			</div>
 			{canManage && open && (

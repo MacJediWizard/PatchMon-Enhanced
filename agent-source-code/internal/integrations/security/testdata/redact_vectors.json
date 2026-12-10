@@ -1,0 +1,272 @@
+[
+	{
+		"name": "crypt sha512",
+		"path": "/etc/cron.d/x",
+		"in": "echo 'root:$6$saltsalt$abcdefghijklmnop' > /tmp/x",
+		"out": "echo 'root:[REDACTED]' > /tmp/x"
+	},
+	{
+		"name": "crypt yescrypt",
+		"path": "/etc/cron.d/x",
+		"in": "# old $y$j9T$abc$defghijk",
+		"out": "# old [REDACTED]"
+	},
+	{
+		"name": "crypt bcrypt",
+		"path": "/etc/cron.d/x",
+		"in": "# hash $2b$12$abcdefghijklmnopqrstuv",
+		"out": "# hash [REDACTED]"
+	},
+	{
+		"name": "crypt argon2id",
+		"path": "/etc/cron.d/x",
+		"in": "# hash $argon2id$v=19$m=65536,t=3$c2FsdA$aGFzaA",
+		"out": "# hash [REDACTED]"
+	},
+	{
+		"name": "authorization header",
+		"path": "/etc/cron.d/x",
+		"in": "0 * * * * root curl -H \"Authorization: Bearer abcdefghijkl\" https://a.example/api",
+		"out": "0 * * * * root curl -H \"Authorization: [REDACTED]"
+	},
+	{
+		"name": "bearer word",
+		"path": "/etc/cron.d/x",
+		"in": "0 * * * * root echo bearer abcdefgh1234",
+		"out": "0 * * * * root echo bearer [REDACTED]"
+	},
+	{
+		"name": "custom auth header",
+		"path": "/etc/cron.d/x",
+		"in": "0 * * * * root curl -H \"X-Auth-Token: v\" https://a.example/",
+		"out": "0 * * * * root curl -H \"X-Auth-Token: [REDACTED] https://a.example/"
+	},
+	{
+		"name": "api key header",
+		"path": "/etc/cron.d/x",
+		"in": "X-Api-Key: v",
+		"out": "X-Api-Key: [REDACTED]"
+	},
+	{
+		"name": "url userinfo",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://bob:hunter2@backup.example/x",
+		"out": "0 1 * * * root curl https://bob:[REDACTED]@backup.example/x"
+	},
+	{
+		"name": "curl user",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl -u bob:hunter2 https://a.example/",
+		"out": "0 1 * * * root curl -u bob:[REDACTED] https://a.example/"
+	},
+	{
+		"name": "slack webhook",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl -X POST https://hooks.slack.com/services/T000/B000/XXXX",
+		"out": "0 1 * * * root curl -X POST https://hooks.slack.com/services/[REDACTED]/[REDACTED]/[REDACTED]"
+	},
+	{
+		"name": "discord webhook",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://discord.com/api/webhooks/123/abc",
+		"out": "0 1 * * * root curl https://discord.com/api/webhooks/[REDACTED]/[REDACTED]"
+	},
+	{
+		"name": "telegram bot",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://api.telegram.org/bot123456:AAHabc/sendMessage",
+		"out": "0 1 * * * root curl https://api.telegram.org/[REDACTED]/sendMessage"
+	},
+	{
+		"name": "hc-ping",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://hc-ping.com/1234-abcd",
+		"out": "0 1 * * * root curl https://hc-ping.com/[REDACTED]"
+	},
+	{
+		"name": "query key",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://maps.example/api?key=abc",
+		"out": "0 1 * * * root curl https://maps.example/api?key=[REDACTED]"
+	},
+	{
+		"name": "query sig",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://x.example/a?sv=1&sig=xyz",
+		"out": "0 1 * * * root curl https://x.example/a?sv=1&sig=[REDACTED]"
+	},
+	{
+		"name": "query token",
+		"path": "/etc/cron.d/x",
+		"in": "0 1 * * * root curl https://x.example/a?token=abc",
+		"out": "0 1 * * * root curl https://x.example/a?token=[REDACTED]"
+	},
+	{
+		"name": "plain path kept",
+		"path": "/etc/cron.d/x",
+		"in": "*/5 * * * * root /usr/bin/x",
+		"out": "*/5 * * * * root /usr/bin/x"
+	},
+	{
+		"name": "mysql -p",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root mysql -pSECRET db",
+		"out": "0 2 * * * root mysql -p[REDACTED] db"
+	},
+	{
+		"name": "mysqldump -p",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root mysqldump -u root -pSECRET db > /backup/db.sql",
+		"out": "0 2 * * * root mysqldump -u root -p[REDACTED] db > /backup/db.sql"
+	},
+	{
+		"name": "bare mysql -p kept",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root mysql -p db",
+		"out": "0 2 * * * root mysql -p db"
+	},
+	{
+		"name": "sshpass -p",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root sshpass -p secret ssh host",
+		"out": "0 2 * * * root sshpass -p [REDACTED] ssh host"
+	},
+	{
+		"name": "sshpass -e kept",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root sshpass -e ssh host",
+		"out": "0 2 * * * root sshpass -e ssh host"
+	},
+	{
+		"name": "password flag",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root tool --password=x",
+		"out": "0 2 * * * root tool --password=[REDACTED]"
+	},
+	{
+		"name": "password flag space",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root tool --password x",
+		"out": "0 2 * * * root tool --password [REDACTED]"
+	},
+	{
+		"name": "unit environment",
+		"path": "/etc/systemd/system/app.service",
+		"in": "Environment=DB_PASSWORD=x",
+		"out": "Environment=DB_PASSWORD=[REDACTED]"
+	},
+	{
+		"name": "export api key",
+		"path": "/etc/cron.d/x",
+		"in": "export API_KEY=x",
+		"out": "export API_KEY=[REDACTED]"
+	},
+	{
+		"name": "token flag",
+		"path": "/etc/cron.d/x",
+		"in": "0 2 * * * root tool --token=x",
+		"out": "0 2 * * * root tool --token=[REDACTED]"
+	},
+	{
+		"name": "psk directive",
+		"path": "/etc/cron.d/vpn",
+		"in": "psk \"x\"",
+		"out": "psk [REDACTED]"
+	},
+	{
+		"name": "all digits password",
+		"path": "/etc/cron.d/x",
+		"in": "DB_PASSWORD=123456",
+		"out": "DB_PASSWORD=[REDACTED]"
+	},
+	{
+		"name": "safe passwd_tries",
+		"path": "/etc/sudoers",
+		"in": "Defaults passwd_tries=3",
+		"out": "Defaults passwd_tries=3"
+	},
+	{
+		"name": "safe port",
+		"path": "/etc/ssh/sshd_config",
+		"in": "Port 2222",
+		"out": "Port 2222"
+	},
+	{
+		"name": "safe retry",
+		"path": "/etc/pam.d/common-auth",
+		"in": "password requisite pam_pwquality.so retry=3",
+		"out": "password requisite pam_pwquality.so retry=3"
+	},
+	{
+		"name": "keep PasswordAuthentication",
+		"path": "/etc/ssh/sshd_config",
+		"in": "PasswordAuthentication no",
+		"out": "PasswordAuthentication no"
+	},
+	{
+		"name": "keep PermitRootLogin",
+		"path": "/etc/ssh/sshd_config",
+		"in": "PermitRootLogin prohibit-password",
+		"out": "PermitRootLogin prohibit-password"
+	},
+	{
+		"name": "keep PermitEmptyPasswords",
+		"path": "/etc/ssh/sshd_config",
+		"in": "PermitEmptyPasswords yes",
+		"out": "PermitEmptyPasswords yes"
+	},
+	{
+		"name": "keep pam unix",
+		"path": "/etc/pam.d/common-auth",
+		"in": "password [success=1 default=ignore] pam_unix.so obscure sha512",
+		"out": "password [success=1 default=ignore] pam_unix.so obscure sha512"
+	},
+	{
+		"name": "keep pam permit",
+		"path": "/etc/pam.d/sudo",
+		"in": "password required pam_permit.so",
+		"out": "password required pam_permit.so"
+	},
+	{
+		"name": "keep sudoers nopasswd",
+		"path": "/etc/sudoers.d/alice",
+		"in": "alice ALL=(ALL:ALL) NOPASSWD: ALL",
+		"out": "alice ALL=(ALL:ALL) NOPASSWD: ALL"
+	},
+	{
+		"name": "keep defaults authenticate",
+		"path": "/etc/sudoers",
+		"in": "Defaults !authenticate",
+		"out": "Defaults !authenticate"
+	},
+	{
+		"name": "keep env_keep",
+		"path": "/etc/sudoers",
+		"in": "Defaults env_keep += \"LD_PRELOAD\"",
+		"out": "Defaults env_keep += \"LD_PRELOAD\""
+	},
+	{
+		"name": "keep generator path",
+		"path": "/etc/systemd/system/x.service",
+		"in": "/usr/lib/systemd/system-generators",
+		"out": "/usr/lib/systemd/system-generators"
+	},
+	{
+		"name": "pam secret arg",
+		"path": "/etc/pam.d/sshd",
+		"in": "auth required pam_foo.so secret=x",
+		"out": "auth required pam_foo.so secret=[REDACTED]"
+	},
+	{
+		"name": "ssh key blob",
+		"path": "/etc/cron.d/x",
+		"in": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl user@h",
+		"out": "ssh-ed25519 [REDACTED] user@h"
+	},
+	{
+		"name": "hex blob",
+		"path": "/etc/cron.d/x",
+		"in": "checksum da39a3ee5e6b4b0d3255bfef95601890afd80709",
+		"out": "checksum [REDACTED]"
+	}
+]

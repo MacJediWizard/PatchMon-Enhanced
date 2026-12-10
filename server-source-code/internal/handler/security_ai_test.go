@@ -17,10 +17,22 @@ import (
 )
 
 type fakeAdvisor struct {
-	run         *insights.Run
-	cached      bool
-	hints, note int
-	gotDigest   string
+	run                         *insights.Run
+	cached                      bool
+	hints, note, explain, story int
+	gotDigest                   string
+}
+
+func (f *fakeAdvisor) ConfigExplain(_ context.Context, _ *database.DB, _ string, c *store.SecurityEventContext) (*insights.Run, bool) {
+	f.explain++
+	f.gotDigest = c.ExplainDigest
+	return f.run, f.cached
+}
+
+func (f *fakeAdvisor) IncidentStory(_ context.Context, _ *database.DB, _ string, tl *store.SecurityIncidentTimeline) (*insights.Run, bool) {
+	f.story++
+	f.gotDigest = tl.Digest
+	return f.run, f.cached
 }
 
 func (f *fakeAdvisor) AcceptHint(_ context.Context, _ *database.DB, _ string, c *store.SecurityEventContext) (*insights.Run, bool) {
@@ -361,5 +373,259 @@ func TestFleetPatchPriorityLimitBounds(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) || strings.Contains(rec.Body.String(), `"ai_`) {
 			t.Errorf("%q: %d %s", q, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// Config diffs and incident timelines (PR C).
+
+const driftAfter = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+// driftEvent adds an open config_drift event on h1 with a captured ok diff.
+func (e *secAIEnv) driftEvent(id string) {
+	e.t.Helper()
+	e.event(id, "config_drift", `{"path":"/etc/cron.d/backup","sha256":"`+driftAfter+`"}`)
+	e.sql(`INSERT INTO host_security_config_diffs (id, host_id, path, source, sha256_before, sha256_after, status, lines, added, removed)
+		VALUES ($1, 'h1', '/etc/cron.d/backup', 'config', $2, $3, 'ok',
+		'[{"op":"-","n":1,"text":"0 1 * * * root /usr/bin/backup"},{"op":"+","n":1,"text":"0 1 * * * root /tmp/x.sh"}]', 1, 1)`,
+		"d-"+id, strings.Repeat("a", 64), driftAfter)
+}
+
+func (e *secAIEnv) storyOn(explain, story bool) {
+	e.t.Helper()
+	e.sql(`UPDATE settings SET ai_enabled = true, ai_provider = 'openai', ai_api_key = 'stored', ai_insights_enabled = true,
+		ai_config_explain_enabled = $1, ai_incident_story_enabled = $2`, explain, story)
+}
+
+// incident adds an incident on h1 with AI-written text and member e1.
+func (e *secAIEnv) incident(id string) {
+	e.t.Helper()
+	e.sql(`INSERT INTO security_incidents (id, kind, indicator, host_ids, event_ids, first_seen, last_seen, ai_title, ai_summary)
+		VALUES ($1, 'config_change', '/etc/cron.d/backup', '{h1}', '{e1}', now() - interval '10 minutes', now(), 'AI Title Text', 'AI Summary Text')`, id)
+}
+
+func asToken(ctx context.Context) context.Context { return middleware.WithApiTokenID(ctx, "tok1") }
+
+func TestEventContextConfigDiffNoAIForToken(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.storyOn(true, false)
+	e.driftEvent("e1")
+	e.sql(`INSERT INTO ai_runs (id, feature, status, subject_type, subject_id, output) VALUES ('x1', 'config_explain', 'ok', 'security_event', 'e1', '{"verdict":"weakens","items":[]}')`)
+	rec := e.req(e.sec.EventContext, "GET", "/", "", ev("h1", "e1"), asToken)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `"config_diffs":[{`) || !strings.Contains(body, `"explain_eligible":true`) {
+		t.Fatalf("token gets the diff: %d %s", rec.Code, body)
+	}
+	if strings.Contains(body, `"ai_`) || strings.Contains(body, "weakens") {
+		t.Fatalf("token gets AI: %s", body)
+	}
+	if rec := e.req(e.sec.EventContext, "GET", "/", "", ev("h1", "e1"), noAIModule); strings.Contains(rec.Body.String(), `"ai_`) {
+		t.Fatalf("no ai module gets AI: %s", rec.Body.String())
+	}
+}
+
+func TestEventContextConfigDiffAIAttachedForUser(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.driftEvent("e1")
+	c, err := store.NewSecurityStore(e.d).EventContext(e.ctx, "h1", "e1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.sql(`INSERT INTO ai_runs (id, feature, status, subject_type, subject_id, output, input_digest)
+		VALUES ('x1', 'config_explain', 'ok', 'security_event', 'e1', '{"verdict":"weakens","items":[]}', $1)`, c.ExplainDigest)
+	type reply struct {
+		Available *bool            `json:"ai_explain_available"`
+		Stale     *bool            `json:"ai_explain_stale"`
+		Explain   *store.AIRunView `json:"ai_explain"`
+	}
+	get := func() (reply, string) {
+		rec := e.req(e.sec.EventContext, "GET", "/", "", ev("h1", "e1"), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+		return decode[reply](t, rec), rec.Body.String()
+	}
+	e.storyOn(false, false)
+	if got, body := get(); got.Available == nil || *got.Available || got.Explain != nil || strings.Contains(body, "weakens") {
+		t.Fatalf("switch off: %s", body)
+	}
+	e.storyOn(true, false)
+	if got, body := get(); got.Available == nil || !*got.Available || got.Explain == nil || got.Explain.ID != "x1" || got.Stale == nil || *got.Stale {
+		t.Fatalf("switch on: %s", body)
+	}
+	e.sql(`UPDATE ai_runs SET input_digest = 'old' WHERE id = 'x1'`)
+	if got, body := get(); got.Stale == nil || !*got.Stale {
+		t.Fatalf("stale: %s", body)
+	}
+}
+
+func TestConfigExplainNow409WhenOff(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.driftEvent("e1")
+	rec := e.req(e.h.ConfigExplainNow, "POST", "/", "", ev("h1", "e1"), nil)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Change explanations are off") || e.adv.explain != 1 {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	e.adv.run = &insights.Run{ID: "x9", Feature: insights.FeatureConfigExplain, Status: insights.StatusOK,
+		Output: &insights.Output{Verdict: insights.VerdictUnclear, Downgraded: true, ModelVerdict: insights.VerdictNeutral}}
+	rec = e.req(e.h.ConfigExplainNow, "POST", "/", "", ev("h1", "e1"), nil)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `"x9"`) || !strings.Contains(body, `"downgraded":true`) || !strings.Contains(body, `"model_verdict":"neutral"`) || e.adv.gotDigest == "" {
+		t.Fatalf("run: %d %s", rec.Code, body)
+	}
+}
+
+func TestConfigExplainNow409NotEligible(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.storyOn(true, false)
+	// No captured diff.
+	e.event("e1", "config_drift", `{"path":"/etc/cron.d/backup","sha256":"`+driftAfter+`"}`)
+	// Not a config event at all.
+	e.event("e2", "new_outbound", outboundEvidence)
+	for _, id := range []string{"e1", "e2"} {
+		rec := e.req(e.h.ConfigExplainNow, "POST", "/", "", ev("h1", id), nil)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "There is no captured change to explain for this event.") {
+			t.Fatalf("%s: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+	if e.adv.explain != 0 {
+		t.Fatalf("advisor called %d times", e.adv.explain)
+	}
+}
+
+func TestConfigExplainNowRateLimited(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.driftEvent("e1")
+	e.adv.run = &insights.Run{ID: "x1", Feature: insights.FeatureConfigExplain, Status: insights.StatusOK}
+	for range rateLimitMax {
+		_ = e.req(e.h.ConfigExplainNow, "POST", "/", "", ev("h1", "e1"), nil)
+	}
+	calls := e.adv.explain
+	if rec := e.req(e.h.ConfigExplainNow, "POST", "/", "", ev("h1", "e1"), nil); rec.Code != http.StatusTooManyRequests || e.adv.explain != calls {
+		t.Fatalf("over the limit: %d, calls %d -> %d", rec.Code, calls, e.adv.explain)
+	}
+}
+
+func TestConfigExplainNow404WrongHost(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.driftEvent("e1")
+	for _, p := range []map[string]string{ev("h2", "e1"), ev("h1", "nope")} {
+		if rec := e.req(e.h.ConfigExplainNow, "POST", "/", "", p, nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("%v: %d", p, rec.Code)
+		}
+	}
+	if e.adv.explain != 0 {
+		t.Fatal("advisor called")
+	}
+}
+
+func TestIncidentTimelineHandler404(t *testing.T) {
+	e := newSecAIEnv(t)
+	if rec := e.req(e.sec.IncidentTimeline, "GET", "/", "", map[string]string{"id": "nope"}, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("timeline: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.req(e.h.IncidentStoryNow, "POST", "/", "", map[string]string{"id": "nope"}, nil); rec.Code != http.StatusNotFound || e.adv.story != 0 {
+		t.Fatalf("story: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestIncidentTimelineNoAIForToken(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.storyOn(false, true)
+	e.event("e1", "config_drift", `{"path":"/etc/cron.d/backup"}`)
+	e.incident("i1")
+	e.sql(`INSERT INTO ai_runs (id, feature, status, subject_type, subject_id, output) VALUES ('s1', 'incident_story', 'ok', 'security_incident', 'i1', '{"items":[{"text":"Story Text","cited_ids":["e1"]}]}')`)
+
+	// A session sees the AI text; this proves the token check is not vacuous.
+	rec := e.req(e.sec.IncidentTimeline, "GET", "/", "", map[string]string{"id": "i1"}, nil)
+	if body := rec.Body.String(); rec.Code != http.StatusOK || !strings.Contains(body, `"ai_story":{`) || !strings.Contains(body, "AI Title Text") {
+		t.Fatalf("session: %d %s", rec.Code, body)
+	}
+	for name, mod := range map[string]func(context.Context) context.Context{"token": asToken, "no ai module": noAIModule} {
+		rec := e.req(e.sec.IncidentTimeline, "GET", "/", "", map[string]string{"id": "i1"}, mod)
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, `"entries":[{`) {
+			t.Fatalf("%s: %d %s", name, rec.Code, body)
+		}
+		for _, bad := range []string{`"ai_story`, "AI Title Text", "AI Summary Text", "Story Text"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("%s: body has %q: %s", name, bad, body)
+			}
+		}
+		if !strings.Contains(body, `"ai_title":null`) || !strings.Contains(body, `"ai_summary":null`) {
+			t.Errorf("%s: incident ai fields not null: %s", name, body)
+		}
+	}
+}
+
+func TestFleetSummaryNoAITextForToken(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.event("e1", "config_drift", `{"path":"/etc/cron.d/backup"}`)
+	e.incident("i1")
+	rec := e.req(e.sec.GetFleetSummary, "GET", "/security/summary", "", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "AI Title Text") {
+		t.Fatalf("session: %d %s", rec.Code, rec.Body.String())
+	}
+	for name, mod := range map[string]func(context.Context) context.Context{"token": asToken, "no ai module": noAIModule} {
+		rec := e.req(e.sec.GetFleetSummary, "GET", "/security/summary", "", nil, mod)
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, `"id":"i1"`) {
+			t.Fatalf("%s: %d %s", name, rec.Code, body)
+		}
+		if strings.Contains(body, "AI Title Text") || strings.Contains(body, "AI Summary Text") {
+			t.Errorf("%s: AI text leaked: %s", name, body)
+		}
+	}
+}
+
+func TestIncidentStoryNow409WhenOff(t *testing.T) {
+	e := newSecAIEnv(t)
+	e.event("e1", "config_drift", `{"path":"/etc/cron.d/backup"}`)
+	e.incident("i1")
+	rec := e.req(e.h.IncidentStoryNow, "POST", "/", "", map[string]string{"id": "i1"}, nil)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Incident stories are off. Turn on AI Insights and Incident stories in AI settings.") || e.adv.story != 1 {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	e.adv.run = &insights.Run{ID: "s9", Feature: insights.FeatureIncidentStory, Status: insights.StatusOK}
+	e.adv.cached = true
+	rec = e.req(e.h.IncidentStoryNow, "POST", "/", "", map[string]string{"id": "i1"}, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"s9"`) || !strings.Contains(rec.Body.String(), `"cached":true`) || e.adv.gotDigest == "" {
+		t.Fatalf("run: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAISettingsRoundTripNewToggles(t *testing.T) {
+	e := newAITestEnv(t)
+	e.h.aiSvc = ai.NewService(nil)
+	got := decode[map[string]any](t, e.call(e.h.GetSettings, http.MethodGet, "/ai/settings", "", ""))
+	if got["ai_config_explain_enabled"] != false || got["ai_incident_story_enabled"] != false {
+		t.Fatalf("defaults: %+v", got)
+	}
+	rec := e.call(e.h.UpdateSettings, http.MethodPut, "/ai/settings", `{"ai_config_explain_enabled":true,"ai_incident_story_enabled":true}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	got = decode[map[string]any](t, rec)
+	if got["ai_config_explain_enabled"] != true || got["ai_incident_story_enabled"] != true {
+		t.Fatalf("saved: %+v", got)
+	}
+	got = decode[map[string]any](t, e.call(e.h.UpdateSettings, http.MethodPut, "/ai/settings", `{"ai_incident_story_enabled":false}`, ""))
+	if got["ai_config_explain_enabled"] != true || got["ai_incident_story_enabled"] != false {
+		t.Fatalf("partial update: %+v", got)
+	}
+	got = decode[map[string]any](t, e.call(e.h.GetSettings, http.MethodGet, "/ai/settings", "", ""))
+	if got["ai_config_explain_enabled"] != true || got["ai_incident_story_enabled"] != false {
+		t.Fatalf("read back: %+v", got)
+	}
+}
+
+func TestAIOverviewNewBooleans(t *testing.T) {
+	e := newAITestEnv(t)
+	e.sql(`UPDATE settings SET ai_enabled = true, ai_insights_enabled = true, ai_config_explain_enabled = true, ai_incident_story_enabled = false`)
+	got := decode[aiOverviewReply](t, e.call(e.h.AIOverview, http.MethodGet, "/security/ai-overview", "", ""))
+	if v, ok := got.AI["config_explain_enabled"]; !ok || !v {
+		t.Errorf("config_explain_enabled %v", got.AI)
+	}
+	if v, ok := got.AI["incident_story_enabled"]; !ok || v {
+		t.Errorf("incident_story_enabled %v", got.AI)
 	}
 }

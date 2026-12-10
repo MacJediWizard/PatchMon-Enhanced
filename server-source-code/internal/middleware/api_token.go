@@ -60,6 +60,11 @@ func ApiTokenID(ctx context.Context) (string, bool) {
 	return id, ok && id != ""
 }
 
+// WithApiTokenID marks ctx as authenticated by the user API token id.
+func WithApiTokenID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, apiTokenIDKey{}, id)
+}
+
 func apiTokenScopes(ctx context.Context) ([]string, bool) {
 	scopes, ok := ctx.Value(apiTokenScopesKey{}).([]string)
 	return scopes, ok
@@ -144,6 +149,6 @@ func serveWithApiToken(tokens *store.UserApiTokenStore, log *slog.Logger, next h
 	ctx := context.WithValue(r.Context(), UserIDKey, row.UID)
 	ctx = context.WithValue(ctx, UserRoleKey, row.URole)
 	ctx = context.WithValue(ctx, apiTokenScopesKey{}, row.Scopes)
-	ctx = context.WithValue(ctx, apiTokenIDKey{}, row.ID)
+	ctx = WithApiTokenID(ctx, row.ID)
 	next.ServeHTTP(w, r.WithContext(ctx))
 }

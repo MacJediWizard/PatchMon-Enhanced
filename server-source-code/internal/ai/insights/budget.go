@@ -24,14 +24,17 @@ var Shares = map[string]int{
 	FeatureBrief:         15,
 	FeatureAcceptHint:    10,
 	FeaturePatchPriority: 10,
+	FeatureConfigExplain: 10,
+	FeatureIncidentStory: 10,
 }
 
 // optInShares are features whose share counts only while they are on, so
 // turning them off leaves the original four exactly where they were.
-var optInShares = []string{FeatureAcceptHint, FeaturePatchPriority}
+var optInShares = []string{FeatureAcceptHint, FeaturePatchPriority, FeatureConfigExplain, FeatureIncidentStory}
 
 // usageOrder is the fixed order Usage reports features in.
-var usageOrder = []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief, FeatureAcceptHint, FeaturePatchPriority}
+var usageOrder = []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief, FeatureAcceptHint, FeaturePatchPriority,
+	FeatureConfigExplain, FeatureIncidentStory}
 
 // budgetTTL keeps a day's counters a little past midnight UTC so a call that
 // straddles midnight can still settle.
@@ -68,6 +71,10 @@ func optInOn(s *models.Settings, feature string) bool {
 		return s.AiAcceptHintsEnabled
 	case FeaturePatchPriority:
 		return s.AiPatchPriorityEnabled
+	case FeatureConfigExplain:
+		return s.AiConfigExplainEnabled
+	case FeatureIncidentStory:
+		return s.AiIncidentStoryEnabled
 	}
 	return false
 }

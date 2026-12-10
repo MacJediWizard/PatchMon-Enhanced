@@ -784,3 +784,90 @@ func (a *AIInsights) PatchNote(ctx context.Context, d *database.DB, tenantHost s
 	saveRunDigest(context.WithoutCancel(ctx), d.Queries, r, p.Digest, a.log)
 	return &r, false
 }
+
+// ConfigExplain asks the AI to explain the captured change behind a
+// config_drift or unit_change event. It returns nil when change
+// explanations are off or there is nothing to explain, and cached is true
+// when the change has not moved since the last answer. The answer is shown
+// under the diff; nothing here accepts, reverts or changes anything.
+func (a *AIInsights) ConfigExplain(ctx context.Context, d *database.DB, tenantHost string, c *store.SecurityEventContext) (run *insights.Run, cached bool) {
+	s, on := a.featureOn(ctx, d, insights.FeatureConfigExplain)
+	if !on || c == nil || !c.ExplainEligible {
+		return nil, false
+	}
+	diff := c.CurrentDiff()
+	if diff == nil {
+		return nil, false
+	}
+	if r := cachedRun(ctx, d, insights.FeatureConfigExplain, insights.SubjectEvent, c.EventID, c.ExplainDigest); r != nil {
+		return r, true
+	}
+	names, err := hostNames(ctx, d.Queries)
+	if err != nil {
+		a.log.Warn("ai: config explain host names failed", "error", err)
+		return nil, false
+	}
+	ev := eventFromView(c.HostID, c.Event())
+	pkg, _ := ev.Evidence["pkg"].(string)
+	in := insights.ConfigExplainInput{
+		Event: ev, PathKind: security.PathKind(diff.Path, diff.Source == "unit"), Path: diff.Path, Pkg: pkg,
+		Truncated: diff.Truncated, Redacted: diff.Redacted,
+	}
+	for _, l := range diff.Lines {
+		in.Lines = append(in.Lines, insights.DiffLine{Op: l.Op, N: l.N, Text: l.Text})
+	}
+	for _, f := range diff.Flags {
+		in.Flags = append(in.Flags, insights.ConfigFlagIn{Code: f.Code, Line: f.Line})
+	}
+	r := a.engine(tenantHost).ConfigExplain(ctx, s, in, insights.NewAliaser(names))
+	saveRunDigest(context.WithoutCancel(ctx), d.Queries, r, c.ExplainDigest, a.log)
+	return &r, false
+}
+
+// IncidentStory asks the AI to narrate an incident's timeline. The order,
+// stages and patterns all come from the timeline; the story only describes
+// them. It returns nil when incident stories are off.
+func (a *AIInsights) IncidentStory(ctx context.Context, d *database.DB, tenantHost string, tl *store.SecurityIncidentTimeline) (run *insights.Run, cached bool) {
+	s, on := a.featureOn(ctx, d, insights.FeatureIncidentStory)
+	if !on || tl == nil {
+		return nil, false
+	}
+	if r := cachedRun(ctx, d, insights.FeatureIncidentStory, insights.SubjectIncident, tl.Incident.ID, tl.Digest); r != nil {
+		return r, true
+	}
+	names, err := hostNames(ctx, d.Queries)
+	if err != nil {
+		a.log.Warn("ai: incident story host names failed", "error", err)
+		return nil, false
+	}
+	r := a.engine(tenantHost).IncidentStory(ctx, s, storyInput(tl), insights.NewAliaser(names))
+	saveRunDigest(context.WithoutCancel(ctx), d.Queries, r, tl.Digest, a.log)
+	return &r, false
+}
+
+// storyInput converts a timeline. Folded brute-force rows are not sent.
+func storyInput(tl *store.SecurityIncidentTimeline) insights.StoryInput {
+	in := insights.StoryInput{
+		IncidentID: tl.Incident.ID, Kind: tl.Incident.Kind, Indicator: tl.Incident.Indicator,
+		HostIDs: tl.Incident.HostIDs, Truncated: tl.Truncated,
+	}
+	for _, e := range tl.Entries {
+		if e.Folded > 0 || e.EventID == "" {
+			continue
+		}
+		var evidence map[string]any
+		_ = json.Unmarshal(e.Evidence, &evidence)
+		in.Events = append(in.Events, insights.StoryEvent{
+			Event: insights.Event{
+				ID: e.EventID, HostID: e.HostID, Type: e.Type, Severity: e.Severity, Evidence: evidence,
+				FirstSeen: e.FirstSeen, LastSeen: e.LastSeen, Count: int(e.Count), Resolved: e.ResolvedAt != nil,
+			},
+			HostID: e.HostID, Stage: e.Stage, Member: e.Member,
+			OffsetMin: max(0, int(e.At.Sub(tl.WindowStart).Minutes())), Ongoing: e.Ongoing,
+		})
+	}
+	for _, p := range tl.Patterns {
+		in.Patterns = append(in.Patterns, insights.StoryPattern{ID: p.ID, Code: p.Code, EventIDs: p.EventIDs})
+	}
+	return in
+}

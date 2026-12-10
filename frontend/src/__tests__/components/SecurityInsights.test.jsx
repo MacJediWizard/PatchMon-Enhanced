@@ -24,6 +24,8 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		dismissAiReview: vi.fn(),
 		briefNow: vi.fn(),
 		getPatchPriority: vi.fn(),
+		getIncidentTimeline: vi.fn(),
+		askIncidentStory: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -305,6 +307,52 @@ describe("SecurityInsights", () => {
 		const [sshBadge, suidBadge] = screen.getAllByText("Open");
 		expect(sshBadge.className).toMatch(/bg-warning-50/);
 		expect(suidBadge.className).toMatch(/bg-red-50/);
+	});
+
+	it("incident Show timeline toggle", async () => {
+		securityAPI.getSummary.mockResolvedValue({
+			data: summary({
+				incidents: [
+					{
+						id: "inc-1",
+						kind: "tmp_program",
+						indicator: "abc123",
+						host_ids: ["h-high", "h-stale"],
+						host_names: ["web-1", "db-1"],
+						event_count: 2,
+						first_seen: now,
+						last_seen: now,
+						status: "open",
+						resolved_at: null,
+					},
+				],
+			}),
+		});
+		securityAPI.getIncidentTimeline.mockResolvedValue({
+			data: {
+				window_start: now,
+				window_end: now,
+				entries: [],
+				patterns: [],
+				stages: {},
+				truncated: false,
+			},
+		});
+		renderWith(<SecurityInsights />);
+		const toggle = await screen.findByRole("button", { name: "Show timeline" });
+		expect(toggle).toHaveAttribute("aria-expanded", "false");
+		expect(securityAPI.getIncidentTimeline).not.toHaveBeenCalled();
+		fireEvent.click(toggle);
+		expect(
+			await screen.findByText("No events in this window."),
+		).toBeInTheDocument();
+		expect(securityAPI.getIncidentTimeline).toHaveBeenCalledWith("inc-1");
+		const hide = screen.getByRole("button", { name: "Hide timeline" });
+		expect(hide).toHaveAttribute("aria-expanded", "true");
+		fireEvent.click(hide);
+		await waitFor(() =>
+			expect(screen.queryByTestId("incident-timeline")).toBeNull(),
+		);
 	});
 
 	it("says when nothing is shared across hosts", async () => {

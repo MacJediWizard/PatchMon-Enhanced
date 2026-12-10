@@ -170,6 +170,9 @@ type secConfig struct {
 	Owner        string     `json:"owner"`
 	Pkg          string     `json:"pkg"`
 	PkgChangedAt *time.Time `json:"pkg_changed_at"`
+	// Diff is the redacted change since the agent's last accepted copy, sent
+	// only when change capture is on. Older agents never send it.
+	Diff *security.ConfigDiff `json:"diff"`
 }
 
 type secProcessData struct {
@@ -254,6 +257,8 @@ type SecurityIngestResult struct {
 	// RecordActivity is true for the first report in a clock hour, so Agent
 	// Activity gets one row per host per hour instead of one per report.
 	RecordActivity bool `json:"-"`
+	// diffs are the checked config changes Ingest stores after the events.
+	diffs []db.InsertHostSecurityConfigDiffParams
 }
 
 // SecuritySettings is a host's watchdog configuration.
@@ -268,6 +273,9 @@ type SecurityAgentConfig struct {
 	Salt       string   `json:"salt"` // base64
 	SaltID     string   `json:"salt_id"`
 	IntervalS  int      `json:"interval_s"`
+	// ConfigDiffs lets the agent read watched files and send redacted
+	// changes. Older agents ignore it.
+	ConfigDiffs bool `json:"config_diffs"`
 }
 
 // SecurityStore persists host security watchdog data.
@@ -349,11 +357,16 @@ func (s *SecurityStore) AgentConfig(ctx context.Context, hostID string) (*Securi
 		return nil, err
 	}
 	names := slices.Sorted(maps.Keys(parseCollectors(row.SecurityCollectors)))
+	diffsOn, err := d.Queries.GetSecurityConfigDiffsEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &SecurityAgentConfig{
-		Collectors: names,
-		Salt:       base64.StdEncoding.EncodeToString(salt.Salt),
-		SaltID:     salt.SaltID,
-		IntervalS:  DefaultSecurityIntervalS,
+		Collectors:  names,
+		Salt:        base64.StdEncoding.EncodeToString(salt.Salt),
+		SaltID:      salt.SaltID,
+		IntervalS:   DefaultSecurityIntervalS,
+		ConfigDiffs: diffsOn,
 	}, nil
 }
 
@@ -1097,6 +1110,7 @@ func (s *SecurityStore) Ingest(ctx context.Context, hostID string, rep *Security
 	if err != nil {
 		return nil, err
 	}
+	insertConfigDiffs(ctx, tx, q, res.diffs)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -1189,6 +1203,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	res := &SecurityIngestResult{Accepted: true, NextIntervalS: DefaultSecurityIntervalS, ExpectedSaltID: salt.SaltID}
 	metrics := map[string]float64{}
 	var events []secEvent
+	var diffs []secConfigDiff      // config changes whose events this report writes
 	var touch, refresh [][2]string // (kind, key)
 	observed := map[string]bool{}  // collectors whose full state this report shows
 	listening := map[int]bool{}    // TCP ports this host listens on, from this report
@@ -1521,6 +1536,10 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				clean = false
 				events = append(events, secEvent{"config_drift", "warning", "cfg:" + hostID + ":" + cf.Path,
 					map[string]any{"path": cf.Path, "sha256": cf.SHA256, "mode": cf.Mode, "owner": cf.Owner, "pkg": cf.Pkg}})
+				if cf.Diff != nil {
+					diffs = append(diffs, secConfigDiff{Source: "config", Path: cf.Path, SHA256Before: cf.Diff.FromSHA256,
+						SHA256After: cf.SHA256, Diff: cf.Diff, EventKey: "cfg:" + hostID + ":" + cf.Path})
+				}
 				if security.IsPasswordFile(cf.Path) {
 					events = append(events, secEvent{"password_change", "warning", "pw:" + hostID, map[string]any{"path": cf.Path}})
 				}
@@ -1615,6 +1634,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			touch = append(touch, pr.scan.touch...)
 			refresh = append(refresh, pr.scan.refresh...)
 			events = append(events, pr.scan.finish()...)
+			diffs = append(diffs, pr.scan.diffs...)
 			clean = clean && pr.scan.clean
 			metrics[persistMetrics[name]] = pr.metric
 			for _, k := range pr.prune {
@@ -1856,6 +1876,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		return nil, err
 	}
 
+	res.diffs = prepareConfigDiffs(ctx, q, hostID, diffs)
 	res.AcceptedHashes = accepted
 	res.RiskScore = risk
 	res.Posture = posture

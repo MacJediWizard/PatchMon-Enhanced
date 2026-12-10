@@ -75,6 +75,18 @@ const INSIGHT_FEATURES = [
 		label: "Patch notes",
 		text: "When you click Explain on a host's patch list, the AI says why the top updates matter. The order never comes from the AI. Package names, versions and which ones are reachable from the network are sent to your AI provider.",
 	},
+	{
+		key: "ai_config_explain_enabled",
+		feature: "config_explain",
+		label: "Change explanations",
+		text: "When you click Ask AI on a changed SSH, sudo, PAM, cron or systemd file, the AI explains the change and whether it weakens security. The changed lines are sent to your AI provider after PatchMon hides passwords, keys and tokens and replaces user, host and domain names. Password files are never read.",
+	},
+	{
+		key: "ai_incident_story_enabled",
+		feature: "incident_story",
+		label: "Incident stories",
+		text: "When you click Ask AI on an incident's timeline, the AI tells what happened across the hosts in order. The timeline and the patterns come from PatchMon's own rules; the AI only writes the story. Event details are sent to your AI provider with names replaced.",
+	},
 ];
 
 const FEATURE_NAMES = {
@@ -84,6 +96,8 @@ const FEATURE_NAMES = {
 	review: "Daily looks",
 	accept_hint: "Accept hints",
 	patch_priority: "Patch notes",
+	config_explain: "Change explanations",
+	incident_story: "Incident stories",
 };
 
 const inputClass =

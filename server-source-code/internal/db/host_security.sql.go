@@ -163,6 +163,20 @@ func (q *Queries) DeleteOldHostSecurityAttackIPs(ctx context.Context, lastSeen p
 	return result.RowsAffected(), nil
 }
 
+const deleteOldHostSecurityConfigDiffs = `-- name: DeleteOldHostSecurityConfigDiffs :execrows
+DELETE FROM host_security_config_diffs d WHERE d.created_at < $1 AND NOT EXISTS (
+  SELECT 1 FROM host_security_events e WHERE e.host_id = d.host_id AND e.resolved_at IS NULL
+    AND e.type IN ('config_drift','unit_change') AND e.evidence->>'path' = d.path)
+`
+
+func (q *Queries) DeleteOldHostSecurityConfigDiffs(ctx context.Context, createdAt pgtype.Timestamp) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldHostSecurityConfigDiffs, createdAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteOldHostSecurityHourly = `-- name: DeleteOldHostSecurityHourly :execrows
 DELETE FROM host_security_hourly WHERE hour < $1
 `
@@ -311,6 +325,60 @@ func (q *Queries) GetHostPendingPackage(ctx context.Context, arg GetHostPendingP
 	row := q.db.QueryRow(ctx, getHostPendingPackage, arg.HostID, arg.Name)
 	var i GetHostPendingPackageRow
 	err := row.Scan(&i.IsSecurityUpdate, &i.CurrentVersion, &i.AvailableVersion)
+	return i, err
+}
+
+const getHostSecurityConfigDiffByAfter = `-- name: GetHostSecurityConfigDiffByAfter :one
+SELECT id, path, source, sha256_before, sha256_after, status, lines, added, removed, redacted, truncated, created_at
+FROM host_security_config_diffs WHERE host_id = $1 AND path = $2 AND sha256_after = $3
+  AND created_at <= $4
+ORDER BY created_at DESC LIMIT 1
+`
+
+type GetHostSecurityConfigDiffByAfterParams struct {
+	HostID      string           `json:"host_id"`
+	Path        string           `json:"path"`
+	Sha256After string           `json:"sha256_after"`
+	Until       pgtype.Timestamp `json:"until"`
+}
+
+type GetHostSecurityConfigDiffByAfterRow struct {
+	ID           string           `json:"id"`
+	Path         string           `json:"path"`
+	Source       string           `json:"source"`
+	Sha256Before string           `json:"sha256_before"`
+	Sha256After  string           `json:"sha256_after"`
+	Status       string           `json:"status"`
+	Lines        []byte           `json:"lines"`
+	Added        int32            `json:"added"`
+	Removed      int32            `json:"removed"`
+	Redacted     int32            `json:"redacted"`
+	Truncated    bool             `json:"truncated"`
+	CreatedAt    pgtype.Timestamp `json:"created_at"`
+}
+
+func (q *Queries) GetHostSecurityConfigDiffByAfter(ctx context.Context, arg GetHostSecurityConfigDiffByAfterParams) (GetHostSecurityConfigDiffByAfterRow, error) {
+	row := q.db.QueryRow(ctx, getHostSecurityConfigDiffByAfter,
+		arg.HostID,
+		arg.Path,
+		arg.Sha256After,
+		arg.Until,
+	)
+	var i GetHostSecurityConfigDiffByAfterRow
+	err := row.Scan(
+		&i.ID,
+		&i.Path,
+		&i.Source,
+		&i.Sha256Before,
+		&i.Sha256After,
+		&i.Status,
+		&i.Lines,
+		&i.Added,
+		&i.Removed,
+		&i.Redacted,
+		&i.Truncated,
+		&i.CreatedAt,
+	)
 	return i, err
 }
 
@@ -524,6 +592,100 @@ func (q *Queries) GetOpenHostSecurityEventByKey(ctx context.Context, arg GetOpen
 		&i.ResolvedAt,
 	)
 	return i, err
+}
+
+const getSecurityConfigDiffsEnabled = `-- name: GetSecurityConfigDiffsEnabled :one
+SELECT COALESCE((SELECT security_config_diffs_enabled FROM settings LIMIT 1), false)::BOOLEAN AS enabled
+`
+
+// Whether agents may send redacted config content. No settings row means off.
+func (q *Queries) GetSecurityConfigDiffsEnabled(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, getSecurityConfigDiffsEnabled)
+	var enabled bool
+	err := row.Scan(&enabled)
+	return enabled, err
+}
+
+const getSecurityIncident = `-- name: GetSecurityIncident :one
+SELECT i.id, i.kind, i.indicator, i.host_ids, i.event_ids, i.first_seen, i.last_seen, i.status, i.resolved_at,
+       i.ai_title, i.ai_summary,
+       ARRAY(SELECT COALESCE(NULLIF(h.friendly_name, ''), h.hostname, u.id)
+             FROM unnest(i.host_ids) WITH ORDINALITY AS u(id, n) LEFT JOIN hosts h ON h.id = u.id ORDER BY u.n)::TEXT[] AS host_names
+FROM security_incidents i WHERE i.id = $1
+`
+
+type GetSecurityIncidentRow struct {
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind"`
+	Indicator  string           `json:"indicator"`
+	HostIds    []string         `json:"host_ids"`
+	EventIds   []string         `json:"event_ids"`
+	FirstSeen  pgtype.Timestamp `json:"first_seen"`
+	LastSeen   pgtype.Timestamp `json:"last_seen"`
+	Status     string           `json:"status"`
+	ResolvedAt pgtype.Timestamp `json:"resolved_at"`
+	AiTitle    *string          `json:"ai_title"`
+	AiSummary  *string          `json:"ai_summary"`
+	HostNames  []string         `json:"host_names"`
+}
+
+func (q *Queries) GetSecurityIncident(ctx context.Context, id string) (GetSecurityIncidentRow, error) {
+	row := q.db.QueryRow(ctx, getSecurityIncident, id)
+	var i GetSecurityIncidentRow
+	err := row.Scan(
+		&i.ID,
+		&i.Kind,
+		&i.Indicator,
+		&i.HostIds,
+		&i.EventIds,
+		&i.FirstSeen,
+		&i.LastSeen,
+		&i.Status,
+		&i.ResolvedAt,
+		&i.AiTitle,
+		&i.AiSummary,
+		&i.HostNames,
+	)
+	return i, err
+}
+
+const insertHostSecurityConfigDiff = `-- name: InsertHostSecurityConfigDiff :exec
+INSERT INTO host_security_config_diffs (id, host_id, path, source, sha256_before, sha256_after, status, lines, added, removed, redacted, truncated)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+ON CONFLICT (host_id, path, sha256_before, sha256_after) DO NOTHING
+`
+
+type InsertHostSecurityConfigDiffParams struct {
+	ID           string `json:"id"`
+	HostID       string `json:"host_id"`
+	Path         string `json:"path"`
+	Source       string `json:"source"`
+	Sha256Before string `json:"sha256_before"`
+	Sha256After  string `json:"sha256_after"`
+	Status       string `json:"status"`
+	Lines        []byte `json:"lines"`
+	Added        int32  `json:"added"`
+	Removed      int32  `json:"removed"`
+	Redacted     int32  `json:"redacted"`
+	Truncated    bool   `json:"truncated"`
+}
+
+func (q *Queries) InsertHostSecurityConfigDiff(ctx context.Context, arg InsertHostSecurityConfigDiffParams) error {
+	_, err := q.db.Exec(ctx, insertHostSecurityConfigDiff,
+		arg.ID,
+		arg.HostID,
+		arg.Path,
+		arg.Source,
+		arg.Sha256Before,
+		arg.Sha256After,
+		arg.Status,
+		arg.Lines,
+		arg.Added,
+		arg.Removed,
+		arg.Redacted,
+		arg.Truncated,
+	)
+	return err
 }
 
 const insertHostSecurityReport = `-- name: InsertHostSecurityReport :exec
@@ -1232,6 +1394,123 @@ func (q *Queries) ListHostSecurityBaselines(ctx context.Context, hostID string) 
 	return items, nil
 }
 
+const listHostSecurityConfigDiffs = `-- name: ListHostSecurityConfigDiffs :many
+SELECT id, path, source, sha256_before, sha256_after, status, lines, added, removed, redacted, truncated, created_at
+FROM host_security_config_diffs
+WHERE host_id = $1 AND path = $2
+  AND created_at BETWEEN $3::TIMESTAMP(3) AND $4::TIMESTAMP(3)
+ORDER BY created_at DESC, id LIMIT $5::INT
+`
+
+type ListHostSecurityConfigDiffsParams struct {
+	HostID   string           `json:"host_id"`
+	Path     string           `json:"path"`
+	Since    pgtype.Timestamp `json:"since"`
+	Until    pgtype.Timestamp `json:"until"`
+	RowLimit int32            `json:"row_limit"`
+}
+
+type ListHostSecurityConfigDiffsRow struct {
+	ID           string           `json:"id"`
+	Path         string           `json:"path"`
+	Source       string           `json:"source"`
+	Sha256Before string           `json:"sha256_before"`
+	Sha256After  string           `json:"sha256_after"`
+	Status       string           `json:"status"`
+	Lines        []byte           `json:"lines"`
+	Added        int32            `json:"added"`
+	Removed      int32            `json:"removed"`
+	Redacted     int32            `json:"redacted"`
+	Truncated    bool             `json:"truncated"`
+	CreatedAt    pgtype.Timestamp `json:"created_at"`
+}
+
+func (q *Queries) ListHostSecurityConfigDiffs(ctx context.Context, arg ListHostSecurityConfigDiffsParams) ([]ListHostSecurityConfigDiffsRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityConfigDiffs,
+		arg.HostID,
+		arg.Path,
+		arg.Since,
+		arg.Until,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityConfigDiffsRow
+	for rows.Next() {
+		var i ListHostSecurityConfigDiffsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Path,
+			&i.Source,
+			&i.Sha256Before,
+			&i.Sha256After,
+			&i.Status,
+			&i.Lines,
+			&i.Added,
+			&i.Removed,
+			&i.Redacted,
+			&i.Truncated,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostSecurityConfigDiffsInWindow = `-- name: ListHostSecurityConfigDiffsInWindow :many
+SELECT id, host_id, path, sha256_after, created_at FROM host_security_config_diffs
+WHERE host_id = ANY($1::TEXT[])
+  AND created_at BETWEEN $2::TIMESTAMP(3) AND $3::TIMESTAMP(3)
+`
+
+type ListHostSecurityConfigDiffsInWindowParams struct {
+	HostIds []string         `json:"host_ids"`
+	Since   pgtype.Timestamp `json:"since"`
+	Until   pgtype.Timestamp `json:"until"`
+}
+
+type ListHostSecurityConfigDiffsInWindowRow struct {
+	ID          string           `json:"id"`
+	HostID      string           `json:"host_id"`
+	Path        string           `json:"path"`
+	Sha256After string           `json:"sha256_after"`
+	CreatedAt   pgtype.Timestamp `json:"created_at"`
+}
+
+// created_at of each diff in the window, used to anchor config_drift and unit_change entries.
+func (q *Queries) ListHostSecurityConfigDiffsInWindow(ctx context.Context, arg ListHostSecurityConfigDiffsInWindowParams) ([]ListHostSecurityConfigDiffsInWindowRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityConfigDiffsInWindow, arg.HostIds, arg.Since, arg.Until)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityConfigDiffsInWindowRow
+	for rows.Next() {
+		var i ListHostSecurityConfigDiffsInWindowRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.HostID,
+			&i.Path,
+			&i.Sha256After,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityEvents = `-- name: ListHostSecurityEvents :many
 SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
 FROM host_security_events
@@ -1717,6 +1996,141 @@ func (q *Queries) ListSecurityIncidents(ctx context.Context, arg ListSecurityInc
 			&i.AiTitle,
 			&i.AiSummary,
 			&i.HostNames,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSecurityTimelineBruteForce = `-- name: ListSecurityTimelineBruteForce :many
+SELECT e.host_id, COUNT(*)::INT AS events, SUM(e.count)::BIGINT AS attempts,
+       MIN(e.first_seen)::TIMESTAMP(3) AS first_seen, MAX(e.last_seen)::TIMESTAMP(3) AS last_seen,
+       COALESCE(NULLIF(MAX(h.friendly_name), ''), MAX(h.hostname), e.host_id)::TEXT AS host_name
+FROM host_security_events e LEFT JOIN hosts h ON h.id = e.host_id
+WHERE e.host_id = ANY($1::TEXT[]) AND e.type = 'brute_force'
+  AND NOT (e.id = ANY($2::TEXT[]))
+  AND e.last_seen >= $3::TIMESTAMP(3) AND e.first_seen <= $4::TIMESTAMP(3)
+GROUP BY e.host_id
+`
+
+type ListSecurityTimelineBruteForceParams struct {
+	HostIds   []string         `json:"host_ids"`
+	MemberIds []string         `json:"member_ids"`
+	Since     pgtype.Timestamp `json:"since"`
+	Until     pgtype.Timestamp `json:"until"`
+}
+
+type ListSecurityTimelineBruteForceRow struct {
+	HostID    string           `json:"host_id"`
+	Events    int32            `json:"events"`
+	Attempts  int64            `json:"attempts"`
+	FirstSeen pgtype.Timestamp `json:"first_seen"`
+	LastSeen  pgtype.Timestamp `json:"last_seen"`
+	HostName  string           `json:"host_name"`
+}
+
+// One row per host: non-member brute_force events overlapping the window.
+func (q *Queries) ListSecurityTimelineBruteForce(ctx context.Context, arg ListSecurityTimelineBruteForceParams) ([]ListSecurityTimelineBruteForceRow, error) {
+	rows, err := q.db.Query(ctx, listSecurityTimelineBruteForce,
+		arg.HostIds,
+		arg.MemberIds,
+		arg.Since,
+		arg.Until,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSecurityTimelineBruteForceRow
+	for rows.Next() {
+		var i ListSecurityTimelineBruteForceRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.Events,
+			&i.Attempts,
+			&i.FirstSeen,
+			&i.LastSeen,
+			&i.HostName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSecurityTimelineEvents = `-- name: ListSecurityTimelineEvents :many
+SELECT e.id, e.host_id, e.type, e.severity, e.evidence, e.first_seen, e.last_seen, e.count, e.resolved_at,
+       (e.id = ANY($1::TEXT[]))::BOOLEAN AS member,
+       COALESCE(NULLIF(h.friendly_name, ''), h.hostname, e.host_id)::TEXT AS host_name
+FROM host_security_events e LEFT JOIN hosts h ON h.id = e.host_id
+WHERE e.host_id = ANY($2::TEXT[])
+  AND ((e.last_seen >= $3::TIMESTAMP(3) AND e.first_seen <= $4::TIMESTAMP(3)
+        AND e.type <> 'brute_force')
+       OR e.id = ANY($1::TEXT[]))
+ORDER BY member DESC, e.first_seen, e.id
+LIMIT $5::INT
+`
+
+type ListSecurityTimelineEventsParams struct {
+	MemberIds []string         `json:"member_ids"`
+	HostIds   []string         `json:"host_ids"`
+	Since     pgtype.Timestamp `json:"since"`
+	Until     pgtype.Timestamp `json:"until"`
+	RowLimit  int32            `json:"row_limit"`
+}
+
+type ListSecurityTimelineEventsRow struct {
+	ID         string           `json:"id"`
+	HostID     string           `json:"host_id"`
+	Type       string           `json:"type"`
+	Severity   string           `json:"severity"`
+	Evidence   []byte           `json:"evidence"`
+	FirstSeen  pgtype.Timestamp `json:"first_seen"`
+	LastSeen   pgtype.Timestamp `json:"last_seen"`
+	Count      int32            `json:"count"`
+	ResolvedAt pgtype.Timestamp `json:"resolved_at"`
+	Member     bool             `json:"member"`
+	HostName   string           `json:"host_name"`
+}
+
+// Events on the incident's hosts that overlap the window, members first.
+// Non-member brute_force rows are folded by ListSecurityTimelineBruteForce.
+func (q *Queries) ListSecurityTimelineEvents(ctx context.Context, arg ListSecurityTimelineEventsParams) ([]ListSecurityTimelineEventsRow, error) {
+	rows, err := q.db.Query(ctx, listSecurityTimelineEvents,
+		arg.MemberIds,
+		arg.HostIds,
+		arg.Since,
+		arg.Until,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSecurityTimelineEventsRow
+	for rows.Next() {
+		var i ListSecurityTimelineEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.HostID,
+			&i.Type,
+			&i.Severity,
+			&i.Evidence,
+			&i.FirstSeen,
+			&i.LastSeen,
+			&i.Count,
+			&i.ResolvedAt,
+			&i.Member,
+			&i.HostName,
 		); err != nil {
 			return nil, err
 		}

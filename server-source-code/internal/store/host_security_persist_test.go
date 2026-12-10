@@ -12,6 +12,8 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // --- helpers -----------------------------------------------------------------
@@ -1125,5 +1127,398 @@ func TestSecurityIngestSetuidFirstSweepLearnsUncovered(t *testing.T) {
 	mustIngest(t, ctx2, s2, host2, report(salt2, withSetuid("", false, suid("/usr/bin/evil", sha('d')))))
 	if evs := openOfType(t, ctx2, d2, host2, "setuid_change"); len(evs) != 1 {
 		t.Fatalf("a new file under a fixed root must alert before the first sweep: %v", evs)
+	}
+}
+
+// --- config diffs ----------------------------------------------------------------
+
+const cronPath = "/etc/cron.d/backup"
+
+func cronDiff(from string, lines ...map[string]any) map[string]any {
+	if lines == nil {
+		lines = []map[string]any{
+			{"op": "-", "n": 1, "text": "0 1 * * * root /usr/bin/backup"},
+			{"op": "+", "n": 1, "text": "0 1 * * * root /tmp/x.sh"},
+		}
+	}
+	added, removed := 0, 0
+	for _, l := range lines {
+		switch l["op"] {
+		case "+":
+			added++
+		case "-":
+			removed++
+		}
+	}
+	return map[string]any{"status": "ok", "from_sha256": from, "lines": lines, "added": added, "removed": removed, "redacted": 0}
+}
+
+// cfgEntry is a configs entry; diff may be nil.
+func cfgEntry(path, sha string, diff map[string]any) map[string]any {
+	e := map[string]any{"path": path, "sha256": sha}
+	if diff != nil {
+		e["diff"] = diff
+	}
+	return e
+}
+
+// withCfgs keeps the learned sshd_config in the set so only the given
+// entries are new.
+func withCfgs(entries ...map[string]any) reportOpt {
+	all := append([]map[string]any{{"path": "/etc/ssh/sshd_config", "sha256": testSHA, "pkg": "openssh-server"}}, entries...)
+	return with(CollectorConfigs, all, "")
+}
+
+// diffHost is a learned host with capture on.
+func diffHost(t *testing.T) (context.Context, *database.DB, *SecurityStore, string, string) {
+	t.Helper()
+	ctx, d, s, host := newIngestHost(t)
+	setCapture(t, ctx, d, true)
+	salt := saltID(t, ctx, d, host)
+	mustIngest(t, ctx, s, host, report(salt))
+	persistLearned(t, ctx, d, host)
+	return ctx, d, s, host, salt
+}
+
+func setCapture(t *testing.T, ctx context.Context, d *database.DB, on bool) {
+	t.Helper()
+	if _, err := d.Exec(ctx, `UPDATE settings SET security_config_diffs_enabled = $1`, on); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(ctx, `UPDATE settings SET security_config_diffs_enabled = true`) })
+}
+
+type storedDiff struct {
+	path, source, before, after, status, lines string
+	added, removed, redacted                   int
+	truncated                                  bool
+}
+
+func storedDiffs(t *testing.T, ctx context.Context, d *database.DB, host string) []storedDiff {
+	t.Helper()
+	rows, err := d.Raw(ctx, `SELECT path, source, sha256_before, sha256_after, status, coalesce(lines::text, ''), added, removed, redacted, truncated
+		FROM host_security_config_diffs WHERE host_id = $1 ORDER BY created_at, id`, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []storedDiff
+	for rows.Next() {
+		var s storedDiff
+		if err := rows.Scan(&s.path, &s.source, &s.before, &s.after, &s.status, &s.lines, &s.added, &s.removed, &s.redacted, &s.truncated); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestSecurityIngestStoresDiffOnDrift(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, sha('b'), cronDiff(sha('a'))))))
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 1 {
+		t.Fatalf("events %v", evs)
+	}
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != 1 {
+		t.Fatalf("diffs %+v", got)
+	}
+	g := got[0]
+	if g.path != cronPath || g.source != "config" || g.before != sha('a') || g.after != sha('b') || g.status != "ok" ||
+		g.added != 1 || g.removed != 1 || !strings.Contains(g.lines, "/tmp/x.sh") {
+		t.Fatalf("row %+v", g)
+	}
+}
+
+func TestSecurityIngestSkipsDiffWhenPackageExplained(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	ageKeysAndSeen(t, ctx, d, host, "config", CollectorConfigs, 3*time.Hour)
+	changed := time.Now().UTC().Add(-2 * time.Hour)
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changed, "diff": cronDiff(testSHA)},
+	}, "")))
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 0 {
+		t.Fatalf("update must explain the change: %v", evs)
+	}
+	if got := storedDiffs(t, ctx, d, host); len(got) != 0 {
+		t.Fatalf("explained change stored a diff: %+v", got)
+	}
+}
+
+func TestSecurityIngestSkipsDiffForKnownKey(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "sha256": testSHA, "pkg": "openssh-server", "diff": cronDiff(sha('a'))},
+	}, "")))
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 0 {
+		t.Fatalf("known key raised %v", evs)
+	}
+	if got := storedDiffs(t, ctx, d, host); len(got) != 0 {
+		t.Fatalf("known key stored a diff: %+v", got)
+	}
+}
+
+func TestSecurityIngestDropsDiffForDeniedPath(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry("/etc/shadow", sha('b'), cronDiff(sha('a'),
+		map[string]any{"op": "+", "n": 1, "text": "root:$6$abc$def:19000:0:99999:7:::"})))))
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 1 {
+		t.Fatalf("the event must still be raised: %v", evs)
+	}
+	if got := storedDiffs(t, ctx, d, host); len(got) != 0 {
+		t.Fatalf("shadow diff stored: %+v", got)
+	}
+}
+
+func TestSecurityIngestDropsDiffWhenCaptureOff(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	setCapture(t, ctx, d, false)
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, sha('b'), cronDiff(sha('a'))))))
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 1 {
+		t.Fatalf("events %v", evs)
+	}
+	if got := storedDiffs(t, ctx, d, host); len(got) != 0 {
+		t.Fatalf("capture off stored a diff: %+v", got)
+	}
+}
+
+func TestSecurityIngestBadDiffDoesNotFailReport(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	bad := []map[string]any{
+		cronDiff(sha('a'), map[string]any{"op": "x", "n": 1, "text": "a"}),
+		cronDiff(sha('a'), map[string]any{"op": "+", "n": 1, "text": "a\x00b"}),
+		cronDiff("nothex", map[string]any{"op": "+", "n": 1, "text": "a"}),
+		{"status": "withheld", "from_sha256": sha('a'), "lines": []map[string]any{{"op": "+", "n": 1, "text": "a"}}},
+		{"status": "bogus"},
+	}
+	entries := []map[string]any{}
+	for i, b := range bad {
+		entries = append(entries, cfgEntry(fmt.Sprintf("/etc/cron.d/bad%d", i), sha('b'), b))
+	}
+	res, err := s.Ingest(ctx, host, report(salt, withCfgs(entries...)))
+	if err != nil || res == nil {
+		t.Fatalf("bad diffs failed the report: %v", err)
+	}
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != len(bad) {
+		t.Fatalf("events %d, want %d", len(evs), len(bad))
+	}
+	if got := storedDiffs(t, ctx, d, host); len(got) != 0 {
+		t.Fatalf("bad diffs stored: %+v", got)
+	}
+}
+
+func TestSecurityIngestOversizedDiffDoesNotFailReport(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	// Escape-heavy lines just under the agent caps: JSON escaping doubles them,
+	// and the password value grows when it is re-redacted.
+	unit := strings.Repeat(`"\`, 90) + "\t" + "PASSWORD=x"
+	lines := []map[string]any{}
+	// 82 lines pass the agent's 16 KiB text cap only before re-redaction.
+	for i := range 82 {
+		lines = append(lines, map[string]any{"op": "+", "n": i + 1, "text": unit})
+	}
+	res, err := s.Ingest(ctx, host, report(salt,
+		with(CollectorListeners, []map[string]any{{"proto": "tcp", "addr": "0.0.0.0", "port": 22, "proc": "sshd", "pkg": "openssh-server"}}, "h-lst-1"),
+		withCfgs(cfgEntry(cronPath, sha('b'), cronDiff(sha('a'), lines...)))))
+	if err != nil {
+		t.Fatalf("oversized diff failed the report: %v", err)
+	}
+	if res.AcceptedHashes[CollectorListeners] != "h-lst-1" {
+		t.Fatalf("the rest of the report was not accepted: %v", res.AcceptedHashes)
+	}
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 1 {
+		t.Fatalf("events %v", evs)
+	}
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != 1 {
+		t.Fatalf("diffs %d, want the trimmed one", len(got))
+	}
+	for _, g := range got {
+		var stored []security.DiffLine
+		if err := json.Unmarshal([]byte(g.lines), &stored); err != nil {
+			t.Fatal(err)
+		}
+		enc, _ := json.Marshal(stored)
+		text := 0
+		for _, l := range stored {
+			text += len(l.Text)
+		}
+		if !g.truncated || len(stored) >= len(lines) || len(enc) > 32<<10 || text > 16<<10 || strings.Contains(g.lines, "PASSWORD=x") {
+			t.Fatalf("stored diff not trimmed: truncated %v, %d lines, %d JSON bytes, %d text bytes", g.truncated, len(stored), len(enc), text)
+		}
+	}
+}
+
+func TestSecurityIngestDiffInsertErrorUsesSavepoint(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	fn := "pm_test_refuse_" + strings.ReplaceAll(strings.TrimPrefix(host, "sec-"), "-", "")
+	for _, q := range []string{
+		`CREATE FUNCTION ` + fn + `() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			IF NEW.host_id = '` + host + `' AND NEW.path = '/etc/cron.d/refused' THEN RAISE EXCEPTION 'refused'; END IF;
+			RETURN NEW; END $$`,
+		`CREATE TRIGGER ` + fn + ` BEFORE INSERT ON host_security_config_diffs FOR EACH ROW EXECUTE FUNCTION ` + fn + `()`,
+	} {
+		if _, err := d.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(ctx, `DROP TRIGGER IF EXISTS `+fn+` ON host_security_config_diffs`)
+		_, _ = d.Exec(ctx, `DROP FUNCTION IF EXISTS `+fn+`()`)
+	})
+	if _, err := s.Ingest(ctx, host, report(salt, withCfgs(
+		cfgEntry("/etc/cron.d/refused", sha('b'), cronDiff(sha('a'))),
+		cfgEntry(cronPath, sha('b'), cronDiff(sha('a')))))); err != nil {
+		t.Fatalf("a refused diff failed the report: %v", err)
+	}
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 2 {
+		t.Fatalf("events not committed: %v", evs)
+	}
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != 1 || got[0].path != cronPath {
+		t.Fatalf("diffs %+v", got)
+	}
+}
+
+func TestSecurityIngestDiffSurvivesResendWithoutDiff(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, sha('b'), cronDiff(sha('a'))))))
+	// The agent resends with the same diff (not accepted yet), then without.
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, sha('b'), cronDiff(sha('a'))))))
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, sha('b'), nil))))
+	if got := storedDiffs(t, ctx, d, host); len(got) != 1 || got[0].after != sha('b') {
+		t.Fatalf("diffs %+v", got)
+	}
+	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 1 {
+		t.Fatalf("events %v", evs)
+	}
+}
+
+func TestSecurityIngestRevertKeepsBothDiffs(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	a, b := sha('a'), sha('b')
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, b, cronDiff(a)))))
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, a, cronDiff(b)))))
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != 2 || got[0].before != a || got[0].after != b || got[1].before != b || got[1].after != a {
+		t.Fatalf("A to B to A: %+v", got)
+	}
+}
+
+func TestSecurityIngestServerReRedacts(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(cfgEntry(cronPath, sha('b'), cronDiff(sha('a'),
+		map[string]any{"op": "+", "n": 1, "text": "0 2 * * * root mysqldump -pHunter2Secret db"},
+		map[string]any{"op": "+", "n": 2, "text": "DB_PASSWORD=Sup3rS3cret"})))))
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != 1 {
+		t.Fatalf("diffs %+v", got)
+	}
+	for _, secret := range []string{"Hunter2Secret", "Sup3rS3cret"} {
+		if strings.Contains(got[0].lines, secret) {
+			t.Errorf("stored %q: %s", secret, got[0].lines)
+		}
+	}
+	if !strings.Contains(got[0].lines, "[REDACTED]") || got[0].redacted < 2 {
+		t.Fatalf("not redacted: %+v", got[0])
+	}
+}
+
+func unitWithDiff(path, sha string, diff map[string]any) map[string]any {
+	u := unitEntry(path, sha, "", nil)
+	u["diff"] = diff
+	return u
+}
+
+func TestSecurityIngestStoresUnitDiff(t *testing.T) {
+	ctx, d, s, host, salt := unitHost(t, unitEntry(unitA, sha('a'), "", nil))
+	setCapture(t, ctx, d, true)
+	diff := cronDiff(sha('a'), map[string]any{"op": "-", "n": 2, "text": "ExecStart=/usr/bin/app"}, map[string]any{"op": "+", "n": 2, "text": "ExecStart=/tmp/x"})
+	mustIngest(t, ctx, s, host, report(salt, withUnits("", unitWithDiff(unitA, sha('b'), diff))))
+	if evs := openOfType(t, ctx, d, host, "unit_change"); len(evs) != 1 {
+		t.Fatalf("events %v", evs)
+	}
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != 1 || got[0].source != "unit" || got[0].path != unitA || got[0].after != sha('b') || !strings.Contains(got[0].lines, "/tmp/x") {
+		t.Fatalf("diffs %+v", got)
+	}
+}
+
+func TestSecurityIngestUnitDiffDroppedWithCutEvent(t *testing.T) {
+	ctx, d, s, host, salt := unitHost(t)
+	setCapture(t, ctx, d, true)
+	units := []map[string]any{}
+	for i := range maxPersistEvents + 1 {
+		units = append(units, unitWithDiff(fmt.Sprintf("/etc/systemd/system/u%02d.service", i), sha('b'), cronDiff(sha('a'))))
+	}
+	mustIngest(t, ctx, s, host, report(salt, withUnits("", units...)))
+	if evs := openOfType(t, ctx, d, host, "unit_change"); len(evs) != maxPersistEvents {
+		t.Fatalf("events %d", len(evs))
+	}
+	got := storedDiffs(t, ctx, d, host)
+	if len(got) != maxPersistEvents {
+		t.Fatalf("diffs %d, want %d", len(got), maxPersistEvents)
+	}
+	cut := fmt.Sprintf("/etc/systemd/system/u%02d.service", maxPersistEvents)
+	for _, g := range got {
+		if g.path == cut {
+			t.Fatalf("diff of the cut event stored: %+v", g)
+		}
+	}
+}
+
+func TestDeleteOldConfigDiffsKeepsOpenEventPaths(t *testing.T) {
+	ctx, d, _, host := newIngestHost(t)
+	old := time.Now().UTC().Add(-40 * 24 * time.Hour)
+	ev := func(typ, path string, resolved bool) {
+		t.Helper()
+		id := uuid.NewString()
+		if _, err := d.Exec(ctx, `INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence, resolved_at)
+			VALUES ($1, $2, $3, 'warning', $1, jsonb_build_object('path', $4::TEXT), CASE WHEN $5 THEN now() END)`, id, host, typ, path, resolved); err != nil {
+			t.Fatal(err)
+		}
+	}
+	diff := func(path, source string, at time.Time) {
+		t.Helper()
+		if _, err := d.Exec(ctx, `INSERT INTO host_security_config_diffs (id, host_id, path, source, sha256_before, sha256_after, status, lines, created_at)
+			VALUES ($1, $2, $3, $4, 'a', 'b', 'ok', '[]', $5)`, uuid.NewString(), host, path, source, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev("config_drift", "/etc/cron.d/open", false)
+	ev("unit_change", "/etc/systemd/system/open.service", false)
+	ev("config_drift", "/etc/cron.d/closed", true)
+	ev("new_listener", "/etc/cron.d/othertype", false)
+	diff("/etc/cron.d/open", "config", old)
+	diff("/etc/systemd/system/open.service", "unit", old)
+	diff("/etc/cron.d/closed", "config", old)
+	diff("/etc/cron.d/othertype", "config", old)
+	diff("/etc/cron.d/none", "config", old)
+	diff("/etc/cron.d/fresh", "config", time.Now().UTC())
+	if _, err := d.Queries.DeleteOldHostSecurityConfigDiffs(ctx, pgtype.Timestamp{Time: time.Now().UTC().Add(-30 * 24 * time.Hour), Valid: true}); err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, g := range storedDiffs(t, ctx, d, host) {
+		kept = append(kept, g.path)
+	}
+	slices.Sort(kept)
+	want := []string{"/etc/cron.d/fresh", "/etc/cron.d/open", "/etc/systemd/system/open.service"}
+	if !slices.Equal(kept, want) {
+		t.Fatalf("kept %v, want %v", kept, want)
+	}
+}
+
+func TestSecurityAgentConfigCarriesConfigDiffs(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	for _, on := range []bool{true, false, true} {
+		setCapture(t, ctx, d, on)
+		cfg, err := s.AgentConfig(ctx, host)
+		if err != nil || cfg == nil || cfg.ConfigDiffs != on {
+			t.Fatalf("capture %v: %+v %v", on, cfg, err)
+		}
 	}
 }

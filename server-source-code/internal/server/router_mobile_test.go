@@ -247,13 +247,13 @@ func TestMobileApiTokenRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &overview); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"enabled", "configured", "insights_enabled", "triage_enabled", "brief_enabled", "correlation_enabled", "review_enabled", "accept_hints_enabled", "patch_priority_enabled"} {
+	for _, k := range []string{"enabled", "configured", "insights_enabled", "triage_enabled", "brief_enabled", "correlation_enabled", "review_enabled", "accept_hints_enabled", "patch_priority_enabled", "config_explain_enabled", "incident_story_enabled"} {
 		if _, ok := overview.AI[k].(bool); !ok {
 			t.Errorf("ai.%s = %v, want a bool", k, overview.AI[k])
 		}
 	}
-	if len(overview.AI) != 10 {
-		t.Errorf("ai carries %d keys, want only the 10 flags: %v", len(overview.AI), overview.AI)
+	if len(overview.AI) != 12 {
+		t.Errorf("ai carries %d keys, want only the 12 flags: %v", len(overview.AI), overview.AI)
 	}
 	if overview.Reviews == nil {
 		t.Error("reviews is not an array")

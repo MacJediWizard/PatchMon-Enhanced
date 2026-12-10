@@ -139,7 +139,10 @@ CREATE TABLE IF NOT EXISTS settings (
     ai_review_enabled BOOLEAN NOT NULL DEFAULT true,
     ai_daily_token_budget INTEGER NOT NULL DEFAULT 200000,
     ai_accept_hints_enabled BOOLEAN NOT NULL DEFAULT false,
-    ai_patch_priority_enabled BOOLEAN NOT NULL DEFAULT false
+    ai_patch_priority_enabled BOOLEAN NOT NULL DEFAULT false,
+    ai_config_explain_enabled BOOLEAN NOT NULL DEFAULT false,
+    ai_incident_story_enabled BOOLEAN NOT NULL DEFAULT false,
+    security_config_diffs_enabled BOOLEAN NOT NULL DEFAULT true
 );
 
 -- host_groups
@@ -936,7 +939,7 @@ CREATE INDEX IF NOT EXISTS idx_security_incidents_unnamed ON security_incidents 
 -- One row per AI Insights call (see 000071).
 CREATE TABLE IF NOT EXISTS ai_runs (
     id TEXT PRIMARY KEY,
-    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review', 'accept_hint', 'patch_priority')),
+    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review', 'accept_hint', 'patch_priority', 'config_explain', 'incident_story')),
     status TEXT NOT NULL CHECK (status IN ('ok', 'dropped', 'failed', 'budget', 'disabled')),
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
@@ -1229,6 +1232,26 @@ CREATE TABLE IF NOT EXISTS host_security_peers (
 );
 CREATE INDEX IF NOT EXISTS idx_host_security_peers_raddr ON host_security_peers (host_id, raddr);
 CREATE INDEX IF NOT EXISTS idx_host_security_peers_last_seen ON host_security_peers (last_seen);
+
+-- Redacted config change diffs sent by agents (000079).
+CREATE TABLE IF NOT EXISTS host_security_config_diffs (
+    id            TEXT PRIMARY KEY,
+    host_id       TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    path          TEXT NOT NULL,
+    source        TEXT NOT NULL CHECK (source IN ('config', 'unit')),
+    sha256_before TEXT NOT NULL DEFAULT '',
+    sha256_after  TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('ok', 'too_large', 'binary', 'withheld', 'too_many', 'hidden_only')),
+    lines         JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (octet_length(lines::text) <= 65536),
+    added         INT NOT NULL DEFAULT 0,
+    removed       INT NOT NULL DEFAULT 0,
+    redacted      INT NOT NULL DEFAULT 0,
+    truncated     BOOLEAN NOT NULL DEFAULT false,
+    created_at    TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (host_id, path, sha256_before, sha256_after)
+);
+CREATE INDEX IF NOT EXISTS idx_host_security_config_diffs_host_path ON host_security_config_diffs (host_id, path, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_host_security_config_diffs_host_created ON host_security_config_diffs (host_id, created_at);
 
 -- Apple devices registered for push notifications (apple_push destinations).
 CREATE TABLE IF NOT EXISTS mobile_devices (

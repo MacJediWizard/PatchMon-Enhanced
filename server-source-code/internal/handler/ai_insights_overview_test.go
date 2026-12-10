@@ -79,6 +79,7 @@ func TestAIOverview(t *testing.T) {
 		"available": true, "enabled": true, "insights_enabled": true, "brief_enabled": true,
 		"review_enabled": false, "triage_enabled": false, "correlation_enabled": true,
 		"accept_hints_enabled": false, "patch_priority_enabled": false,
+		"config_explain_enabled": false, "incident_story_enabled": false,
 		// No encryption key in the test, so the stored key cannot be read.
 		"configured": false,
 	}

@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { formatError, formatRelativeTime, securityAPI } from "../../utils/api";
 import { AiWarning, SecurityAiCard } from "./AiInsights";
 import { HostHealthCard } from "./HostHealthCard";
+import { IncidentTimeline } from "./IncidentTimeline";
 import { FleetPatchPriorityCard } from "./PatchPriorityCard";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
@@ -268,6 +269,24 @@ function incidentText(inc) {
 	}
 }
 
+// TimelineToggle shows an incident's timeline under it on request.
+function TimelineToggle({ incidentId }) {
+	const [open, setOpen] = useState(false);
+	return (
+		<>
+			<button
+				type="button"
+				className="mt-1 text-xs text-primary-600 hover:underline dark:text-primary-400"
+				aria-expanded={open}
+				onClick={() => setOpen((v) => !v)}
+			>
+				{open ? "Hide timeline" : "Show timeline"}
+			</button>
+			{open && <IncidentTimeline incidentId={incidentId} />}
+		</>
+	);
+}
+
 function IncidentList({ incidents }) {
 	if (!incidents.length) {
 		return (
@@ -318,6 +337,7 @@ function IncidentList({ incidents }) {
 							<p className="text-sm text-secondary-600 dark:text-secondary-300">
 								Hosts: <HostLinks ids={inc.host_ids} names={inc.host_names} />
 							</p>
+							<TimelineToggle incidentId={inc.id} />
 						</div>
 						<span className="text-xs text-secondary-500 dark:text-secondary-300">
 							{open

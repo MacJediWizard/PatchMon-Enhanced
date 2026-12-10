@@ -362,3 +362,48 @@ func TestRunnerProcessTree(t *testing.T) {
 		t.Errorf("connections %+v", c)
 	}
 }
+
+func TestHashOfExcludesDiff(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	plain := []Config{{Path: "/etc/crontab", SHA256: sha, Mode: "0644", Owner: "root:root"}}
+	withDiff := []Config{{Path: "/etc/crontab", SHA256: sha, Mode: "0644", Owner: "root:root",
+		Diff: &ConfigDiff{Status: DiffOK, Added: 1, Lines: []DiffLine{{Op: "+", N: 1, Text: "x"}}}}}
+	units := UnitsData{Units: []Unit{{Path: "/etc/systemd/system/a.service", SHA256: sha}}}
+	unitsDiff := UnitsData{Units: []Unit{{Path: "/etc/systemd/system/a.service", SHA256: sha, Diff: &ConfigDiff{Status: DiffHiddenOnly}}}}
+
+	hashes := func(res map[string]Result) map[string]string {
+		h := &stubHost{results: res}
+		cfg := &models.SecurityConfig{Collectors: []string{Configs, SystemdUnits}, SaltID: "s1", IntervalS: 300, ConfigDiffs: true}
+		s := &stubServer{cfg: cfg}
+		newTestRunner(h, s, true).Tick(context.Background())
+		if len(s.sent) != 1 {
+			t.Fatalf("sent %d", len(s.sent))
+		}
+		return map[string]string{Configs: s.sent[0].Collectors[Configs].Hash, SystemdUnits: s.sent[0].Collectors[SystemdUnits].Hash}
+	}
+	a := hashes(map[string]Result{
+		Configs:      {Status: StatusOK, Hashed: true, Data: plain},
+		SystemdUnits: {Status: StatusOK, Hashed: true, Data: units},
+	})
+	b := hashes(map[string]Result{
+		Configs:      {Status: StatusOK, Hashed: true, Data: withDiff, HashOf: plain},
+		SystemdUnits: {Status: StatusOK, Hashed: true, Data: unitsDiff, HashOf: units},
+	})
+	for _, k := range []string{Configs, SystemdUnits} {
+		if a[k] == "" || a[k] != b[k] {
+			t.Errorf("%s: hash %q vs %q", k, a[k], b[k])
+		}
+	}
+}
+
+func TestSetuidJSONUnchangedByConfigDiff(t *testing.T) {
+	f := SetuidFile{Config: Config{Path: "/usr/bin/sudo", SHA256: strings.Repeat("b", 64), Mode: "4755", Owner: "root:root"}, Priv: true}
+	b, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"path":"/usr/bin/sudo","sha256":"` + strings.Repeat("b", 64) + `","mode":"4755","owner":"root:root","pkg":"","pkg_changed_at":null,"priv":true}`
+	if string(b) != want {
+		t.Errorf("setuid JSON changed:\n got %s\nwant %s", b, want)
+	}
+}

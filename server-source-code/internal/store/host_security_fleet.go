@@ -66,6 +66,7 @@ type SecurityIncident struct {
 	Indicator  string     `json:"indicator"` // what the hosts share
 	HostIDs    []string   `json:"host_ids"`
 	HostNames  []string   `json:"host_names"` // line up with host_ids
+	EventIDs   []string   `json:"event_ids"`
 	EventCount int        `json:"event_count"`
 	FirstSeen  time.Time  `json:"first_seen"`
 	LastSeen   time.Time  `json:"last_seen"`
@@ -232,7 +233,7 @@ func (s *SecurityStore) FleetSummary(ctx context.Context, days int, now time.Tim
 	for _, i := range incidents {
 		out.Incidents = append(out.Incidents, SecurityIncident{
 			ID: i.ID, Kind: i.Kind, Indicator: i.Indicator, HostIDs: i.HostIds, HostNames: i.HostNames,
-			EventCount: len(i.EventIds), FirstSeen: i.FirstSeen.Time, LastSeen: i.LastSeen.Time,
+			EventIDs: nonNilStrings(i.EventIds), EventCount: len(i.EventIds), FirstSeen: i.FirstSeen.Time, LastSeen: i.LastSeen.Time,
 			Status: i.Status, ResolvedAt: pgTimePtr(i.ResolvedAt), AITitle: i.AiTitle, AISummary: i.AiSummary,
 		})
 	}

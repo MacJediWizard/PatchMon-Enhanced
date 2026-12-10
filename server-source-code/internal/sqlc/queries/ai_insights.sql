@@ -14,6 +14,8 @@ UPDATE settings SET
     ai_review_enabled = sqlc.arg(ai_review_enabled),
     ai_accept_hints_enabled = sqlc.arg(ai_accept_hints_enabled),
     ai_patch_priority_enabled = sqlc.arg(ai_patch_priority_enabled),
+    ai_config_explain_enabled = sqlc.arg(ai_config_explain_enabled),
+    ai_incident_story_enabled = sqlc.arg(ai_incident_story_enabled),
     ai_daily_token_budget = sqlc.arg(ai_daily_token_budget),
     updated_at = NOW()
 WHERE id = sqlc.arg(id);

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/ai/insights"
 	hostctx "github.com/PatchMon/PatchMon/server-source-code/internal/context"
@@ -35,10 +36,7 @@ type aiAttachment struct {
 // get one, so a script cannot act on a verdict; nor do callers without the
 // ai module. With the feature switch off the run is not returned at all.
 func (h *SecurityHandler) latestAI(ctx context.Context, feature, subjectType, subjectID, digest string, offerRun bool) aiAttachment {
-	if h.aiRuns == nil || h.settings == nil || !hostctx.HasModule(ctx, "ai") {
-		return aiAttachment{}
-	}
-	if _, token := middleware.ApiTokenID(ctx); token {
+	if h.aiRuns == nil || h.settings == nil || !aiTextAllowed(ctx) {
 		return aiAttachment{}
 	}
 	s, err := h.settings.GetFirst(ctx)
@@ -61,13 +59,47 @@ func (h *SecurityHandler) latestAI(ctx context.Context, feature, subjectType, su
 	return a
 }
 
+// aiTextAllowed reports whether a caller may see AI-written text: a session
+// caller with the ai module. API tokens never get it, so a script cannot
+// act on it.
+func aiTextAllowed(ctx context.Context) bool {
+	if !hostctx.HasModule(ctx, "ai") {
+		return false
+	}
+	_, token := middleware.ApiTokenID(ctx)
+	return !token
+}
+
+// stripIncidentAI removes AI-written titles and summaries.
+func stripIncidentAI(incs []store.SecurityIncident) {
+	for i := range incs {
+		incs[i].AITitle, incs[i].AISummary = nil, nil
+	}
+}
+
 // eventContextResponse is an event's context plus, for session callers with
-// the ai module, the latest accept hint.
+// the ai module, the latest accept hint and change explanation.
 type eventContextResponse struct {
 	*store.SecurityEventContext
-	AIHintAvailable *bool            `json:"ai_hint_available,omitempty"`
-	AIHintStale     *bool            `json:"ai_hint_stale,omitempty"`
-	AIHint          *store.AIRunView `json:"ai_hint,omitempty"`
+	AIHintAvailable    *bool            `json:"ai_hint_available,omitempty"`
+	AIHintStale        *bool            `json:"ai_hint_stale,omitempty"`
+	AIHint             *store.AIRunView `json:"ai_hint,omitempty"`
+	AIExplainAvailable *bool            `json:"ai_explain_available,omitempty"`
+	AIExplainStale     *bool            `json:"ai_explain_stale,omitempty"`
+	AIExplain          *store.AIRunView `json:"ai_explain,omitempty"`
+}
+
+// attach fills the three AI fields of a read from a.
+func (a aiAttachment) attach(available, stale **bool, run **store.AIRunView) {
+	if !a.show {
+		return
+	}
+	*available = &a.available
+	if a.run != nil {
+		*run, *stale = a.run, &a.stale
+	} else {
+		*stale = new(bool)
+	}
 }
 
 // EventContext handles GET /api/v1/hosts/{hostId}/security/events/{eventId}/context:
@@ -85,15 +117,10 @@ func (h *SecurityHandler) EventContext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := eventContextResponse{SecurityEventContext: c}
-	a := h.latestAI(r.Context(), insights.FeatureAcceptHint, insights.SubjectEvent, c.EventID, c.Digest, c.HintEligible)
-	if a.show {
-		resp.AIHintAvailable = &a.available
-		if a.run != nil {
-			resp.AIHint, resp.AIHintStale = a.run, &a.stale
-		} else {
-			resp.AIHintStale = new(bool)
-		}
-	}
+	h.latestAI(r.Context(), insights.FeatureAcceptHint, insights.SubjectEvent, c.EventID, c.Digest, c.HintEligible).
+		attach(&resp.AIHintAvailable, &resp.AIHintStale, &resp.AIHint)
+	h.latestAI(r.Context(), insights.FeatureConfigExplain, insights.SubjectEvent, c.EventID, c.ExplainDigest, c.ExplainEligible).
+		attach(&resp.AIExplainAvailable, &resp.AIExplainStale, &resp.AIExplain)
 	JSON(w, http.StatusOK, resp)
 }
 
@@ -121,15 +148,8 @@ func (h *SecurityHandler) PatchPriority(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	resp := patchPriorityResponse{HostPatchPriority: p}
-	a := h.latestAI(r.Context(), insights.FeaturePatchPriority, insights.SubjectHost, p.HostID, p.Digest, true)
-	if a.show {
-		resp.AINoteAvailable = &a.available
-		if a.run != nil {
-			resp.AINote, resp.AINoteStale = a.run, &a.stale
-		} else {
-			resp.AINoteStale = new(bool)
-		}
-	}
+	h.latestAI(r.Context(), insights.FeaturePatchPriority, insights.SubjectHost, p.HostID, p.Digest, true).
+		attach(&resp.AINoteAvailable, &resp.AINoteStale, &resp.AINote)
 	JSON(w, http.StatusOK, resp)
 }
 
@@ -152,4 +172,36 @@ func (h *SecurityHandler) FleetPatchPriority(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	JSON(w, http.StatusOK, p)
+}
+
+// incidentTimelineResponse is an incident's timeline plus, for session
+// callers with the ai module, the latest story.
+type incidentTimelineResponse struct {
+	*store.SecurityIncidentTimeline
+	AIStoryAvailable *bool            `json:"ai_story_available,omitempty"`
+	AIStoryStale     *bool            `json:"ai_story_stale,omitempty"`
+	AIStory          *store.AIRunView `json:"ai_story,omitempty"`
+}
+
+// IncidentTimeline handles GET /api/v1/security/incidents/{id}/timeline: an
+// incident's events in order with stages and patterns, worked out without AI.
+func (h *SecurityHandler) IncidentTimeline(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	tl, err := h.security.IncidentTimeline(r.Context(), id, time.Now().UTC())
+	if errors.Is(err, store.ErrSecurityNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		Error(w, http.StatusNotFound, "Incident not found")
+		return
+	}
+	if err != nil {
+		slog.Error("security: incident timeline failed", "incident_id", id, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load incident timeline")
+		return
+	}
+	resp := incidentTimelineResponse{SecurityIncidentTimeline: tl}
+	if !aiTextAllowed(r.Context()) {
+		tl.Incident.AITitle, tl.Incident.AISummary = nil, nil
+	}
+	h.latestAI(r.Context(), insights.FeatureIncidentStory, insights.SubjectIncident, tl.Incident.ID, tl.Digest, true).
+		attach(&resp.AIStoryAvailable, &resp.AIStoryStale, &resp.AIStory)
+	JSON(w, http.StatusOK, resp)
 }
