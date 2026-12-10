@@ -170,6 +170,8 @@ func aiInsightsSettings(s *models.Settings) map[string]interface{} {
 		"ai_review_enabled":         s.AiReviewEnabled,
 		"ai_accept_hints_enabled":   s.AiAcceptHintsEnabled,
 		"ai_patch_priority_enabled": s.AiPatchPriorityEnabled,
+		"ai_config_explain_enabled": s.AiConfigExplainEnabled,
+		"ai_incident_story_enabled": s.AiIncidentStoryEnabled,
 		"ai_daily_token_budget":     s.AiDailyTokenBudget,
 	}
 }
@@ -233,6 +235,8 @@ type UpdateSettingsRequest struct {
 	AiReviewEnabled        *bool   `json:"ai_review_enabled"`
 	AiAcceptHintsEnabled   *bool   `json:"ai_accept_hints_enabled"`
 	AiPatchPriorityEnabled *bool   `json:"ai_patch_priority_enabled"`
+	AiConfigExplainEnabled *bool   `json:"ai_config_explain_enabled"`
+	AiIncidentStoryEnabled *bool   `json:"ai_incident_story_enabled"`
 	AiDailyTokenBudget     *int    `json:"ai_daily_token_budget"`
 }
 
@@ -295,6 +299,8 @@ func (h *AIHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		{req.AiReviewEnabled, &s.AiReviewEnabled},
 		{req.AiAcceptHintsEnabled, &s.AiAcceptHintsEnabled},
 		{req.AiPatchPriorityEnabled, &s.AiPatchPriorityEnabled},
+		{req.AiConfigExplainEnabled, &s.AiConfigExplainEnabled},
+		{req.AiIncidentStoryEnabled, &s.AiIncidentStoryEnabled},
 	} {
 		if f.in != nil {
 			*f.out = *f.in

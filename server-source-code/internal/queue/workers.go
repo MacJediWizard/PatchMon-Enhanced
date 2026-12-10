@@ -853,6 +853,8 @@ const (
 	// Addresses that failed logins (raw IPs) and closed incidents.
 	securityAttackIPRetention = 30 * 24 * time.Hour
 	securityIncidentRetention = 30 * 24 * time.Hour
+	// Captured config changes (redacted diffs).
+	securityConfigDiffRetention = 30 * 24 * time.Hour
 	// AI Insights runs (and the review observations that cascade with them).
 	aiRunRetention = 90 * 24 * time.Hour
 )
@@ -892,6 +894,9 @@ func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (in
 		},
 		func() (int64, error) {
 			return d.Queries.DeleteOldResolvedSecurityIncidents(ctx, pgtime.From(now.Add(-securityIncidentRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteOldHostSecurityConfigDiffs(ctx, pgtime.From(now.Add(-securityConfigDiffRetention)))
 		},
 		func() (int64, error) {
 			return d.Queries.DeleteOldAIRuns(ctx, pgtime.From(now.Add(-aiRunRetention)))

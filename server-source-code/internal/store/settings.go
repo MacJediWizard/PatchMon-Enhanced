@@ -58,6 +58,8 @@ func (s *SettingsStore) UpdateAI(ctx context.Context, settings *models.Settings)
 		AiReviewEnabled:        settings.AiReviewEnabled,
 		AiAcceptHintsEnabled:   settings.AiAcceptHintsEnabled,
 		AiPatchPriorityEnabled: settings.AiPatchPriorityEnabled,
+		AiConfigExplainEnabled: settings.AiConfigExplainEnabled,
+		AiIncidentStoryEnabled: settings.AiIncidentStoryEnabled,
 		AiDailyTokenBudget:     safeconv.ClampToInt32(settings.AiDailyTokenBudget),
 	})
 }

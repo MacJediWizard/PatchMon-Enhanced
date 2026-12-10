@@ -516,9 +516,11 @@ UPDATE settings SET
     ai_review_enabled = $10,
     ai_accept_hints_enabled = $11,
     ai_patch_priority_enabled = $12,
-    ai_daily_token_budget = $13,
+    ai_config_explain_enabled = $13,
+    ai_incident_story_enabled = $14,
+    ai_daily_token_budget = $15,
     updated_at = NOW()
-WHERE id = $14
+WHERE id = $16
 `
 
 type UpdateAISettingsParams struct {
@@ -534,6 +536,8 @@ type UpdateAISettingsParams struct {
 	AiReviewEnabled        bool    `json:"ai_review_enabled"`
 	AiAcceptHintsEnabled   bool    `json:"ai_accept_hints_enabled"`
 	AiPatchPriorityEnabled bool    `json:"ai_patch_priority_enabled"`
+	AiConfigExplainEnabled bool    `json:"ai_config_explain_enabled"`
+	AiIncidentStoryEnabled bool    `json:"ai_incident_story_enabled"`
 	AiDailyTokenBudget     int32   `json:"ai_daily_token_budget"`
 	ID                     string  `json:"id"`
 }
@@ -554,6 +558,8 @@ func (q *Queries) UpdateAISettings(ctx context.Context, arg UpdateAISettingsPara
 		arg.AiReviewEnabled,
 		arg.AiAcceptHintsEnabled,
 		arg.AiPatchPriorityEnabled,
+		arg.AiConfigExplainEnabled,
+		arg.AiIncidentStoryEnabled,
 		arg.AiDailyTokenBudget,
 		arg.ID,
 	)

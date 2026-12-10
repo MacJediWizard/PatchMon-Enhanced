@@ -50,7 +50,12 @@ type SecurityEventContext struct {
 	Facts        []SecurityFact   `json:"facts"`
 	MaxVerdict   string           `json:"max_verdict"` // the highest verdict the facts allow
 	Digest       string           `json:"digest"`      // changes when the facts change
-	event        SecurityEventView
+	// ConfigDiffs are the captured changes for a config_drift or unit_change
+	// event, newest first; never null.
+	ConfigDiffs     []SecurityConfigDiffView `json:"config_diffs"`
+	ExplainEligible bool                     `json:"explain_eligible"`
+	ExplainDigest   string                   `json:"explain_digest,omitempty"`
+	event           SecurityEventView
 }
 
 // Event is the event the context was built for.
@@ -664,6 +669,11 @@ func (s *SecurityStore) EventContext(ctx context.Context, hostID, eventID string
 			FirstSeen: ev.FirstSeen.Time, LastSeen: ev.LastSeen.Time, Count: ev.Count,
 			ResolvedAt: pgTimePtr(ev.ResolvedAt), Acceptable: acceptableEvent(ev.Type, ev.Evidence),
 		},
+	}
+	// Diffs load before the facts gate: config_drift has no facts but
+	// still shows what changed.
+	if err := loadConfigDiffs(ctx, q, hostID, ev, out); err != nil {
+		return nil, err
 	}
 	if !factTypes[ev.Type] || ev.ResolvedAt.Valid || !out.event.Acceptable {
 		out.Digest = factsDigest(out.Facts, out.event)

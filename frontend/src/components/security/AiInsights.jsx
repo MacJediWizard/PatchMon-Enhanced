@@ -30,6 +30,8 @@ export const FEATURE_LABELS = {
 	review: "Daily look",
 	accept_hint: "Accept hint",
 	patch_priority: "Patch note",
+	config_explain: "Change explanation",
+	incident_story: "Incident story",
 };
 
 // A 403 or 404 means AI is not part of this install or not for this user:

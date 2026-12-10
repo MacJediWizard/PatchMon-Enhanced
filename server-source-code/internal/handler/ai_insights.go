@@ -38,6 +38,8 @@ func (h *AIHandler) WithInsights(st *store.AIInsightsStore, security *store.Secu
 type SecurityAdvisor interface {
 	AcceptHint(ctx context.Context, d *database.DB, tenantHost string, c *store.SecurityEventContext) (*insights.Run, bool)
 	PatchNote(ctx context.Context, d *database.DB, tenantHost string, p *store.HostPatchPriority) (*insights.Run, bool)
+	ConfigExplain(ctx context.Context, d *database.DB, tenantHost string, c *store.SecurityEventContext) (*insights.Run, bool)
+	IncidentStory(ctx context.Context, d *database.DB, tenantHost string, tl *store.SecurityIncidentTimeline) (*insights.Run, bool)
 }
 
 // WithAdvisor adds "Ask AI" for accept hints and "Explain" for patch notes.
@@ -48,7 +50,7 @@ func (h *AIHandler) WithAdvisor(advisor SecurityAdvisor) *AIHandler {
 }
 
 var (
-	aiFeatures = []string{insights.FeatureTriage, insights.FeatureBrief, insights.FeatureCorrelation, insights.FeatureReview, insights.FeatureAcceptHint, insights.FeaturePatchPriority}
+	aiFeatures = []string{insights.FeatureTriage, insights.FeatureBrief, insights.FeatureCorrelation, insights.FeatureReview, insights.FeatureAcceptHint, insights.FeaturePatchPriority, insights.FeatureConfigExplain, insights.FeatureIncidentStory}
 	aiStatuses = []string{insights.StatusOK, insights.StatusDropped, insights.StatusFailed, insights.StatusBudget, insights.StatusDisabled}
 	aiSubjects = []string{insights.SubjectHost, insights.SubjectIncident, insights.SubjectReport, insights.SubjectBrief, insights.SubjectEvent}
 )
@@ -251,6 +253,8 @@ func (h *AIHandler) AIOverview(w http.ResponseWriter, r *http.Request) {
 			"review_enabled":         s.AiReviewEnabled,
 			"accept_hints_enabled":   s.AiAcceptHintsEnabled,
 			"patch_priority_enabled": s.AiPatchPriorityEnabled,
+			"config_explain_enabled": s.AiConfigExplainEnabled,
+			"incident_story_enabled": s.AiIncidentStoryEnabled,
 		},
 		"latest_brief": latest,
 		"reviews":      reviews,
@@ -350,6 +354,76 @@ func (h *AIHandler) PatchNoteNow(w http.ResponseWriter, r *http.Request) {
 	}
 	if run == nil {
 		Error(w, http.StatusConflict, "AI patch notes are off. Turn on AI Insights and patch notes in AI settings.")
+		return
+	}
+	JSON(w, http.StatusOK, map[string]any{"run": runView(*run), "cached": cached})
+}
+
+// ConfigExplainNow handles POST /api/v1/hosts/{hostId}/security/events/{eventId}/ai-explain:
+// the AI explains the captured change behind a config or unit event. It is
+// advice only; nothing is accepted, reverted or changed.
+func (h *AIHandler) ConfigExplainNow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	hostID, eventID := chi.URLParam(r, "hostId"), chi.URLParam(r, "eventId")
+	c, err := h.security.EventContext(ctx, hostID, eventID)
+	if errors.Is(err, store.ErrSecurityNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		Error(w, http.StatusNotFound, "Not found on this host")
+		return
+	}
+	if err != nil {
+		slog.Error("ai insights: event context failed", "host_id", hostID, "event_id", eventID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load event context")
+		return
+	}
+	if !c.ExplainEligible {
+		Error(w, http.StatusConflict, "There is no captured change to explain for this event.")
+		return
+	}
+	userID, _ := ctx.Value(middleware.UserIDKey).(string)
+	if !h.checkRateLimit(ctx, userID) {
+		Error(w, http.StatusTooManyRequests, "Too many AI requests. Please wait a minute.")
+		return
+	}
+	var run *insights.Run
+	cached := false
+	if h.advisor != nil {
+		run, cached = h.advisor.ConfigExplain(ctx, h.dbs.DB(ctx), hostctx.TenantHostKey(ctx), c)
+	}
+	if run == nil {
+		Error(w, http.StatusConflict, "Change explanations are off. Turn on AI Insights and Change explanations in AI settings.")
+		return
+	}
+	JSON(w, http.StatusOK, map[string]any{"run": runView(*run), "cached": cached})
+}
+
+// IncidentStoryNow handles POST /api/v1/security/incidents/{id}/ai-story:
+// the AI narrates the incident's timeline. Stages, order and patterns stay
+// PatchMon's.
+func (h *AIHandler) IncidentStoryNow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := chi.URLParam(r, "id")
+	tl, err := h.security.IncidentTimeline(ctx, id, time.Now().UTC())
+	if errors.Is(err, store.ErrSecurityNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		Error(w, http.StatusNotFound, "Incident not found")
+		return
+	}
+	if err != nil {
+		slog.Error("ai insights: incident timeline failed", "incident_id", id, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load incident timeline")
+		return
+	}
+	userID, _ := ctx.Value(middleware.UserIDKey).(string)
+	if !h.checkRateLimit(ctx, userID) {
+		Error(w, http.StatusTooManyRequests, "Too many AI requests. Please wait a minute.")
+		return
+	}
+	var run *insights.Run
+	cached := false
+	if h.advisor != nil {
+		run, cached = h.advisor.IncidentStory(ctx, h.dbs.DB(ctx), hostctx.TenantHostKey(ctx), tl)
+	}
+	if run == nil {
+		Error(w, http.StatusConflict, "Incident stories are off. Turn on AI Insights and Incident stories in AI settings.")
 		return
 	}
 	JSON(w, http.StatusOK, map[string]any{"run": runView(*run), "cached": cached})

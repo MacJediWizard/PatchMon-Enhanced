@@ -111,6 +111,8 @@ type secUnit struct {
 	PkgChangedAt *time.Time `json:"pkg_changed_at"`
 	PkgUnknown   bool       `json:"pkg_unknown"`
 	Scope        string     `json:"scope"`
+	// Diff is the redacted change, sent for /etc units when capture is on.
+	Diff *security.ConfigDiff `json:"diff"`
 }
 
 type secModulesData struct {
@@ -245,11 +247,13 @@ type persistScan struct {
 	current            map[string]bool // keys known after this report
 	events             []rankedEvent
 	notes              []secEvent
+	diffs              []secConfigDiff // diffs of the events finish kept
 }
 
 type rankedEvent struct {
 	ev   secEvent
 	path string
+	diff *secConfigDiff
 }
 
 func newPersistScan(name, kind, hostID string, known map[string]bool, learning bool) *persistScan {
@@ -296,7 +300,7 @@ func (p *persistScan) note(key, reason string, fields map[string]any) {
 // open holds the hash and queues an event; finish applies the cap.
 func (p *persistScan) open(ev secEvent, path string) {
 	p.clean = false
-	p.events = append(p.events, rankedEvent{ev, path})
+	p.events = append(p.events, rankedEvent{ev: ev, path: path})
 }
 
 // finish returns the events to write: at most maxPersistEvents, critical
@@ -315,6 +319,9 @@ func (p *persistScan) finish() []secEvent {
 			break
 		}
 		out = append(out, e.ev)
+		if e.diff != nil {
+			p.diffs = append(p.diffs, *e.diff)
+		}
 	}
 	return append(out, p.notes...)
 }
@@ -633,8 +640,13 @@ func checkUnits(p *persistScan, d *secUnitsData, w pkgWindow, in *security.Input
 			continue
 		}
 		in.UnitChanges = append(in.UnitChanges, u.Path)
-		p.open(secEvent{"unit_change", "warning", boundProcessKey("unit:" + p.hostID + ":" + u.Path + "@" + u.SHA256),
+		evKey := boundProcessKey("unit:" + p.hostID + ":" + u.Path + "@" + u.SHA256)
+		p.open(secEvent{"unit_change", "warning", evKey,
 			map[string]any{"path": u.Path, "sha256": u.SHA256, "link": u.Link, "pkg": u.Pkg, "mode": u.Mode, "owner": u.Owner}}, u.Path)
+		if u.Diff != nil {
+			p.events[len(p.events)-1].diff = &secConfigDiff{Source: "unit", Path: u.Path, SHA256Before: u.Diff.FromSHA256,
+				SHA256After: u.SHA256, Diff: u.Diff, EventKey: evKey}
+		}
 	}
 }
 

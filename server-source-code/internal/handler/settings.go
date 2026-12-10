@@ -867,9 +867,10 @@ func settingsToResponse(s *models.Settings, enc *util.Encryption) map[string]int
 		"update_interval": s.UpdateInterval, "auto_update": s.AutoUpdate,
 		"default_compliance_mode": s.DefaultComplianceMode, "compliance_scan_interval": s.ComplianceScanInterval,
 		"package_cache_refresh_mode": s.PackageCacheRefreshMode, "package_cache_refresh_max_age": s.PackageCacheRefreshMaxAge,
-		"apt_disable_retries": s.AptDisableRetries,
-		"github_repo_url":     s.GithubRepoURL,
-		"ssh_key_path":        s.SSHKeyPath, "repository_type": s.RepositoryType,
+		"apt_disable_retries":           s.AptDisableRetries,
+		"security_config_diffs_enabled": s.SecurityConfigDiffsEnabled,
+		"github_repo_url":               s.GithubRepoURL,
+		"ssh_key_path":                  s.SSHKeyPath, "repository_type": s.RepositoryType,
 		"last_update_check": s.LastUpdateCheck, "latest_version": s.LatestVersion,
 		"update_available": s.UpdateAvailable,
 		"signup_enabled":   s.SignupEnabled, "default_user_role": s.DefaultUserRole,
@@ -1066,6 +1067,9 @@ func applySettingsUpdate(s *models.Settings, req map[string]interface{}, enc *ut
 	}
 	if v, ok := getReqBool(req, "apt_disable_retries", "aptDisableRetries"); ok {
 		s.AptDisableRetries = v
+	}
+	if v, ok := getReqBool(req, "security_config_diffs_enabled", "securityConfigDiffsEnabled"); ok {
+		s.SecurityConfigDiffsEnabled = v
 	}
 	if v, ok := getReqString(req, "github_repo_url", "githubRepoUrl"); ok {
 		s.GithubRepoURL = v

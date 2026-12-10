@@ -3,7 +3,10 @@
 // report to /api/v1/hosts/security/report.
 //
 // The agent is read-only: it never changes the host, and it never sends
-// command arguments, environment variables, file contents or passwords.
+// command arguments, environment variables or passwords. It never sends file
+// contents, except, when the server enables it, a redacted, size-capped diff
+// of an allowlisted login, sudo, PAM, cron, preload or systemd unit file when
+// it changes; password files are never read.
 package security
 
 import (
@@ -70,6 +73,10 @@ type Result struct {
 	// Hashed checks send a hash; once the server accepts it, unchanged data
 	// is left out of later reports.
 	Hashed bool
+	// HashOf, when set, is hashed in place of Data. Checks that attach
+	// one-off extras to Data (config diffs) hash the data without them, so
+	// the extras never change the hash.
+	HashOf any
 	// Commit, when set, is called once the server has accepted the report
 	// carrying this result. Checks that read logs advance their read
 	// position here, so a failed send re-reads the same lines next time.
@@ -81,6 +88,9 @@ type Env struct {
 	// Salt is the per-host key used to hash usernames. It is nil when the
 	// server sent none, and checks must then leave usernames out.
 	Salt []byte
+	// ConfigDiffs is the server's switch for sending redacted diffs of
+	// changed config and unit files. Off, no file content is read.
+	ConfigDiffs bool
 }
 
 // HashUser returns the pseudonym sent in place of a username:
@@ -222,7 +232,7 @@ type collected struct {
 
 func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[string]collected {
 	out := make(map[string]collected, len(cfg.Collectors))
-	env := Env{}
+	env := Env{ConfigDiffs: cfg.ConfigDiffs}
 	if salt, err := base64.StdEncoding.DecodeString(cfg.Salt); err == nil && len(salt) > 0 {
 		env.Salt = salt
 	} else if cfg.Salt != "" {
@@ -235,7 +245,11 @@ func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[st
 		res := r.host.Collect(ctx, name, env)
 		c := collected{Result: res}
 		if res.Status == StatusOK && res.Hashed {
-			c.hash = hashData(res.Data)
+			if res.HashOf != nil {
+				c.hash = hashData(res.HashOf)
+			} else {
+				c.hash = hashData(res.Data)
+			}
 		}
 		out[name] = c
 	}
@@ -319,6 +333,26 @@ type Config struct {
 	Owner        string     `json:"owner"`
 	Pkg          string     `json:"pkg"`
 	PkgChangedAt *time.Time `json:"pkg_changed_at"`
+	// Diff is the redacted change since the last accepted report, sent once.
+	Diff *ConfigDiff `json:"diff,omitempty"`
+}
+
+// DiffLine is one line of a config diff.
+type DiffLine struct {
+	Op   string `json:"op"`   // " ", "+", "-"
+	N    int    `json:"n"`    // 1-based line number in the new file (" ", "+") or old file ("-")
+	Text string `json:"text"` // redacted, <= 240 runes
+}
+
+// ConfigDiff is the redacted change to an allowlisted config or unit file.
+type ConfigDiff struct {
+	Status     string     `json:"status"`      // ok, too_large, binary, withheld, too_many, hidden_only
+	FromSHA256 string     `json:"from_sha256"` // "" for a new file
+	Lines      []DiffLine `json:"lines,omitempty"`
+	Added      int        `json:"added"`
+	Removed    int        `json:"removed"`
+	Redacted   int        `json:"redacted"`
+	Truncated  bool       `json:"truncated,omitempty"`
 }
 
 // ProcessStats is the processes check payload. Stuck, LongRunning and
@@ -521,15 +555,16 @@ type ModulesData struct {
 // Unit is one unit file or link. For a symlink SHA256 is the hash of
 // "link:" plus the raw target, which is never followed.
 type Unit struct {
-	Path         string     `json:"path"`
-	SHA256       string     `json:"sha256"`
-	Mode         string     `json:"mode,omitempty"`  // regular files only
-	Owner        string     `json:"owner,omitempty"` // name below uid 1000, else HashUser
-	Link         string     `json:"link,omitempty"`  // home folders aliased
-	Pkg          string     `json:"pkg,omitempty"`   // package, or "snap:<name>"
-	PkgChangedAt *time.Time `json:"pkg_changed_at,omitempty"`
-	PkgUnknown   bool       `json:"pkg_unknown,omitempty"` // the owner lookup failed or ran out of time
-	Scope        string     `json:"scope,omitempty"`       // "" system, "user" for a user's own units
+	Path         string      `json:"path"`
+	SHA256       string      `json:"sha256"`
+	Mode         string      `json:"mode,omitempty"`  // regular files only
+	Owner        string      `json:"owner,omitempty"` // name below uid 1000, else HashUser
+	Link         string      `json:"link,omitempty"`  // home folders aliased
+	Pkg          string      `json:"pkg,omitempty"`   // package, or "snap:<name>"
+	PkgChangedAt *time.Time  `json:"pkg_changed_at,omitempty"`
+	PkgUnknown   bool        `json:"pkg_unknown,omitempty"` // the owner lookup failed or ran out of time
+	Scope        string      `json:"scope,omitempty"`       // "" system, "user" for a user's own units
+	Diff         *ConfigDiff `json:"diff,omitempty"`        // redacted change, sent once (regular /etc units)
 }
 
 // unsupported is the result for a check this agent does not implement here.

@@ -496,6 +496,22 @@ type HostSecurityConfig struct {
 	UpdatedAt pgtype.Timestamp `json:"updated_at"`
 }
 
+type HostSecurityConfigDiff struct {
+	ID           string           `json:"id"`
+	HostID       string           `json:"host_id"`
+	Path         string           `json:"path"`
+	Source       string           `json:"source"`
+	Sha256Before string           `json:"sha256_before"`
+	Sha256After  string           `json:"sha256_after"`
+	Status       string           `json:"status"`
+	Lines        []byte           `json:"lines"`
+	Added        int32            `json:"added"`
+	Removed      int32            `json:"removed"`
+	Redacted     int32            `json:"redacted"`
+	Truncated    bool             `json:"truncated"`
+	CreatedAt    pgtype.Timestamp `json:"created_at"`
+}
+
 type HostSecurityEvent struct {
 	ID           string           `json:"id"`
 	HostID       string           `json:"host_id"`
@@ -966,6 +982,9 @@ type Setting struct {
 	AiDailyTokenBudget              int32            `json:"ai_daily_token_budget"`
 	AiAcceptHintsEnabled            bool             `json:"ai_accept_hints_enabled"`
 	AiPatchPriorityEnabled          bool             `json:"ai_patch_priority_enabled"`
+	AiConfigExplainEnabled          bool             `json:"ai_config_explain_enabled"`
+	AiIncidentStoryEnabled          bool             `json:"ai_incident_story_enabled"`
+	SecurityConfigDiffsEnabled      bool             `json:"security_config_diffs_enabled"`
 }
 
 type SystemStatistic struct {

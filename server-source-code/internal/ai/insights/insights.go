@@ -39,6 +39,10 @@ const (
 	FeatureAcceptHint = "accept_hint"
 	// FeaturePatchPriority explains the deterministic patch ranking.
 	FeaturePatchPriority = "patch_priority"
+	// FeatureConfigExplain explains one captured config change.
+	FeatureConfigExplain = "config_explain"
+	// FeatureIncidentStory narrates an incident's deterministic timeline.
+	FeatureIncidentStory = "incident_story"
 )
 
 // Verdicts an accept hint may give.
@@ -139,6 +143,10 @@ func Enabled(s *models.Settings, feature string) bool {
 		return s.AiAcceptHintsEnabled
 	case FeaturePatchPriority:
 		return s.AiPatchPriorityEnabled
+	case FeatureConfigExplain:
+		return s.AiConfigExplainEnabled
+	case FeatureIncidentStory:
+		return s.AiIncidentStoryEnabled
 	}
 	return false
 }

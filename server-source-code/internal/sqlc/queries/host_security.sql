@@ -508,3 +508,68 @@ SELECT
      WHERE hp.needs_update AND hp.wua_browse_only IS NOT TRUE)::INT AS pending,
   (SELECT count(*) FROM host_packages hp JOIN hosts h ON h.id = hp.host_id AND h.security_enabled
      WHERE hp.needs_update AND hp.is_security_update AND hp.wua_browse_only IS NOT TRUE)::INT AS pending_security;
+
+-- name: GetSecurityIncident :one
+SELECT i.id, i.kind, i.indicator, i.host_ids, i.event_ids, i.first_seen, i.last_seen, i.status, i.resolved_at,
+       i.ai_title, i.ai_summary,
+       ARRAY(SELECT COALESCE(NULLIF(h.friendly_name, ''), h.hostname, u.id)
+             FROM unnest(i.host_ids) WITH ORDINALITY AS u(id, n) LEFT JOIN hosts h ON h.id = u.id ORDER BY u.n)::TEXT[] AS host_names
+FROM security_incidents i WHERE i.id = $1;
+
+-- name: ListSecurityTimelineEvents :many
+-- Events on the incident's hosts that overlap the window, members first.
+-- Non-member brute_force rows are folded by ListSecurityTimelineBruteForce.
+SELECT e.id, e.host_id, e.type, e.severity, e.evidence, e.first_seen, e.last_seen, e.count, e.resolved_at,
+       (e.id = ANY(sqlc.arg(member_ids)::TEXT[]))::BOOLEAN AS member,
+       COALESCE(NULLIF(h.friendly_name, ''), h.hostname, e.host_id)::TEXT AS host_name
+FROM host_security_events e LEFT JOIN hosts h ON h.id = e.host_id
+WHERE e.host_id = ANY(sqlc.arg(host_ids)::TEXT[])
+  AND ((e.last_seen >= sqlc.arg(since)::TIMESTAMP(3) AND e.first_seen <= sqlc.arg(until)::TIMESTAMP(3)
+        AND e.type <> 'brute_force')
+       OR e.id = ANY(sqlc.arg(member_ids)::TEXT[]))
+ORDER BY member DESC, e.first_seen, e.id
+LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: ListSecurityTimelineBruteForce :many
+-- One row per host: non-member brute_force events overlapping the window.
+SELECT e.host_id, COUNT(*)::INT AS events, SUM(e.count)::BIGINT AS attempts,
+       MIN(e.first_seen)::TIMESTAMP(3) AS first_seen, MAX(e.last_seen)::TIMESTAMP(3) AS last_seen,
+       COALESCE(NULLIF(MAX(h.friendly_name), ''), MAX(h.hostname), e.host_id)::TEXT AS host_name
+FROM host_security_events e LEFT JOIN hosts h ON h.id = e.host_id
+WHERE e.host_id = ANY(sqlc.arg(host_ids)::TEXT[]) AND e.type = 'brute_force'
+  AND NOT (e.id = ANY(sqlc.arg(member_ids)::TEXT[]))
+  AND e.last_seen >= sqlc.arg(since)::TIMESTAMP(3) AND e.first_seen <= sqlc.arg(until)::TIMESTAMP(3)
+GROUP BY e.host_id;
+
+-- name: InsertHostSecurityConfigDiff :exec
+INSERT INTO host_security_config_diffs (id, host_id, path, source, sha256_before, sha256_after, status, lines, added, removed, redacted, truncated)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+ON CONFLICT (host_id, path, sha256_before, sha256_after) DO NOTHING;
+
+-- name: ListHostSecurityConfigDiffs :many
+SELECT id, path, source, sha256_before, sha256_after, status, lines, added, removed, redacted, truncated, created_at
+FROM host_security_config_diffs
+WHERE host_id = $1 AND path = $2
+  AND created_at BETWEEN sqlc.arg(since)::TIMESTAMP(3) AND sqlc.arg(until)::TIMESTAMP(3)
+ORDER BY created_at DESC, id LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: ListHostSecurityConfigDiffsInWindow :many
+-- created_at of each diff in the window, used to anchor config_drift and unit_change entries.
+SELECT id, host_id, path, sha256_after, created_at FROM host_security_config_diffs
+WHERE host_id = ANY(sqlc.arg(host_ids)::TEXT[])
+  AND created_at BETWEEN sqlc.arg(since)::TIMESTAMP(3) AND sqlc.arg(until)::TIMESTAMP(3);
+
+-- name: GetHostSecurityConfigDiffByAfter :one
+SELECT id, path, source, sha256_before, sha256_after, status, lines, added, removed, redacted, truncated, created_at
+FROM host_security_config_diffs WHERE host_id = $1 AND path = $2 AND sha256_after = $3
+  AND created_at <= sqlc.arg(until)
+ORDER BY created_at DESC LIMIT 1;
+
+-- name: DeleteOldHostSecurityConfigDiffs :execrows
+DELETE FROM host_security_config_diffs d WHERE d.created_at < $1 AND NOT EXISTS (
+  SELECT 1 FROM host_security_events e WHERE e.host_id = d.host_id AND e.resolved_at IS NULL
+    AND e.type IN ('config_drift','unit_change') AND e.evidence->>'path' = d.path);
+
+-- name: GetSecurityConfigDiffsEnabled :one
+-- Whether agents may send redacted config content. No settings row means off.
+SELECT COALESCE((SELECT security_config_diffs_enabled FROM settings LIMIT 1), false)::BOOLEAN AS enabled;

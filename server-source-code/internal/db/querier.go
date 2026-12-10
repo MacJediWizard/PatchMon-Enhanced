@@ -240,6 +240,7 @@ type Querier interface {
 	DeleteNotificationRoute(ctx context.Context, id string) error
 	DeleteOldAIRuns(ctx context.Context, before pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityAttackIPs(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
+	DeleteOldHostSecurityConfigDiffs(ctx context.Context, createdAt pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityPeers(ctx context.Context) (int64, error)
 	// Batched: reports are the largest security table (one row per host every
@@ -409,6 +410,7 @@ type Querier interface {
 	GetHostRepositoriesByHostID(ctx context.Context, hostID string) ([]GetHostRepositoriesByHostIDRow, error)
 	GetHostRepositoriesForRepo(ctx context.Context, repositoryID string) ([]GetHostRepositoriesForRepoRow, error)
 	GetHostRepositoryCountByHostIDs(ctx context.Context, dollar_1 []string) ([]GetHostRepositoryCountByHostIDsRow, error)
+	GetHostSecurityConfigDiffByAfter(ctx context.Context, arg GetHostSecurityConfigDiffByAfterParams) (GetHostSecurityConfigDiffByAfterRow, error)
 	GetHostSecurityEvent(ctx context.Context, arg GetHostSecurityEventParams) (HostSecurityEvent, error)
 	GetHostSecurityEventsByIDs(ctx context.Context, ids []string) ([]HostSecurityEvent, error)
 	// Host security watchdog (000067).
@@ -502,6 +504,9 @@ type Querier interface {
 	GetRolePermissions(ctx context.Context, role string) (RolePermission, error)
 	GetRuleAggregationsFromScans(ctx context.Context, arg GetRuleAggregationsFromScansParams) ([]GetRuleAggregationsFromScansRow, error)
 	GetScheduledReportByID(ctx context.Context, id string) (ScheduledReport, error)
+	// Whether agents may send redacted config content. No settings row means off.
+	GetSecurityConfigDiffsEnabled(ctx context.Context) (bool, error)
+	GetSecurityIncident(ctx context.Context, id string) (GetSecurityIncidentRow, error)
 	GetSessionAuthState(ctx context.Context, arg GetSessionAuthStateParams) (GetSessionAuthStateRow, error)
 	GetSessionByID(ctx context.Context, arg GetSessionByIDParams) (UserSession, error)
 	GetSessionByRefreshToken(ctx context.Context, refreshToken string) (UserSession, error)
@@ -551,6 +556,7 @@ type Querier interface {
 	// already run by then.
 	InsertHostGroupMembership(ctx context.Context, arg InsertHostGroupMembershipParams) error
 	InsertHostRepository(ctx context.Context, arg InsertHostRepositoryParams) error
+	InsertHostSecurityConfigDiff(ctx context.Context, arg InsertHostSecurityConfigDiffParams) error
 	InsertHostSecurityReport(ctx context.Context, arg InsertHostSecurityReportParams) error
 	InsertHostSecuritySaltIfMissing(ctx context.Context, arg InsertHostSecuritySaltIfMissingParams) (HostSecuritySalt, error)
 	InsertJobHistory(ctx context.Context, arg InsertJobHistoryParams) error
@@ -651,6 +657,9 @@ type Querier interface {
 	ListHostRunningPublishedContainers(ctx context.Context, hostID string) ([]ListHostRunningPublishedContainersRow, error)
 	ListHostSecurityBaselineKeys(ctx context.Context, hostID string) ([]HostSecurityBaselineKey, error)
 	ListHostSecurityBaselines(ctx context.Context, hostID string) ([]HostSecurityBaseline, error)
+	ListHostSecurityConfigDiffs(ctx context.Context, arg ListHostSecurityConfigDiffsParams) ([]ListHostSecurityConfigDiffsRow, error)
+	// created_at of each diff in the window, used to anchor config_drift and unit_change entries.
+	ListHostSecurityConfigDiffsInWindow(ctx context.Context, arg ListHostSecurityConfigDiffsInWindowParams) ([]ListHostSecurityConfigDiffsInWindowRow, error)
 	ListHostSecurityEvents(ctx context.Context, arg ListHostSecurityEventsParams) ([]HostSecurityEvent, error)
 	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
 	ListHostSecurityListeners(ctx context.Context, hostID string) ([]ListHostSecurityListenersRow, error)
@@ -733,6 +742,11 @@ type Querier interface {
 	// Open incidents, then those resolved since the given time, newest first.
 	// host_names line up with host_ids; a deleted host shows its id.
 	ListSecurityIncidents(ctx context.Context, arg ListSecurityIncidentsParams) ([]ListSecurityIncidentsRow, error)
+	// One row per host: non-member brute_force events overlapping the window.
+	ListSecurityTimelineBruteForce(ctx context.Context, arg ListSecurityTimelineBruteForceParams) ([]ListSecurityTimelineBruteForceRow, error)
+	// Events on the incident's hosts that overlap the window, members first.
+	// Non-member brute_force rows are folded by ListSecurityTimelineBruteForce.
+	ListSecurityTimelineEvents(ctx context.Context, arg ListSecurityTimelineEventsParams) ([]ListSecurityTimelineEventsRow, error)
 	ListSessionsByUserID(ctx context.Context, userID string) ([]UserSession, error)
 	ListStalledComplianceScans(ctx context.Context, startedAt pgtype.Timestamp) ([]ListStalledComplianceScansRow, error)
 	ListStalledComplianceScansWithDetails(ctx context.Context, startedAt pgtype.Timestamp) ([]ListStalledComplianceScansWithDetailsRow, error)

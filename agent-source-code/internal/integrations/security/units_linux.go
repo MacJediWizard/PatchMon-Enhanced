@@ -53,6 +53,9 @@ type unitScan struct {
 	roots  []string          // resolved unit and generator roots, scanned themselves
 	homes  homeAliases
 	data   UnitsData
+	// content holds the bytes of diffable /etc units when config diffs are
+	// on (nil value = too large to diff).
+	content map[string][]byte
 }
 
 // systemdUnits reports a hash of every unit file, drop-in, wants link and
@@ -68,6 +71,9 @@ func (h *procHost) systemdUnits(ctx context.Context, env Env) Result {
 	users, _ := h.readUsers()
 	s := &unitScan{h: h, salt: env.Salt, budget: maxUnitWalk, units: map[string]Unit{}, owner: map[string]string{},
 		homes: homeAliasesOf(users, env.Salt)}
+	if env.ConfigDiffs {
+		s.content = map[string][]byte{}
+	}
 	for _, root := range append(slices.Clone(unitRoots), generatorRoots...) {
 		if r, err := resolveIn(h.root, root); err == nil {
 			s.roots = append(s.roots, r)
@@ -130,7 +136,46 @@ func (h *procHost) systemdUnits(ctx context.Context, env Env) Result {
 		s.data.Units = append(s.data.Units, u)
 	}
 	slices.SortFunc(s.data.Units, func(a, b Unit) int { return cmp.Compare(a.Path, b.Path) })
-	return Result{Status: StatusOK, Data: s.data, Hashed: true}
+	if !env.ConfigDiffs {
+		h.mu.Lock()
+		h.unitDiff.off(h)
+		h.mu.Unlock()
+		return Result{Status: StatusOK, Data: s.data, Hashed: true}
+	}
+	var jobs []diffJob
+	var unread []string
+	for _, u := range s.data.Units {
+		if !unitDiffAllowed(u) {
+			continue
+		}
+		if body, ok := s.content[u.Path]; ok {
+			jobs = append(jobs, diffJob{path: u.Path, content: body, sha: u.SHA256})
+		} else {
+			unread = append(unread, u.Path)
+		}
+	}
+	h.mu.Lock()
+	diffs, next := runDiffs(jobs, unread, h.unitDiff.current(h))
+	h.mu.Unlock()
+	withDiffs := s.data
+	withDiffs.Units = slices.Clone(s.data.Units)
+	for i := range withDiffs.Units {
+		withDiffs.Units[i].Diff = diffs[withDiffs.Units[i].Path]
+	}
+	return Result{Status: StatusOK, Data: withDiffs, HashOf: s.data, Hashed: true, Commit: h.unitDiff.commitFunc(h, next)}
+}
+
+// keepContent remembers a diffable unit's bytes (nil = too large).
+func (s *unitScan) keepContent(shown string, body []byte) {
+	if s.content == nil || !diffAllowed(shown, true) {
+		return
+	}
+	if len(body) > maxDiffFileLen {
+		body = nil
+	} else if body == nil {
+		body = []byte{}
+	}
+	s.content[shown] = body
 }
 
 func (s *unitScan) add(u Unit) error {
@@ -163,6 +208,9 @@ func (s *unitScan) systemEntry(full, shown, root string, fi os.FileInfo) error {
 		u := Unit{Path: cleanString(shown), SHA256: bigFileMarker(fi),
 			Mode: fmt.Sprintf("%04o", unixMode(fi.Mode())), Owner: systemOwner(fi, s.salt)}
 		s.owner[shown] = shown
+		if s.content != nil && diffAllowed(shown, true) {
+			s.content[shown] = nil
+		}
 		return s.add(u)
 	}
 	f, err := openNoFollow(full, fi)
@@ -175,6 +223,7 @@ func (s *unitScan) systemEntry(full, shown, root string, fi os.FileInfo) error {
 		return nil
 	}
 	s.h.hashes++
+	s.keepContent(shown, body)
 	u := Unit{Path: cleanString(shown), SHA256: sha256Hex(body),
 		Mode: fmt.Sprintf("%04o", unixMode(fi.Mode())), Owner: systemOwner(fi, s.salt)}
 	if root == "/etc/systemd/system" {

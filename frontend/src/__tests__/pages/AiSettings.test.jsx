@@ -53,6 +53,8 @@ function settings(over = {}) {
 		ai_review_enabled: true,
 		ai_accept_hints_enabled: false,
 		ai_patch_priority_enabled: false,
+		ai_config_explain_enabled: false,
+		ai_incident_story_enabled: false,
 		ai_daily_token_budget: 200000,
 		...over,
 	};
@@ -238,6 +240,41 @@ describe("AiSettings", () => {
 		expect(
 			screen.getByText(/it never accepts anything for you/),
 		).toBeInTheDocument();
+	});
+
+	it("new toggles default off and save", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({
+				ai_insights_enabled: true,
+				ai_config_explain_enabled: undefined,
+				ai_incident_story_enabled: undefined,
+			}),
+		});
+		renderPage();
+		const explain = await screen.findByRole("switch", {
+			name: "Change explanations",
+		});
+		const story = screen.getByRole("switch", { name: "Incident stories" });
+		expect(explain).toHaveAttribute("aria-checked", "false");
+		expect(story).toHaveAttribute("aria-checked", "false");
+		expect(
+			screen.getByText(/Password files are never read\./),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(/the AI only writes the story/),
+		).toBeInTheDocument();
+		fireEvent.click(explain);
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_config_explain_enabled: true,
+			}),
+		);
+		fireEvent.click(story);
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_incident_story_enabled: true,
+			}),
+		);
 	});
 
 	it("says package names go to the provider", async () => {

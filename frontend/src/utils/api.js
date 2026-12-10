@@ -180,6 +180,10 @@ export const securityAPI = {
 	// Pending updates across all hosts, ordered by exposure (never by AI).
 	getPatchPriority: (limit = 50) =>
 		api.get("/security/patch-priority", { params: { limit } }),
+	// An incident's events in order, with stages and patterns (never AI).
+	getIncidentTimeline: (id) => api.get(`/security/incidents/${id}/timeline`),
+	// Asks the AI to tell an incident's story. It never resolves anything.
+	askIncidentStory: (id) => api.post(`/security/incidents/${id}/ai-story`),
 };
 
 // Host health checks: what each check finds now, for all hosts or one host.
@@ -207,6 +211,9 @@ export const adminHostsAPI = {
 	// Asks the AI for an opinion. It never accepts anything.
 	askSecurityEventHint: (hostId, eventId) =>
 		api.post(`/hosts/${hostId}/security/events/${eventId}/ai-hint`),
+	// Asks the AI what a captured config change means. It changes nothing.
+	askSecurityEventExplain: (hostId, eventId) =>
+		api.post(`/hosts/${hostId}/security/events/${eventId}/ai-explain`),
 	getPatchPriority: (hostId) =>
 		api.get(`/hosts/${hostId}/security/patch-priority`),
 	explainPatchPriority: (hostId) =>

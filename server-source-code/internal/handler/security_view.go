@@ -84,6 +84,9 @@ func (h *SecurityHandler) GetFleetSummary(w http.ResponseWriter, r *http.Request
 		Error(w, http.StatusInternalServerError, "Failed to load security summary")
 		return
 	}
+	if !aiTextAllowed(r.Context()) {
+		stripIncidentAI(sum.Incidents)
+	}
 	JSON(w, http.StatusOK, sum)
 }
 

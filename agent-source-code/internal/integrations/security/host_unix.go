@@ -14,6 +14,12 @@ import (
 	"time"
 )
 
+// Where the agent keeps the last content of watched files, to diff against.
+const (
+	configBaselineFile = "security_config_baseline.json"
+	unitBaselineFile   = "security_unit_baseline.json"
+)
+
 // highFDFloor is the smallest open-file count reported. The server applies
 // its own threshold (default 100) for scoring.
 const highFDFloor = 100
@@ -50,6 +56,9 @@ type procHost struct {
 	sweep   sweepState             // background mount sweep for setuid files
 	hashes  int                    // files hashed by the persistence checks (for tests)
 
+	cfgDiff  diffTracker // configs check: previous redacted content, for diffs
+	unitDiff diffTracker // systemd_units check: the same for /etc units
+
 	authMu  sync.Mutex
 	authPos *authPos // nil until loaded from stateDir
 
@@ -62,7 +71,8 @@ type procHost struct {
 func newProcHost(root string, pkgs pkgDB, j journal, stateDir string) *procHost {
 	return &procHost{root: root, pkgs: pkgs, journal: j, stateDir: stateDir, now: time.Now,
 		owners: map[string]string{}, configs: map[string]Config{}, units: map[string]Unit{},
-		setuid: map[string]setuidEntry{}}
+		setuid:  map[string]setuidEntry{},
+		cfgDiff: diffTracker{file: configBaselineFile}, unitDiff: diffTracker{file: unitBaselineFile}}
 }
 
 // Collect implements Host. Checks this OS cannot run report unsupported
@@ -83,11 +93,11 @@ func (h *procHost) Collect(ctx context.Context, check string, env Env) Result {
 		}
 		return Result{Status: StatusOK, Data: ls, Hashed: true}
 	case Configs:
-		cs, err := h.configsCheck(ctx)
+		cs, withDiffs, commit, err := h.configsCheck(ctx, env)
 		if err != nil {
 			return Result{Status: StatusError, Reason: err.Error()}
 		}
-		return Result{Status: StatusOK, Data: cs, Hashed: true}
+		return Result{Status: StatusOK, Data: withDiffs, HashOf: cs, Hashed: true, Commit: commit}
 	case Processes:
 		ps, err := h.processes(ctx, env)
 		if err != nil {
@@ -278,7 +288,12 @@ func (h *procHost) pkgChangedAt(ctx context.Context, cache map[string]*time.Time
 	return t
 }
 
-func (h *procHost) configsCheck(ctx context.Context) ([]Config, error) {
+// configsCheck hashes the watched config files. With env.ConfigDiffs on it
+// also reads allowlisted files (once, race-safe) and returns, besides the
+// plain list cs, a copy withDiffs carrying the redacted diff of each changed
+// file, and commit, which saves the new baseline once the report is sent.
+// The cached h.configs never hold a diff.
+func (h *procHost) configsCheck(ctx context.Context, env Env) (cs, withDiffs []Config, commit func() error, err error) {
 	var paths []string
 	for _, g := range configGlobs {
 		matches, err := filepath.Glob(h.path(g))
@@ -298,6 +313,8 @@ func (h *procHost) configsCheck(ctx context.Context) ([]Config, error) {
 
 	out := make([]Config, 0, len(paths))
 	current := make(map[string]Config, len(paths))
+	var jobs []diffJob
+	var unread []string // watched and diffable, but the read failed this tick
 	for _, p := range paths {
 		if len(out) == maxConfigs {
 			break
@@ -306,9 +323,20 @@ func (h *procHost) configsCheck(ctx context.Context) ([]Config, error) {
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxConfigLen {
 			continue
 		}
-		sum, err := fileSHA256(h.path(p))
-		if err != nil {
-			continue
+		var sum string
+		if env.ConfigDiffs && diffAllowed(p, false) {
+			if sha, content, err := readCapped(h.path(p)); err == nil {
+				sum = sha
+				jobs = append(jobs, diffJob{path: p, content: content, sha: sha})
+			} else {
+				unread = append(unread, p)
+			}
+		}
+		if sum == "" {
+			// Not diffable (or not a regular file any more): metadata only.
+			if sum, err = fileSHA256(h.path(p)); err != nil {
+				continue
+			}
 		}
 		c := Config{Path: p, SHA256: sum, Mode: fmt.Sprintf("%04o", unixMode(fi.Mode())), Owner: fileOwner(fi)}
 		h.mu.Lock()
@@ -329,8 +357,18 @@ func (h *procHost) configsCheck(ctx context.Context) ([]Config, error) {
 	}
 	h.mu.Lock()
 	h.configs = current
+	if !env.ConfigDiffs {
+		h.cfgDiff.off(h)
+		h.mu.Unlock()
+		return out, out, nil, nil
+	}
+	diffs, next := runDiffs(jobs, unread, h.cfgDiff.current(h))
 	h.mu.Unlock()
-	return out, nil
+	withDiffs = slices.Clone(out)
+	for i := range withDiffs {
+		withDiffs[i].Diff = diffs[withDiffs[i].Path]
+	}
+	return out, withDiffs, h.cfgDiff.commitFunc(h, next), nil
 }
 
 // unixMode converts a Go FileMode to the classic octal permission bits.

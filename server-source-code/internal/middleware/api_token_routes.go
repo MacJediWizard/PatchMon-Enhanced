@@ -17,9 +17,10 @@ import (
 //   - /search returns other users' names and email addresses
 //   - /ai/* spends money with, and sends data to, an outside provider
 //   - /security/ai-brief does the same, so the apps say "run a brief on the web"
-//   - the ai-hint and patch-priority/explain POSTs spend money, like
-//     /security/ai-brief; token responses omit AI hints so a script cannot
-//     act on a verdict
+//   - the ai-hint, patch-priority/explain, ai-explain and incident ai-story
+//     POSTs spend money, like /security/ai-brief; token responses omit AI
+//     hints, explanations, stories and incident AI titles so a script cannot
+//     act on AI text
 //   - PUT /hosts/{hostId}/security changes which checks a host runs
 //
 // The security baseline, AI observation and compliance framework routes are
@@ -94,6 +95,7 @@ var apiTokenRoutes = routeSet(
 	"GET /hosts/{hostId}/security/events/{eventId}/context",
 	"GET /hosts/{hostId}/security/patch-priority",
 	"GET /security/patch-priority",
+	"GET /security/incidents/{id}/timeline",
 	"GET /security/ai-overview",
 	"GET /security/ai-reviews",
 	"POST /security/ai-reviews/{id}/dismiss",
