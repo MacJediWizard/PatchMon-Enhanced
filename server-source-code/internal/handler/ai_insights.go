@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/middleware"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 )
 
 // SecurityBriefer writes an AI security brief and saves the run. It returns
@@ -30,10 +32,25 @@ func (h *AIHandler) WithInsights(st *store.AIInsightsStore, security *store.Secu
 	return h
 }
 
+// SecurityAdvisor writes AI accept hints and patch notes and saves the run.
+// Each returns nil when its feature is off, and cached is true when the
+// input has not changed since the last answer. *queue.AIInsights satisfies it.
+type SecurityAdvisor interface {
+	AcceptHint(ctx context.Context, d *database.DB, tenantHost string, c *store.SecurityEventContext) (*insights.Run, bool)
+	PatchNote(ctx context.Context, d *database.DB, tenantHost string, p *store.HostPatchPriority) (*insights.Run, bool)
+}
+
+// WithAdvisor adds "Ask AI" for accept hints and "Explain" for patch notes.
+// advisor may be nil, which turns both off.
+func (h *AIHandler) WithAdvisor(advisor SecurityAdvisor) *AIHandler {
+	h.advisor = advisor
+	return h
+}
+
 var (
-	aiFeatures = []string{insights.FeatureTriage, insights.FeatureBrief, insights.FeatureCorrelation, insights.FeatureReview}
+	aiFeatures = []string{insights.FeatureTriage, insights.FeatureBrief, insights.FeatureCorrelation, insights.FeatureReview, insights.FeatureAcceptHint, insights.FeaturePatchPriority}
 	aiStatuses = []string{insights.StatusOK, insights.StatusDropped, insights.StatusFailed, insights.StatusBudget, insights.StatusDisabled}
-	aiSubjects = []string{insights.SubjectHost, insights.SubjectIncident, insights.SubjectReport, insights.SubjectBrief}
+	aiSubjects = []string{insights.SubjectHost, insights.SubjectIncident, insights.SubjectReport, insights.SubjectBrief, insights.SubjectEvent}
 )
 
 func queryLimit(r *http.Request) (int, bool) {
@@ -224,14 +241,16 @@ func (h *AIHandler) AIOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	JSON(w, http.StatusOK, map[string]any{
 		"ai": map[string]any{
-			"available":           true,
-			"enabled":             s.AiEnabled,
-			"configured":          aiReady(s, h.enc),
-			"insights_enabled":    s.AiInsightsEnabled,
-			"triage_enabled":      s.AiTriageEnabled,
-			"brief_enabled":       s.AiBriefEnabled,
-			"correlation_enabled": s.AiCorrelationEnabled,
-			"review_enabled":      s.AiReviewEnabled,
+			"available":              true,
+			"enabled":                s.AiEnabled,
+			"configured":             aiReady(s, h.enc),
+			"insights_enabled":       s.AiInsightsEnabled,
+			"triage_enabled":         s.AiTriageEnabled,
+			"brief_enabled":          s.AiBriefEnabled,
+			"correlation_enabled":    s.AiCorrelationEnabled,
+			"review_enabled":         s.AiReviewEnabled,
+			"accept_hints_enabled":   s.AiAcceptHintsEnabled,
+			"patch_priority_enabled": s.AiPatchPriorityEnabled,
 		},
 		"latest_brief": latest,
 		"reviews":      reviews,
@@ -257,4 +276,81 @@ func runView(r insights.Run) store.AIRunView {
 		v.Output = json.RawMessage(out)
 	}
 	return v
+}
+
+// AcceptHintNow handles POST /api/v1/hosts/{hostId}/security/events/{eventId}/ai-hint:
+// the AI's opinion on whether a new connection or listening port looks
+// expected. It is advice only; accepting the event is still a separate click.
+func (h *AIHandler) AcceptHintNow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	hostID, eventID := chi.URLParam(r, "hostId"), chi.URLParam(r, "eventId")
+	c, err := h.security.EventContext(ctx, hostID, eventID)
+	if errors.Is(err, store.ErrSecurityNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		Error(w, http.StatusNotFound, "Not found on this host")
+		return
+	}
+	if err != nil {
+		slog.Error("ai insights: event context failed", "host_id", hostID, "event_id", eventID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load event context")
+		return
+	}
+	switch {
+	case c.Type != "new_outbound" && c.Type != "new_listener":
+		Error(w, http.StatusConflict, "AI hints are only offered for new connections and listening ports")
+		return
+	case !c.Eligible || !c.HintEligible:
+		Error(w, http.StatusConflict, "This event is closed or cannot be accepted")
+		return
+	}
+	userID, _ := ctx.Value(middleware.UserIDKey).(string)
+	if !h.checkRateLimit(ctx, userID) {
+		Error(w, http.StatusTooManyRequests, "Too many AI requests. Please wait a minute.")
+		return
+	}
+	var run *insights.Run
+	cached := false
+	if h.advisor != nil {
+		run, cached = h.advisor.AcceptHint(ctx, h.dbs.DB(ctx), hostctx.TenantHostKey(ctx), c)
+	}
+	if run == nil {
+		Error(w, http.StatusConflict, "AI accept hints are off. Turn on AI Insights and accept hints in AI settings.")
+		return
+	}
+	JSON(w, http.StatusOK, map[string]any{"run": runView(*run), "cached": cached})
+}
+
+// PatchNoteNow handles POST /api/v1/hosts/{hostId}/security/patch-priority/explain:
+// the AI says why the top-ranked updates matter. The order is not its to change.
+func (h *AIHandler) PatchNoteNow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	hostID := chi.URLParam(r, "hostId")
+	p, err := h.security.HostPatchPriority(ctx, hostID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		Error(w, http.StatusNotFound, "Host not found")
+		return
+	}
+	if err != nil {
+		slog.Error("ai insights: patch priority failed", "host_id", hostID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load patch priority")
+		return
+	}
+	if len(p.Items) == 0 {
+		Error(w, http.StatusConflict, "This host has no pending updates")
+		return
+	}
+	userID, _ := ctx.Value(middleware.UserIDKey).(string)
+	if !h.checkRateLimit(ctx, userID) {
+		Error(w, http.StatusTooManyRequests, "Too many AI requests. Please wait a minute.")
+		return
+	}
+	var run *insights.Run
+	cached := false
+	if h.advisor != nil {
+		run, cached = h.advisor.PatchNote(ctx, h.dbs.DB(ctx), hostctx.TenantHostKey(ctx), p)
+	}
+	if run == nil {
+		Error(w, http.StatusConflict, "AI patch notes are off. Turn on AI Insights and patch notes in AI settings.")
+		return
+	}
+	JSON(w, http.StatusOK, map[string]any{"run": runView(*run), "cached": cached})
 }

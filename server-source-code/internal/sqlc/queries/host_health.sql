@@ -250,3 +250,56 @@ JOIN hosts h ON h.id = cf.host_id
 WHERE cf.sha256 <> mj.major_sha AND mj.major_count * 2 > mj.have
   AND (sqlc.narg(host_id)::TEXT IS NULL OR cf.host_id = sqlc.narg(host_id)::TEXT)
 GROUP BY cf.group_id, g.name, cf.host_id, h.friendly_name, h.hostname;
+
+-- name: DeleteHostSecurityListenersNotIn :exec
+-- Drops listeners the host no longer reports. ids are proto|addr|port.
+DELETE FROM host_security_listeners
+WHERE host_id = sqlc.arg(host_id)::TEXT
+  AND NOT ((proto || '|' || addr || '|' || port::TEXT) = ANY(sqlc.arg(ids)::TEXT[]));
+
+-- name: UpsertHostSecurityListeners :exec
+-- Records the host's current listening set (listeners: [{proto, addr, port,
+-- proc, pkg, lib_pkgs}]). updated_at moves only when the owner changed.
+INSERT INTO host_security_listeners (host_id, proto, addr, port, proc, pkg, lib_pkgs, updated_at)
+SELECT sqlc.arg(host_id)::TEXT, i.proto, i.addr, i.port, i.proc, i.pkg, COALESCE(i.lib_pkgs, '{}'), NOW()
+FROM jsonb_to_recordset(sqlc.arg(listeners)::JSONB) AS i(proto TEXT, addr TEXT, port INTEGER, proc TEXT, pkg TEXT, lib_pkgs TEXT[])
+ON CONFLICT (host_id, proto, addr, port) DO UPDATE SET
+    proc = EXCLUDED.proc, pkg = EXCLUDED.pkg, lib_pkgs = EXCLUDED.lib_pkgs,
+    updated_at = CASE WHEN host_security_listeners.proc = EXCLUDED.proc AND host_security_listeners.pkg = EXCLUDED.pkg
+                       AND host_security_listeners.lib_pkgs = EXCLUDED.lib_pkgs
+        THEN host_security_listeners.updated_at ELSE EXCLUDED.updated_at END;
+
+-- name: DeleteHostSecurityListeners :exec
+DELETE FROM host_security_listeners WHERE host_id = $1;
+
+-- name: ListHostSecurityListeners :many
+SELECT proto, addr, port, proc, pkg, lib_pkgs, updated_at FROM host_security_listeners
+WHERE host_id = $1 ORDER BY port, proto, addr;
+
+-- name: ListHostSecurityListenersOnPort :many
+SELECT proto, addr, port, proc, pkg FROM host_security_listeners
+WHERE host_id = $1 AND port = $2 ORDER BY proto, addr;
+
+-- name: SetHostSecurityListenerFailures :one
+UPDATE host_security_state SET listener_failures = sqlc.arg(n)::INT WHERE host_id = sqlc.arg(host_id)::TEXT
+RETURNING listener_failures;
+
+-- name: UpsertHostSecurityPeers :exec
+-- Records outbound destinations per program (peers: [{exe, comm, raddr, rport}]).
+INSERT INTO host_security_peers (host_id, exe, comm, raddr, rport, last_seen)
+SELECT sqlc.arg(host_id)::TEXT, i.exe, i.comm, i.raddr, i.rport, NOW()
+FROM jsonb_to_recordset(sqlc.arg(peers)::JSONB) AS i(exe TEXT, comm TEXT, raddr TEXT, rport INTEGER)
+ON CONFLICT (host_id, exe, raddr, rport) DO UPDATE SET last_seen = NOW(), comm = EXCLUDED.comm;
+
+-- name: ListPeerPortsToAddresses :many
+-- Distinct remote ports this exe reached on any of the given addresses in the window.
+SELECT DISTINCT rport FROM host_security_peers
+WHERE host_id = sqlc.arg(host_id)::TEXT AND exe = sqlc.arg(exe)::TEXT
+  AND raddr = ANY(sqlc.arg(addrs)::TEXT[]) AND last_seen >= NOW() - INTERVAL '30 days'
+ORDER BY rport;
+
+-- name: DeleteHostSecurityPeers :exec
+DELETE FROM host_security_peers WHERE host_id = $1;
+
+-- name: DeleteOldHostSecurityPeers :execrows
+DELETE FROM host_security_peers WHERE last_seen < NOW() - INTERVAL '30 days';

@@ -78,6 +78,8 @@ type Listener struct {
 	Proc  string
 	Pkg   string // package owning the process binary, "" if unknown
 	Addr  string // bound address, "" if unknown
+	// LibPkgs are the packages owning shared objects the process maps.
+	LibPkgs []string
 }
 
 // Key is the socket's protocol and port, as Docker publishes them.
@@ -100,13 +102,15 @@ func EphemeralKey(proto, proc string) string { return proto + ":ephemeral:" + pr
 // TCP bound to loopback are keyed by program. A socket with no known program
 // keeps its port.
 func (l Listener) BaselineKey() string {
-	if l.Port >= EphemeralPortMin && l.Proc != "" && (l.Proto == "udp" || loopback(l.Addr)) {
+	if l.Port >= EphemeralPortMin && l.Proc != "" && (l.Proto == "udp" || Loopback(l.Addr)) {
 		return EphemeralKey(l.Proto, l.Proc)
 	}
 	return l.Key()
 }
 
-func loopback(addr string) bool {
+// Loopback reports whether addr is a loopback address. Patch priority uses
+// the same test, so the two never disagree on what is local.
+func Loopback(addr string) bool {
 	a, err := netip.ParseAddr(addr)
 	return err == nil && a.IsLoopback()
 }

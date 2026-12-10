@@ -45,18 +45,20 @@ func (s *SettingsStore) Update(ctx context.Context, settings *models.Settings) e
 // UpdateAI saves only the AI columns (assistant and AI Insights) of settings.
 func (s *SettingsStore) UpdateAI(ctx context.Context, settings *models.Settings) error {
 	return s.db.DB(ctx).Queries.UpdateAISettings(ctx, db.UpdateAISettingsParams{
-		ID:                   settings.ID,
-		AiEnabled:            settings.AiEnabled,
-		AiProvider:           settings.AiProvider,
-		AiModel:              settings.AiModel,
-		AiApiKey:             settings.AiAPIKey,
-		AiBaseUrl:            settings.AiBaseURL,
-		AiInsightsEnabled:    settings.AiInsightsEnabled,
-		AiTriageEnabled:      settings.AiTriageEnabled,
-		AiBriefEnabled:       settings.AiBriefEnabled,
-		AiCorrelationEnabled: settings.AiCorrelationEnabled,
-		AiReviewEnabled:      settings.AiReviewEnabled,
-		AiDailyTokenBudget:   safeconv.ClampToInt32(settings.AiDailyTokenBudget),
+		ID:                     settings.ID,
+		AiEnabled:              settings.AiEnabled,
+		AiProvider:             settings.AiProvider,
+		AiModel:                settings.AiModel,
+		AiApiKey:               settings.AiAPIKey,
+		AiBaseUrl:              settings.AiBaseURL,
+		AiInsightsEnabled:      settings.AiInsightsEnabled,
+		AiTriageEnabled:        settings.AiTriageEnabled,
+		AiBriefEnabled:         settings.AiBriefEnabled,
+		AiCorrelationEnabled:   settings.AiCorrelationEnabled,
+		AiReviewEnabled:        settings.AiReviewEnabled,
+		AiAcceptHintsEnabled:   settings.AiAcceptHintsEnabled,
+		AiPatchPriorityEnabled: settings.AiPatchPriorityEnabled,
+		AiDailyTokenBudget:     safeconv.ClampToInt32(settings.AiDailyTokenBudget),
 	})
 }
 

@@ -12,16 +12,25 @@ UPDATE settings SET
     ai_brief_enabled = sqlc.arg(ai_brief_enabled),
     ai_correlation_enabled = sqlc.arg(ai_correlation_enabled),
     ai_review_enabled = sqlc.arg(ai_review_enabled),
+    ai_accept_hints_enabled = sqlc.arg(ai_accept_hints_enabled),
+    ai_patch_priority_enabled = sqlc.arg(ai_patch_priority_enabled),
     ai_daily_token_budget = sqlc.arg(ai_daily_token_budget),
     updated_at = NOW()
 WHERE id = sqlc.arg(id);
 
 -- name: InsertAIRun :exec
 INSERT INTO ai_runs (id, feature, status, provider, model, prompt_tokens, completion_tokens,
-                     subject_type, subject_id, output, error, duration_ms, created_at)
+                     subject_type, subject_id, output, error, duration_ms, created_at, input_digest)
 VALUES (sqlc.arg(id), sqlc.arg(feature), sqlc.arg(status), sqlc.arg(provider), sqlc.arg(model),
         sqlc.arg(prompt_tokens), sqlc.arg(completion_tokens), sqlc.narg(subject_type), sqlc.narg(subject_id),
-        sqlc.narg(output), sqlc.narg(error), sqlc.arg(duration_ms), sqlc.arg(created_at));
+        sqlc.narg(output), sqlc.narg(error), sqlc.arg(duration_ms), sqlc.arg(created_at), sqlc.arg(input_digest));
+
+-- name: GetLatestAIRunForSubject :one
+SELECT id, feature, status, provider, model, prompt_tokens, completion_tokens,
+       subject_type, subject_id, output, error, duration_ms, created_at, input_digest
+FROM ai_runs
+WHERE feature = $1 AND subject_type = $2 AND subject_id = $3
+ORDER BY created_at DESC, id DESC LIMIT 1;
 
 -- name: ListAIRuns :many
 -- Newest first. Each filter is skipped when NULL.

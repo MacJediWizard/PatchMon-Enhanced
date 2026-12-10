@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { formatError, formatRelativeTime, securityAPI } from "../../utils/api";
 import { AiWarning, SecurityAiCard } from "./AiInsights";
 import { HostHealthCard } from "./HostHealthCard";
+import { FleetPatchPriorityCard } from "./PatchPriorityCard";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	describeEvent,
@@ -518,6 +519,7 @@ export default function SecurityInsights({ canManage = false }) {
 				<IncidentList incidents={data.incidents ?? []} />
 			</Card>
 
+			<FleetPatchPriorityCard />
 			<SecurityAiCard canManage={canManage} />
 
 			<Card title="Addresses attacking several hosts">

@@ -24,6 +24,7 @@ type connRow struct {
 	LAddr, RAddr string
 	LPort, RPort int
 	Comm, Exe    string
+	Pkg          string // package owning Exe; "" when unknown
 }
 
 // peerKey groups connections. Outbound connections are grouped by program,
@@ -68,7 +69,7 @@ func buildConnections(rows []connRow, listening map[int]bool) *ConnectionStats {
 		}
 		p := groups[k]
 		if p == nil {
-			p = &ConnectionPeer{Proto: proto, RAddr: k.raddr, RPort: r.RPort, LPort: r.LPort, Comm: k.comm, Exe: k.exe}
+			p = &ConnectionPeer{Proto: proto, RAddr: k.raddr, RPort: r.RPort, LPort: r.LPort, Comm: k.comm, Exe: k.exe, Pkg: cleanString(r.Pkg)}
 			groups[k] = p
 		}
 		p.Count++

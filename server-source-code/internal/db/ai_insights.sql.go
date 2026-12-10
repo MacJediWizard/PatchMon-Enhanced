@@ -43,12 +43,48 @@ func (q *Queries) DismissSecurityAIReview(ctx context.Context, arg DismissSecuri
 	return result.RowsAffected(), nil
 }
 
+const getLatestAIRunForSubject = `-- name: GetLatestAIRunForSubject :one
+SELECT id, feature, status, provider, model, prompt_tokens, completion_tokens,
+       subject_type, subject_id, output, error, duration_ms, created_at, input_digest
+FROM ai_runs
+WHERE feature = $1 AND subject_type = $2 AND subject_id = $3
+ORDER BY created_at DESC, id DESC LIMIT 1
+`
+
+type GetLatestAIRunForSubjectParams struct {
+	Feature     string  `json:"feature"`
+	SubjectType *string `json:"subject_type"`
+	SubjectID   *string `json:"subject_id"`
+}
+
+func (q *Queries) GetLatestAIRunForSubject(ctx context.Context, arg GetLatestAIRunForSubjectParams) (AiRun, error) {
+	row := q.db.QueryRow(ctx, getLatestAIRunForSubject, arg.Feature, arg.SubjectType, arg.SubjectID)
+	var i AiRun
+	err := row.Scan(
+		&i.ID,
+		&i.Feature,
+		&i.Status,
+		&i.Provider,
+		&i.Model,
+		&i.PromptTokens,
+		&i.CompletionTokens,
+		&i.SubjectType,
+		&i.SubjectID,
+		&i.Output,
+		&i.Error,
+		&i.DurationMs,
+		&i.CreatedAt,
+		&i.InputDigest,
+	)
+	return i, err
+}
+
 const insertAIRun = `-- name: InsertAIRun :exec
 INSERT INTO ai_runs (id, feature, status, provider, model, prompt_tokens, completion_tokens,
-                     subject_type, subject_id, output, error, duration_ms, created_at)
+                     subject_type, subject_id, output, error, duration_ms, created_at, input_digest)
 VALUES ($1, $2, $3, $4, $5,
         $6, $7, $8, $9,
-        $10, $11, $12, $13)
+        $10, $11, $12, $13, $14)
 `
 
 type InsertAIRunParams struct {
@@ -65,6 +101,7 @@ type InsertAIRunParams struct {
 	Error            *string          `json:"error"`
 	DurationMs       int32            `json:"duration_ms"`
 	CreatedAt        pgtype.Timestamp `json:"created_at"`
+	InputDigest      string           `json:"input_digest"`
 }
 
 func (q *Queries) InsertAIRun(ctx context.Context, arg InsertAIRunParams) error {
@@ -82,6 +119,7 @@ func (q *Queries) InsertAIRun(ctx context.Context, arg InsertAIRunParams) error 
 		arg.Error,
 		arg.DurationMs,
 		arg.CreatedAt,
+		arg.InputDigest,
 	)
 	return err
 }
@@ -132,8 +170,24 @@ type ListAIRunsParams struct {
 	RowLimit    int32   `json:"row_limit"`
 }
 
+type ListAIRunsRow struct {
+	ID               string           `json:"id"`
+	Feature          string           `json:"feature"`
+	Status           string           `json:"status"`
+	Provider         string           `json:"provider"`
+	Model            string           `json:"model"`
+	PromptTokens     int32            `json:"prompt_tokens"`
+	CompletionTokens int32            `json:"completion_tokens"`
+	SubjectType      *string          `json:"subject_type"`
+	SubjectID        *string          `json:"subject_id"`
+	Output           []byte           `json:"output"`
+	Error            *string          `json:"error"`
+	DurationMs       int32            `json:"duration_ms"`
+	CreatedAt        pgtype.Timestamp `json:"created_at"`
+}
+
 // Newest first. Each filter is skipped when NULL.
-func (q *Queries) ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]AiRun, error) {
+func (q *Queries) ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]ListAIRunsRow, error) {
 	rows, err := q.db.Query(ctx, listAIRuns,
 		arg.Feature,
 		arg.SubjectType,
@@ -145,9 +199,9 @@ func (q *Queries) ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]AiRun
 		return nil, err
 	}
 	defer rows.Close()
-	var items []AiRun
+	var items []ListAIRunsRow
 	for rows.Next() {
-		var i AiRun
+		var i ListAIRunsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.Feature,
@@ -460,24 +514,28 @@ UPDATE settings SET
     ai_brief_enabled = $8,
     ai_correlation_enabled = $9,
     ai_review_enabled = $10,
-    ai_daily_token_budget = $11,
+    ai_accept_hints_enabled = $11,
+    ai_patch_priority_enabled = $12,
+    ai_daily_token_budget = $13,
     updated_at = NOW()
-WHERE id = $12
+WHERE id = $14
 `
 
 type UpdateAISettingsParams struct {
-	AiEnabled            bool    `json:"ai_enabled"`
-	AiProvider           string  `json:"ai_provider"`
-	AiModel              *string `json:"ai_model"`
-	AiApiKey             *string `json:"ai_api_key"`
-	AiBaseUrl            *string `json:"ai_base_url"`
-	AiInsightsEnabled    bool    `json:"ai_insights_enabled"`
-	AiTriageEnabled      bool    `json:"ai_triage_enabled"`
-	AiBriefEnabled       bool    `json:"ai_brief_enabled"`
-	AiCorrelationEnabled bool    `json:"ai_correlation_enabled"`
-	AiReviewEnabled      bool    `json:"ai_review_enabled"`
-	AiDailyTokenBudget   int32   `json:"ai_daily_token_budget"`
-	ID                   string  `json:"id"`
+	AiEnabled              bool    `json:"ai_enabled"`
+	AiProvider             string  `json:"ai_provider"`
+	AiModel                *string `json:"ai_model"`
+	AiApiKey               *string `json:"ai_api_key"`
+	AiBaseUrl              *string `json:"ai_base_url"`
+	AiInsightsEnabled      bool    `json:"ai_insights_enabled"`
+	AiTriageEnabled        bool    `json:"ai_triage_enabled"`
+	AiBriefEnabled         bool    `json:"ai_brief_enabled"`
+	AiCorrelationEnabled   bool    `json:"ai_correlation_enabled"`
+	AiReviewEnabled        bool    `json:"ai_review_enabled"`
+	AiAcceptHintsEnabled   bool    `json:"ai_accept_hints_enabled"`
+	AiPatchPriorityEnabled bool    `json:"ai_patch_priority_enabled"`
+	AiDailyTokenBudget     int32   `json:"ai_daily_token_budget"`
+	ID                     string  `json:"id"`
 }
 
 // Writes only the AI columns, so saving AI settings cannot touch any other
@@ -494,6 +552,8 @@ func (q *Queries) UpdateAISettings(ctx context.Context, arg UpdateAISettingsPara
 		arg.AiBriefEnabled,
 		arg.AiCorrelationEnabled,
 		arg.AiReviewEnabled,
+		arg.AiAcceptHintsEnabled,
+		arg.AiPatchPriorityEnabled,
 		arg.AiDailyTokenBudget,
 		arg.ID,
 	)

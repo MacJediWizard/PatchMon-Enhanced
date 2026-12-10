@@ -146,6 +146,9 @@ type Querier interface {
 	// Dashboard stats
 	CountDockerHosts(ctx context.Context) (int32, error)
 	CountEnabledHostRepositories(ctx context.Context) (int32, error)
+	// Watchdog hosts with no listener rows, and pending updates on watchdog hosts.
+	CountFleetPendingByExposure(ctx context.Context) (CountFleetPendingByExposureRow, error)
+	CountHostBaselineKeysByKind(ctx context.Context, arg CountHostBaselineKeysByKindParams) (int32, error)
 	CountHostWindowsUpdateRows(ctx context.Context, hostID string) (CountHostWindowsUpdateRowsRow, error)
 	CountHosts(ctx context.Context) (int64, error)
 	CountHostsBySecurityEnabled(ctx context.Context) (CountHostsBySecurityEnabledRow, error)
@@ -158,6 +161,8 @@ type Querier interface {
 	CountMobileDevicesForOtherTokens(ctx context.Context, arg CountMobileDevicesForOtherTokensParams) (int64, error)
 	CountNetworks(ctx context.Context, arg CountNetworksParams) (int32, error)
 	CountNetworksByHostID(ctx context.Context, hostID string) (int32, error)
+	// Split by trust: accepted or pinned by a person, or learned before this event was first seen.
+	CountOtherHostsWithBaselineKey(ctx context.Context, arg CountOtherHostsWithBaselineKeyParams) (CountOtherHostsWithBaselineKeyRow, error)
 	CountPatchRuns(ctx context.Context, arg CountPatchRunsParams) (int64, error)
 	CountPatchRunsTotal(ctx context.Context, hostIds []string) (int64, error)
 	CountRepositories(ctx context.Context) (int32, error)
@@ -221,6 +226,10 @@ type Querier interface {
 	DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg DeleteHostSecurityBaselineKeysByKindParams) error
 	// Drops config files the host no longer reports.
 	DeleteHostSecurityConfigsNotIn(ctx context.Context, arg DeleteHostSecurityConfigsNotInParams) error
+	DeleteHostSecurityListeners(ctx context.Context, hostID string) error
+	// Drops listeners the host no longer reports. ids are proto|addr|port.
+	DeleteHostSecurityListenersNotIn(ctx context.Context, arg DeleteHostSecurityListenersNotInParams) error
+	DeleteHostSecurityPeers(ctx context.Context, hostID string) error
 	DeleteHostsByIDs(ctx context.Context, dollar_1 []string) error
 	DeleteImageByID(ctx context.Context, id string) error
 	DeleteImagesByIDs(ctx context.Context, dollar_1 []string) error
@@ -232,6 +241,7 @@ type Querier interface {
 	DeleteOldAIRuns(ctx context.Context, before pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityAttackIPs(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
+	DeleteOldHostSecurityPeers(ctx context.Context) (int64, error)
 	// Batched: reports are the largest security table (one row per host every
 	// five minutes).
 	DeleteOldHostSecurityReports(ctx context.Context, arg DeleteOldHostSecurityReportsParams) (int64, error)
@@ -280,6 +290,8 @@ type Querier interface {
 	DismissSecurityAIReview(ctx context.Context, arg DismissSecurityAIReviewParams) (int64, error)
 	ExistsByUsernameOrEmail(ctx context.Context, arg ExistsByUsernameOrEmailParams) (bool, error)
 	ExistsPatchPolicyExclusion(ctx context.Context, arg ExistsPatchPolicyExclusionParams) (bool, error)
+	// Hosts that have this address as their primary IP or on any interface.
+	FindHostsByAddress(ctx context.Context, addr string) ([]FindHostsByAddressRow, error)
 	FindSessionByUserAndDevice(ctx context.Context, arg FindSessionByUserAndDeviceParams) (UserSession, error)
 	FindSessionByUserAndDeviceID(ctx context.Context, arg FindSessionByUserAndDeviceIDParams) (UserSession, error)
 	FindSessionWithTfaBypass(ctx context.Context, arg FindSessionWithTfaBypassParams) (FindSessionWithTfaBypassRow, error)
@@ -392,6 +404,7 @@ type Querier interface {
 	// per-id aggregate round-trips are no longer needed.
 	GetHostPackagesWithHostsByPackageID(ctx context.Context, packageID string) ([]GetHostPackagesWithHostsByPackageIDRow, error)
 	GetHostPackagesWithPackages(ctx context.Context, hostID string) ([]GetHostPackagesWithPackagesRow, error)
+	GetHostPendingPackage(ctx context.Context, arg GetHostPendingPackageParams) (GetHostPendingPackageRow, error)
 	GetHostRefsForPackageIDs(ctx context.Context, arg GetHostRefsForPackageIDsParams) ([]GetHostRefsForPackageIDsRow, error)
 	GetHostRepositoriesByHostID(ctx context.Context, hostID string) ([]GetHostRepositoriesByHostIDRow, error)
 	GetHostRepositoriesForRepo(ctx context.Context, repositoryID string) ([]GetHostRepositoriesForRepoRow, error)
@@ -427,6 +440,7 @@ type Querier interface {
 	GetImagesByHostID(ctx context.Context, hostID string) ([]DockerImage, error)
 	GetImagesByIDs(ctx context.Context, dollar_1 []string) ([]DockerImage, error)
 	GetImagesBySource(ctx context.Context) ([]GetImagesBySourceRow, error)
+	GetLatestAIRunForSubject(ctx context.Context, arg GetLatestAIRunForSubjectParams) (AiRun, error)
 	GetLatestCompletedScans(ctx context.Context) ([]GetLatestCompletedScansRow, error)
 	GetLatestCompletedScansByHostAllTypes(ctx context.Context, hostID string) ([]GetLatestCompletedScansByHostAllTypesRow, error)
 	GetLatestCompletedScansByProfile(ctx context.Context, profileID string) ([]GetLatestCompletedScansByProfileRow, error)
@@ -555,7 +569,7 @@ type Querier interface {
 	InsertUpdateHistory(ctx context.Context, arg InsertUpdateHistoryParams) error
 	IsAutoPatchHostAllowed(ctx context.Context, hostID string) (bool, error)
 	// Newest first. Each filter is skipped when NULL.
-	ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]AiRun, error)
+	ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]ListAIRunsRow, error)
 	ListActiveAlertsByType(ctx context.Context, type_ string) ([]ListActiveAlertsByTypeRow, error)
 	ListActiveComplianceScans(ctx context.Context) ([]ListActiveComplianceScansRow, error)
 	ListActivePatchRuns(ctx context.Context) ([]ListActivePatchRunsRow, error)
@@ -595,6 +609,13 @@ type Querier interface {
 	// Addresses that failed logins on at least min_hosts watched hosts since the
 	// given time, most hosts first. host_names line up with host_ids.
 	ListFleetAttackers(ctx context.Context, arg ListFleetAttackersParams) ([]ListFleetAttackersRow, error)
+	// Pending kernel and core library security updates on watchdog hosts. The
+	// name lists between the kernel-names and core-library-names markers must
+	// match security.IsKernelPackage and security.IsCoreLibrary (a test checks).
+	ListFleetKernelPending(ctx context.Context) ([]ListFleetKernelPendingRow, error)
+	// Pending updates for packages that own a listener or are mapped by one
+	// (lib_pkgs), on hosts with the watchdog on.
+	ListFleetListeningPendingPackages(ctx context.Context) ([]ListFleetListeningPendingPackagesRow, error)
 	// The newest open events across hosts whose watchdog is on, worst first.
 	ListFleetOpenSecurityEvents(ctx context.Context, limit int32) ([]ListFleetOpenSecurityEventsRow, error)
 	// Every host with the watchdog on: its state (NULL until the first report),
@@ -612,6 +633,8 @@ type Querier interface {
 	// has at a version other than the one most of them run. Windows Update and
 	// winget entries are left out.
 	ListGroupPackageDrift(ctx context.Context, hostID *string) ([]ListGroupPackageDriftRow, error)
+	ListHostAddresses(ctx context.Context, id string) (ListHostAddressesRow, error)
+	ListHostBaselineKeysWithPrefix(ctx context.Context, arg ListHostBaselineKeysWithPrefixParams) ([]string, error)
 	ListHostContainerPorts(ctx context.Context, hostID string) ([][]byte, error)
 	ListHostGroups(ctx context.Context) ([]HostGroup, error)
 	ListHostGroupsWithHostCount(ctx context.Context) ([]ListHostGroupsWithHostCountRow, error)
@@ -623,10 +646,15 @@ type Querier interface {
 	// Every host name and friendly name, so AI prompts can replace them.
 	ListHostNamesForAliasing(ctx context.Context) ([]ListHostNamesForAliasingRow, error)
 	ListHostOptions(ctx context.Context, arg ListHostOptionsParams) ([]ListHostOptionsRow, error)
+	ListHostPendingPackagesForPriority(ctx context.Context, hostID string) ([]ListHostPendingPackagesForPriorityRow, error)
+	// Running containers only. ports keeps the bind address: {"80/tcp":"0.0.0.0:8080"}.
+	ListHostRunningPublishedContainers(ctx context.Context, hostID string) ([]ListHostRunningPublishedContainersRow, error)
 	ListHostSecurityBaselineKeys(ctx context.Context, hostID string) ([]HostSecurityBaselineKey, error)
 	ListHostSecurityBaselines(ctx context.Context, hostID string) ([]HostSecurityBaseline, error)
 	ListHostSecurityEvents(ctx context.Context, arg ListHostSecurityEventsParams) ([]HostSecurityEvent, error)
 	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
+	ListHostSecurityListeners(ctx context.Context, hostID string) ([]ListHostSecurityListenersRow, error)
+	ListHostSecurityListenersOnPort(ctx context.Context, arg ListHostSecurityListenersOnPortParams) ([]ListHostSecurityListenersOnPortRow, error)
 	// One row per host whose watchdog is on and that has reported at least once,
 	// with the latest report's check statuses.
 	ListHostSecurityMonitorRows(ctx context.Context) ([]ListHostSecurityMonitorRowsRow, error)
@@ -688,6 +716,8 @@ type Querier interface {
 	ListPatchRunsOrderByStartedAtAsc(ctx context.Context, arg ListPatchRunsOrderByStartedAtAscParams) ([]ListPatchRunsOrderByStartedAtAscRow, error)
 	ListPatchRunsOrderByStatus(ctx context.Context, arg ListPatchRunsOrderByStatusParams) ([]ListPatchRunsOrderByStatusRow, error)
 	ListPatchRunsOrderByStatusDesc(ctx context.Context, arg ListPatchRunsOrderByStatusDescParams) ([]ListPatchRunsOrderByStatusDescRow, error)
+	// Distinct remote ports this exe reached on any of the given addresses in the window.
+	ListPeerPortsToAddresses(ctx context.Context, arg ListPeerPortsToAddressesParams) ([]int32, error)
 	ListPendingPatchRunItems(ctx context.Context, patchRunID string) ([]PatchRunItem, error)
 	// Devices under the app's bundle ID or its watch app's, of active users whose role
 	// and registering token (unexpired) both still grant can_view_hosts: alerts name
@@ -770,6 +800,7 @@ type Querier interface {
 	// Accepting never downgrades a pinned key.
 	SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error
 	SetHostSecurityLatestDetail(ctx context.Context, arg SetHostSecurityLatestDetailParams) error
+	SetHostSecurityListenerFailures(ctx context.Context, arg SetHostSecurityListenerFailuresParams) (int32, error)
 	SetNewsletterSubscribed(ctx context.Context, id string) error
 	SetPatchRunPolicySnapshot(ctx context.Context, arg SetPatchRunPolicySnapshotParams) error
 	SetPatchRunRebootRequired(ctx context.Context, arg SetPatchRunRebootRequiredParams) error
@@ -928,8 +959,16 @@ type Querier interface {
 	// [{path, sha256}]). updated_at moves only when the content changed.
 	UpsertHostSecurityConfigs(ctx context.Context, arg UpsertHostSecurityConfigsParams) error
 	// Opens an event, or bumps the open event with the same condition_key.
+	// pkg_updated means "the package changed around when this was first seen",
+	// so a bump keeps the stored flag and may only add it while first_seen is
+	// still inside the package window (pkg_slack_secs before now).
 	UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error)
 	UpsertHostSecurityHourly(ctx context.Context, arg UpsertHostSecurityHourlyParams) error
+	// Records the host's current listening set (listeners: [{proto, addr, port,
+	// proc, pkg, lib_pkgs}]). updated_at moves only when the owner changed.
+	UpsertHostSecurityListeners(ctx context.Context, arg UpsertHostSecurityListenersParams) error
+	// Records outbound destinations per program (peers: [{exe, comm, raddr, rport}]).
+	UpsertHostSecurityPeers(ctx context.Context, arg UpsertHostSecurityPeersParams) error
 	UpsertHostSecuritySalt(ctx context.Context, arg UpsertHostSecuritySaltParams) (HostSecuritySalt, error)
 	UpsertHostSecurityState(ctx context.Context, arg UpsertHostSecurityStateParams) error
 	UpsertMobileDevice(ctx context.Context, arg UpsertMobileDeviceParams) (UpsertMobileDeviceRow, error)

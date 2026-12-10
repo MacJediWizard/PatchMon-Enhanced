@@ -137,7 +137,9 @@ CREATE TABLE IF NOT EXISTS settings (
     ai_brief_enabled BOOLEAN NOT NULL DEFAULT true,
     ai_correlation_enabled BOOLEAN NOT NULL DEFAULT true,
     ai_review_enabled BOOLEAN NOT NULL DEFAULT true,
-    ai_daily_token_budget INTEGER NOT NULL DEFAULT 200000
+    ai_daily_token_budget INTEGER NOT NULL DEFAULT 200000,
+    ai_accept_hints_enabled BOOLEAN NOT NULL DEFAULT false,
+    ai_patch_priority_enabled BOOLEAN NOT NULL DEFAULT false
 );
 
 -- host_groups
@@ -837,7 +839,8 @@ CREATE TABLE IF NOT EXISTS host_security_state (
     expected_salt_id TEXT,
     last_factors JSONB NOT NULL DEFAULT '[]',
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    latest_detail JSONB
+    latest_detail JSONB,
+    listener_failures INTEGER NOT NULL DEFAULT 0
 );
 
 -- Welford (n <= 50) then EWMA running statistics per numeric metric.
@@ -933,7 +936,7 @@ CREATE INDEX IF NOT EXISTS idx_security_incidents_unnamed ON security_incidents 
 -- One row per AI Insights call (see 000071).
 CREATE TABLE IF NOT EXISTS ai_runs (
     id TEXT PRIMARY KEY,
-    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review')),
+    feature TEXT NOT NULL CHECK (feature IN ('triage', 'brief', 'correlation', 'review', 'accept_hint', 'patch_priority')),
     status TEXT NOT NULL CHECK (status IN ('ok', 'dropped', 'failed', 'budget', 'disabled')),
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
@@ -944,7 +947,8 @@ CREATE TABLE IF NOT EXISTS ai_runs (
     output JSONB,
     error TEXT,
     duration_ms INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    input_digest TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_ai_runs_subject ON ai_runs (feature, subject_type, subject_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_runs_created ON ai_runs (created_at);
@@ -1196,6 +1200,35 @@ CREATE TABLE IF NOT EXISTS host_security_configs (
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (host_id, path)
 );
+
+-- Latest listening set per host (000078).
+CREATE TABLE IF NOT EXISTS host_security_listeners (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    proto TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    proc TEXT NOT NULL DEFAULT '',
+    pkg TEXT NOT NULL DEFAULT '',
+    lib_pkgs TEXT[] NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (host_id, proto, addr, port)
+);
+CREATE INDEX IF NOT EXISTS idx_host_security_listeners_port ON host_security_listeners (host_id, port);
+CREATE INDEX IF NOT EXISTS idx_host_security_listeners_pkg ON host_security_listeners (pkg) WHERE pkg <> '';
+CREATE INDEX IF NOT EXISTS idx_host_security_listeners_libs ON host_security_listeners USING GIN (lib_pkgs);
+
+-- Outbound destinations per program, kept 30 days (000078).
+CREATE TABLE IF NOT EXISTS host_security_peers (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    exe TEXT NOT NULL,
+    comm TEXT NOT NULL,
+    raddr TEXT NOT NULL,
+    rport INTEGER NOT NULL,
+    last_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (host_id, exe, raddr, rport)
+);
+CREATE INDEX IF NOT EXISTS idx_host_security_peers_raddr ON host_security_peers (host_id, raddr);
+CREATE INDEX IF NOT EXISTS idx_host_security_peers_last_seen ON host_security_peers (last_seen);
 
 -- Apple devices registered for push notifications (apple_push destinations).
 CREATE TABLE IF NOT EXISTS mobile_devices (

@@ -135,11 +135,20 @@ DELETE FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2 AND sou
 
 -- name: UpsertHostSecurityEvent :one
 -- Opens an event, or bumps the open event with the same condition_key.
+-- pkg_updated means "the package changed around when this was first seen",
+-- so a bump keeps the stored flag and may only add it while first_seen is
+-- still inside the package window (pkg_slack_secs before now).
 INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count)
 VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
 ON CONFLICT (host_id, condition_key) WHERE resolved_at IS NULL DO UPDATE SET
     severity = EXCLUDED.severity,
-    evidence = EXCLUDED.evidence,
+    evidence = (EXCLUDED.evidence - 'pkg_updated') || CASE
+        WHEN host_security_events.evidence->'pkg_updated' = 'true'::jsonb THEN '{"pkg_updated": true}'::jsonb
+        WHEN EXCLUDED.evidence->'pkg_updated' = 'true'::jsonb
+            AND host_security_events.first_seen >= CURRENT_TIMESTAMP - make_interval(secs => sqlc.arg(pkg_slack_secs)::DOUBLE PRECISION)
+            THEN '{"pkg_updated": true}'::jsonb
+        ELSE '{}'::jsonb
+    END,
     last_seen = CURRENT_TIMESTAMP,
     count = host_security_events.count + 1
 RETURNING id, (xmax = 0)::BOOLEAN AS inserted;
@@ -404,3 +413,98 @@ DELETE FROM security_incidents WHERE status = 'resolved' AND resolved_at < $1;
 
 -- name: SetHostSecurityLatestDetail :exec
 UPDATE host_security_state SET latest_detail = $2 WHERE host_id = $1;
+
+-- name: FindHostsByAddress :many
+-- Hosts that have this address as their primary IP or on any interface.
+SELECT h.id, h.friendly_name, h.hostname, h.security_enabled FROM hosts h
+WHERE h.ip = sqlc.arg(addr)::TEXT
+   OR (jsonb_typeof(h.network_interfaces) = 'array' AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(h.network_interfaces) i,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(i->'addresses') = 'array' THEN i->'addresses' ELSE '[]'::jsonb END) a
+        WHERE a->>'address' = sqlc.arg(addr)::TEXT))
+ORDER BY h.id LIMIT 4;
+
+-- name: ListHostAddresses :one
+SELECT h.ip, h.network_interfaces, h.security_enabled, h.os_type FROM hosts h WHERE h.id = $1;
+
+-- name: ListHostRunningPublishedContainers :many
+-- Running containers only. ports keeps the bind address: {"80/tcp":"0.0.0.0:8080"}.
+SELECT name, image_name, image_tag, ports FROM docker_containers
+WHERE host_id = $1 AND ports IS NOT NULL AND state = 'running'
+ORDER BY name;
+
+-- name: CountOtherHostsWithBaselineKey :one
+-- Split by trust: accepted or pinned by a person, or learned before this event was first seen.
+SELECT
+  count(DISTINCT host_id) FILTER (WHERE source IN ('accepted','pinned'))::INT AS by_person,
+  count(DISTINCT host_id) FILTER (WHERE source = 'learned' AND first_seen < sqlc.arg(before)::TIMESTAMP)::INT AS learned_before
+FROM host_security_baseline_keys
+WHERE kind = sqlc.arg(kind)::TEXT AND key = sqlc.arg(key)::TEXT AND host_id <> sqlc.arg(host_id)::TEXT;
+
+-- name: CountHostBaselineKeysByKind :one
+SELECT count(*)::INT FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2;
+
+-- name: ListHostBaselineKeysWithPrefix :many
+SELECT key FROM host_security_baseline_keys
+WHERE host_id = sqlc.arg(host_id)::TEXT AND kind = sqlc.arg(kind)::TEXT AND starts_with(key, sqlc.arg(prefix)::TEXT);
+
+-- name: GetHostPendingPackage :one
+SELECT hp.is_security_update, hp.current_version, hp.available_version
+FROM host_packages hp JOIN packages p ON p.id = hp.package_id
+WHERE hp.host_id = $1 AND p.name = $2 AND hp.needs_update
+LIMIT 1;
+
+-- name: ListHostPendingPackagesForPriority :many
+SELECT p.name, hp.is_security_update, hp.current_version, hp.available_version, ps.first_seen_pending
+FROM host_packages hp
+JOIN packages p ON p.id = hp.package_id
+LEFT JOIN host_package_pending_since ps ON ps.host_id = hp.host_id AND ps.package_id = hp.package_id
+WHERE hp.host_id = $1 AND hp.needs_update AND hp.wua_browse_only IS NOT TRUE
+ORDER BY p.name;
+
+-- name: ListFleetListeningPendingPackages :many
+-- Pending updates for packages that own a listener or are mapped by one
+-- (lib_pkgs), on hosts with the watchdog on.
+SELECT l.host_id, h.friendly_name, h.hostname, p.name, hp.is_security_update,
+       hp.current_version, hp.available_version, ps.first_seen_pending,
+       l.proto, l.addr, l.port, l.proc, l.pkg, l.lib_pkgs
+FROM host_security_listeners l
+JOIN hosts h ON h.id = l.host_id AND h.security_enabled AND h.os_type NOT ILIKE 'windows%'
+JOIN packages p ON p.name = l.pkg OR p.name = ANY(l.lib_pkgs)
+JOIN host_packages hp ON hp.host_id = l.host_id AND hp.package_id = p.id AND hp.needs_update
+    AND hp.wua_browse_only IS NOT TRUE
+LEFT JOIN host_package_pending_since ps ON ps.host_id = hp.host_id AND ps.package_id = hp.package_id
+ORDER BY l.host_id, p.name, l.port;
+
+-- name: ListFleetKernelPending :many
+-- Pending kernel and core library security updates on watchdog hosts. The
+-- name lists between the kernel-names and core-library-names markers must
+-- match security.IsKernelPackage and security.IsCoreLibrary (a test checks).
+SELECT hp.host_id, h.friendly_name, h.hostname, p.name, hp.is_security_update,
+       hp.current_version, hp.available_version, ps.first_seen_pending
+FROM host_packages hp
+JOIN hosts h ON h.id = hp.host_id AND h.security_enabled AND h.os_type NOT ILIKE 'windows%'
+JOIN packages p ON p.id = hp.package_id
+LEFT JOIN host_package_pending_since ps ON ps.host_id = hp.host_id AND ps.package_id = hp.package_id
+WHERE hp.needs_update AND hp.is_security_update AND hp.wua_browse_only IS NOT TRUE
+  AND (
+    -- kernel-names:begin
+    p.name LIKE 'linux-image-%' OR p.name LIKE 'linux-modules-%' OR p.name LIKE 'kernel-modules%'
+    OR p.name IN ('kernel', 'kernel-core', 'linux')
+    -- kernel-names:end
+    -- core-library-names:begin
+    OR p.name LIKE 'libssl%' OR p.name LIKE 'zlib%' OR p.name LIKE 'libcurl%' OR p.name LIKE 'libgnutls%'
+    OR p.name IN ('openssl', 'glibc', 'libc6', 'libnss3', 'systemd-libs')
+    -- core-library-names:end
+  )
+ORDER BY hp.host_id, p.name;
+
+-- name: CountFleetPendingByExposure :one
+-- Watchdog hosts with no listener rows, and pending updates on watchdog hosts.
+SELECT
+  (SELECT count(*) FROM hosts h WHERE h.security_enabled AND h.os_type NOT ILIKE 'windows%'
+     AND NOT EXISTS (SELECT 1 FROM host_security_listeners l WHERE l.host_id = h.id))::INT AS hosts_without_listeners,
+  (SELECT count(*) FROM host_packages hp JOIN hosts h ON h.id = hp.host_id AND h.security_enabled
+     WHERE hp.needs_update AND hp.wua_browse_only IS NOT TRUE)::INT AS pending,
+  (SELECT count(*) FROM host_packages hp JOIN hosts h ON h.id = hp.host_id AND h.security_enabled
+     WHERE hp.needs_update AND hp.is_security_update AND hp.wua_browse_only IS NOT TRUE)::INT AS pending_security;

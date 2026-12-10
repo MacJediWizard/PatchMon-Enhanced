@@ -247,13 +247,13 @@ func TestMobileApiTokenRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &overview); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"enabled", "configured", "insights_enabled", "triage_enabled", "brief_enabled", "correlation_enabled", "review_enabled"} {
+	for _, k := range []string{"enabled", "configured", "insights_enabled", "triage_enabled", "brief_enabled", "correlation_enabled", "review_enabled", "accept_hints_enabled", "patch_priority_enabled"} {
 		if _, ok := overview.AI[k].(bool); !ok {
 			t.Errorf("ai.%s = %v, want a bool", k, overview.AI[k])
 		}
 	}
-	if len(overview.AI) != 8 {
-		t.Errorf("ai carries %d keys, want only the 8 flags: %v", len(overview.AI), overview.AI)
+	if len(overview.AI) != 10 {
+		t.Errorf("ai carries %d keys, want only the 10 flags: %v", len(overview.AI), overview.AI)
 	}
 	if overview.Reviews == nil {
 		t.Error("reviews is not an array")
@@ -272,6 +272,9 @@ func TestMobileApiTokenRoutes(t *testing.T) {
 		{"GET", "/compliance/frameworks/nist_800_171_r2/controls/3.1.1", "", 200, `3.1.1`},
 		{"GET", "/compliance/frameworks/nope", "", 404, ""},
 		{"GET", "/alerts?condition_key=none", "", 200, `"success":true`},
+		{"GET", "/hosts/" + id + "/security/events/" + id + "/context", "", 404, "Not found"},
+		{"GET", "/hosts/" + id + "/security/patch-priority", "", 404, "Host not found"},
+		{"GET", "/security/patch-priority?limit=5", "", 200, `"items"`},
 	} {
 		rec := e.do(c.method, c.path, tok, c.body)
 		if rec.Code != c.code || !strings.Contains(rec.Body.String(), c.contains) {
@@ -279,7 +282,8 @@ func TestMobileApiTokenRoutes(t *testing.T) {
 		}
 	}
 
-	for _, r := range [][2]string{{"POST", "/security/ai-brief"}, {"GET", "/ai/status"}, {"GET", "/ai/runs"}, {"PUT", "/hosts/" + id + "/security"}, {"POST", "/hosts/" + id + "/security/audit-rules/install"}} {
+	for _, r := range [][2]string{{"POST", "/security/ai-brief"}, {"GET", "/ai/status"}, {"GET", "/ai/runs"}, {"PUT", "/hosts/" + id + "/security"}, {"POST", "/hosts/" + id + "/security/audit-rules/install"},
+		{"POST", "/hosts/" + id + "/security/events/" + id + "/ai-hint"}, {"POST", "/hosts/" + id + "/security/patch-priority/explain"}} {
 		e.want(e.do(r[0], r[1], tok, "{}"), 403, tokenRouteRefused)
 	}
 

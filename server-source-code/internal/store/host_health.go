@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
@@ -136,6 +138,132 @@ func syncHostSecurityConfigs(ctx context.Context, q *db.Queries, hostID string, 
 	}
 	if err := q.UpsertHostSecurityConfigs(ctx, db.UpsertHostSecurityConfigsParams{HostID: hostID, Configs: b}); err != nil {
 		return fmt.Errorf("UpsertHostSecurityConfigs: %w", err)
+	}
+	return nil
+}
+
+// maxListenerLibPkgs caps the library packages stored per listener.
+const maxListenerLibPkgs = 32
+
+// listenerRow is one stored listening socket.
+type listenerRow struct {
+	Proto   string   `json:"proto"`
+	Addr    string   `json:"addr"`
+	Port    int      `json:"port"`
+	Proc    string   `json:"proc"`
+	Pkg     string   `json:"pkg"`
+	LibPkgs []string `json:"lib_pkgs"`
+}
+
+func (l listenerRow) id() string { return l.Proto + "|" + l.Addr + "|" + strconv.Itoa(l.Port) }
+
+// normListenerAddr turns the agent's bound address into the stored form.
+// "*" (all interfaces, as some agents print it) and anything that does not
+// parse become "", which patch priority treats as unknown scope, so free
+// text never counts as reachable.
+func normListenerAddr(addr string) string {
+	a, err := netip.ParseAddr(addr)
+	if err != nil {
+		return ""
+	}
+	return a.Unmap().String()
+}
+
+// newListenerRow builds the stored row from a validated listener.
+func newListenerRow(l secListener, libs []string) listenerRow {
+	if libs == nil {
+		libs = []string{}
+	}
+	return listenerRow{Proto: l.Proto, Addr: normListenerAddr(l.Addr), Port: l.Port, Proc: l.Proc, Pkg: l.Pkg, LibPkgs: libs}
+}
+
+// cleanLibPkgs dedupes the agent's library packages, drops values that fail
+// checkStr and caps the list.
+func cleanLibPkgs(in []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range in {
+		if p == "" || seen[p] || len(p) > maxPeerPkg || checkStr("listener lib pkg", p) != nil {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+		if len(out) == maxListenerLibPkgs {
+			break
+		}
+	}
+	return out
+}
+
+// syncHostSecurityListeners replaces the host's stored listening set with a
+// full listeners report. An empty list clears it.
+func syncHostSecurityListeners(ctx context.Context, q *db.Queries, hostID string, ls []listenerRow) error {
+	ids := []string{}
+	var rows []listenerRow
+	seen := map[string]bool{}
+	for _, l := range ls {
+		if seen[l.id()] {
+			continue
+		}
+		seen[l.id()] = true
+		ids = append(ids, l.id())
+		rows = append(rows, l)
+	}
+	if err := q.DeleteHostSecurityListenersNotIn(ctx, db.DeleteHostSecurityListenersNotInParams{HostID: hostID, Ids: ids}); err != nil {
+		return fmt.Errorf("DeleteHostSecurityListenersNotIn: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	if err := q.UpsertHostSecurityListeners(ctx, db.UpsertHostSecurityListenersParams{HostID: hostID, Listeners: b}); err != nil {
+		return fmt.Errorf("UpsertHostSecurityListeners: %w", err)
+	}
+	return nil
+}
+
+// maxPeerRowsPerReport caps the destinations one report records.
+const maxPeerRowsPerReport = 500
+
+type peerRow struct {
+	Exe   string `json:"exe"`
+	Comm  string `json:"comm"`
+	RAddr string `json:"raddr"`
+	RPort int    `json:"rport"`
+}
+
+// upsertHostSecurityPeers records which program reached which address and
+// port. Peers without an exe are skipped: same-program facts match on exe.
+func upsertHostSecurityPeers(ctx context.Context, q *db.Queries, hostID string, peers []secPeer) error {
+	var rows []peerRow
+	seen := map[peerRow]bool{}
+	for _, p := range peers {
+		if p.Exe == "" {
+			continue
+		}
+		r := peerRow{Exe: p.Exe, RAddr: p.RAddr, RPort: p.RPort}
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		r.Comm = p.Comm
+		rows = append(rows, r)
+		if len(rows) == maxPeerRowsPerReport {
+			break
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	if err := q.UpsertHostSecurityPeers(ctx, db.UpsertHostSecurityPeersParams{HostID: hostID, Peers: b}); err != nil {
+		return fmt.Errorf("UpsertHostSecurityPeers: %w", err)
 	}
 	return nil
 }

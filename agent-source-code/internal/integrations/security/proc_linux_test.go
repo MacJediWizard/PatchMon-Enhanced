@@ -6,6 +6,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -132,18 +134,18 @@ func TestProcHostListeners(t *testing.T) {
 	}
 	got := res.Data.([]Listener)
 	want := []Listener{
-		{"tcp", "0.0.0.0", 22, "sshd", "openssh-server"},
-		{"tcp", "::", 22, "sshd", "openssh-server"},
-		{"tcp", "::1", 631, "", ""}, // no process holds inode 5555
-		{"tcp", "127.0.0.1", 3306, "mysqld", "mysql-server"},
-		{"tcp", "127.0.0.1", 6667, "", ""},
-		{"udp", "127.0.0.53", 53, "", ""},
+		{Proto: "tcp", Addr: "0.0.0.0", Port: 22, Proc: "sshd", Pkg: "openssh-server"},
+		{Proto: "tcp", Addr: "::", Port: 22, Proc: "sshd", Pkg: "openssh-server"},
+		{Proto: "tcp", Addr: "::1", Port: 631, Proc: "", Pkg: ""}, // no process holds inode 5555
+		{Proto: "tcp", Addr: "127.0.0.1", Port: 3306, Proc: "mysqld", Pkg: "mysql-server"},
+		{Proto: "tcp", Addr: "127.0.0.1", Port: 6667, Proc: "", Pkg: ""},
+		{Proto: "udp", Addr: "127.0.0.53", Port: 53, Proc: "", Pkg: ""},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		if !reflect.DeepEqual(got[i], want[i]) {
 			t.Errorf("listener %d: got %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -156,6 +158,35 @@ func TestProcHostListeners(t *testing.T) {
 	// The hash is stable across runs over the same state.
 	if hashData(got) != hashData(h.Collect(context.Background(), Listeners, Env{}).Data) {
 		t.Error("listener hash is not stable")
+	}
+}
+
+// systemd holds socket-activated listeners as well as the daemon it hands
+// them to; the daemon wins, and systemd keeps a socket no daemon has yet.
+func TestProcHostListenersSocketActivation(t *testing.T) {
+	root := fixtureRoot(t)
+	write(t, root, "/proc/1/comm", "systemd\n", 0o444)
+	write(t, root, "/proc/1/stat", "1 (systemd) S 0 1 1", 0o444)
+	link(t, root, "/proc/1/exe", "/usr/lib/systemd/systemd")
+	link(t, root, "/proc/1/fd/236", "socket:[1111]")
+	link(t, root, "/proc/1/fd/237", "socket:[4444]")
+	link(t, root, "/proc/1/fd/238", "socket:[5555]")
+	db := &fakePkgDB{owners: map[string]string{"/usr/sbin/sshd": "openssh-server", "/usr/lib/systemd/systemd": "systemd"}}
+	res := newProcHost(root, db, nil, "").Collect(context.Background(), Listeners, Env{})
+	if res.Status != StatusOK {
+		t.Fatalf("status %s (%s)", res.Status, res.Reason)
+	}
+	got := map[string]Listener{}
+	for _, l := range res.Data.([]Listener) {
+		got[l.Addr+":"+strconv.Itoa(l.Port)] = l
+	}
+	for _, k := range []string{"0.0.0.0:22", ":::22"} {
+		if l := got[k]; l.Proc != "sshd" || l.Pkg != "openssh-server" {
+			t.Errorf("%s: got %+v, want sshd/openssh-server", k, l)
+		}
+	}
+	if l := got["::1:631"]; l.Proc != "systemd" || l.Pkg != "systemd" {
+		t.Errorf("::1:631: got %+v, want systemd", l)
 	}
 }
 
@@ -273,5 +304,95 @@ func TestProcHostMissingProc(t *testing.T) {
 	}
 	if r := h.Collect(context.Background(), Configs, Env{}); r.Status != StatusOK || len(r.Data.([]Config)) != 0 {
 		t.Errorf("configs on an empty root: %+v", r)
+	}
+}
+
+func TestListenerLibPkgs(t *testing.T) {
+	root := fixtureRoot(t)
+	var maps strings.Builder
+	maps.WriteString("55d0a0000000-55d0a0001000 r--p 00000000 08:01 100 /usr/sbin/sshd\n")
+	maps.WriteString("55d0a1000000-55d0a1021000 rw-p 00000000 00:00 0 [heap]\n")
+	maps.WriteString("7f0000000000-7f0000001000 r-xp 00000000 08:01 200 /usr/lib/x86_64-linux-gnu/libssl.so.3\n")
+	maps.WriteString("7f0000001000-7f0000002000 r--p 00001000 08:01 200 /usr/lib/x86_64-linux-gnu/libssl.so.3\n")
+	maps.WriteString("7f0000002000-7f0000003000 r-xp 00000000 08:01 201 /usr/lib/x86_64-linux-gnu/libcrypto.so.3\n")
+	maps.WriteString("7f0000003000-7f0000004000 r-xp 00000000 08:01 202 /usr/lib/x86_64-linux-gnu/libz.so.1 (deleted)\n")
+	maps.WriteString("7f0000004000-7f0000005000 r-xp 00000000 08:01 203 /usr/lib/locale/locale-archive\n")
+	maps.WriteString("7f0000005000-7f0000006000 r-xp 00000000 08:01 204 /usr/lib/sshd-session.so.x/notalib\n")
+	maps.WriteString("7f0000006000-7f0000007000 r-xp 00000000 08:01 205 /usr/lib/x86_64-linux-gnu/libunowned.so.1\n")
+	maps.WriteString("7f0000007000-7f0000008000 r-xp 00000000 08:01 206 /usr/lib/x86_64-linux-gnu/libsshd-own.so.1\n")
+	owners := map[string]string{
+		"/usr/sbin/sshd":                           "openssh-server",
+		"/usr/lib/x86_64-linux-gnu/libssl.so.3":    "libssl3",
+		"/usr/lib/x86_64-linux-gnu/libcrypto.so.3": "libssl3",
+		// Merged /usr: dpkg knows zlib only under its pre-merge name.
+		"/lib/x86_64-linux-gnu/libz.so.1":            "zlib1g",
+		"/usr/lib/locale/locale-archive":             "locales",
+		"/usr/lib/x86_64-linux-gnu/libsshd-own.so.1": "openssh-server",
+	}
+	// 40 more packages: the list is capped at 32, keeping core libraries.
+	for i := range 40 {
+		p := "/usr/lib/extra/libx" + strconv.Itoa(100+i) + ".so"
+		maps.WriteString("7f1000000000-7f1000001000 r-xp 00000000 08:01 300 " + p + "\n")
+		owners[p] = "pkg-" + strconv.Itoa(100+i)
+	}
+	write(t, root, "/proc/100/maps", maps.String(), 0o444)
+	db := &fakePkgDB{owners: owners}
+	h := newProcHost(root, db, nil, "")
+	res := h.Collect(context.Background(), Listeners, Env{})
+	if res.Status != StatusOK {
+		t.Fatalf("status %s (%s)", res.Status, res.Reason)
+	}
+	ls := res.Data.([]Listener)
+	var sshd []Listener
+	for _, l := range ls {
+		switch l.Proc {
+		case "sshd":
+			sshd = append(sshd, l)
+		default:
+			if len(l.LibPkgs) != 0 {
+				t.Errorf("%+v: no maps file, want no libraries", l)
+			}
+		}
+	}
+	if len(sshd) != 2 {
+		t.Fatalf("sshd listeners %+v", sshd)
+	}
+	got := sshd[0].LibPkgs
+	if len(got) != maxLibPkgs {
+		t.Fatalf("got %d packages %v, want %d", len(got), got, maxLibPkgs)
+	}
+	if !slices.IsSorted(got) || slices.Contains(got, "openssh-server") || slices.Contains(got, "locales") {
+		t.Errorf("libraries %v: want sorted, without its own package or non-.so files", got)
+	}
+	if got[0] != "libssl3" || slices.Contains(got[1:], "libssl3") {
+		t.Errorf("libssl3 must appear once, first: %v", got)
+	}
+	if !slices.Contains(got, "zlib1g") {
+		t.Errorf("zlib1g (core, found under /lib) dropped by the cap: %v", got)
+	}
+	if !slices.Contains(got, "pkg-100") {
+		t.Errorf("missing pkg-100: %v", got)
+	}
+	if !reflect.DeepEqual(sshd[0].LibPkgs, sshd[1].LibPkgs) {
+		t.Errorf("both sshd sockets must carry the same list: %v vs %v", sshd[0].LibPkgs, sshd[1].LibPkgs)
+	}
+	// One maps read per process; owner lookups are cached across scans.
+	before := db.ownerCalls
+	again := h.Collect(context.Background(), Listeners, Env{})
+	if db.ownerCalls != before {
+		t.Errorf("owner lookups repeated: %d -> %d", before, db.ownerCalls)
+	}
+	if hashData(again.Data) != hashData(res.Data) {
+		t.Error("listener hash is not stable with libraries")
+	}
+
+	paths := parseMapsLibs(maps.String(), 3)
+	want := []string{
+		"/usr/lib/x86_64-linux-gnu/libssl.so.3",
+		"/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+		"/usr/lib/x86_64-linux-gnu/libz.so.1",
+	}
+	if !reflect.DeepEqual(paths, want) {
+		t.Errorf("parseMapsLibs = %v, want %v", paths, want)
 	}
 }

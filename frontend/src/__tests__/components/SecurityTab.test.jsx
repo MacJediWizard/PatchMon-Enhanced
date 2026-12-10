@@ -27,6 +27,10 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		changeSecurityBaseline: vi.fn(),
 		installAuditRules: vi.fn(),
 		auditRulesInstallStatus: vi.fn(),
+		getSecurityEventContext: vi.fn(),
+		askSecurityEventHint: vi.fn(),
+		getPatchPriority: vi.fn(),
+		explainPatchPriority: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -172,6 +176,9 @@ describe("SecurityTab", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: overview() });
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
 		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
 		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
 		for (const fn of [
@@ -450,6 +457,9 @@ describe("SecurityTab AI notes", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: overview() });
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
 	});
 
 	it("is hidden when the AI has said nothing about this host", async () => {
@@ -500,5 +510,346 @@ describe("SecurityTab AI notes", () => {
 		expect(
 			screen.getByText("The AI could not answer this time: budget used up"),
 		).toBeInTheDocument();
+	});
+});
+
+const OUTBOUND = {
+	id: "ev-out",
+	type: "new_outbound",
+	severity: "warning",
+	evidence: { ip: "10.0.0.4", port: 28787, comm: "nginx", key: "nginx:28787" },
+	first_seen: now,
+	last_seen: now,
+	count: 1,
+	resolved_at: null,
+	acceptable: true,
+};
+
+const UNIT = {
+	id: "ev-unit",
+	type: "unit_change",
+	severity: "warning",
+	evidence: { path: "/etc/systemd/system/x.service" },
+	first_seen: now,
+	last_seen: now,
+	count: 1,
+	resolved_at: null,
+	acceptable: true,
+};
+
+const FACTS = [
+	{
+		id: "fact:far_host",
+		code: "far_host",
+		params: {},
+		text: "10.0.0.4 is Server04, a host PatchMon monitors.",
+		limits: false,
+	},
+	{
+		id: "fact:accept_scope",
+		code: "accept_scope",
+		params: {},
+		text: "Accepting allows any program named nginx to reach port 28787 on any address, not only this one.",
+		limits: false,
+	},
+];
+
+function context(over = {}) {
+	return {
+		event_id: "ev-out",
+		host_id: "host-1",
+		type: "new_outbound",
+		eligible: true,
+		hint_eligible: true,
+		facts: FACTS,
+		max_verdict: "investigate",
+		digest: "d1",
+		...over,
+	};
+}
+
+function hintRun(output, over = {}) {
+	return {
+		id: "run-1",
+		feature: "accept_hint",
+		status: "ok",
+		created_at: now,
+		output: {
+			items: [{ text: "Server04 serves this port.", cited_ids: [] }],
+			...output,
+		},
+		...over,
+	};
+}
+
+async function openWhy(events = [OUTBOUND], canManage = true) {
+	adminHostsAPI.getSecurityOverview.mockResolvedValue({
+		data: overview({ events }),
+	});
+	renderTab(canManage);
+	fireEvent.click(await screen.findByText("Why did this happen?"));
+	await screen.findByText("What PatchMon knows");
+}
+
+describe("SecurityTab event context", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
+		adminHostsAPI.acceptSecurityEvent.mockResolvedValue({
+			data: { success: true },
+		});
+	});
+
+	it("shows PatchMon facts for a new outbound event with AI off", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context(),
+		});
+		await openWhy();
+		expect(adminHostsAPI.getSecurityEventContext).toHaveBeenCalledWith(
+			"host-1",
+			"ev-out",
+		);
+		expect(
+			screen.getByText("10.0.0.4 is Server04, a host PatchMon monitors."),
+		).toBeInTheDocument();
+		expect(screen.queryByText("AI opinion")).not.toBeInTheDocument();
+		expect(screen.queryByText("Ask AI")).not.toBeInTheDocument();
+	});
+
+	it("shows accept scope first", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context(),
+		});
+		await openWhy();
+		const items = screen
+			.getByText("What PatchMon knows")
+			.parentElement.querySelectorAll("li");
+		expect(items[0].textContent).toMatch(/^Note: Accepting allows any program/);
+		expect(items[1].textContent).toMatch(/Server04/);
+	});
+
+	it("hides Ask AI for persistence events", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				event_id: "ev-unit",
+				type: "unit_change",
+				hint_eligible: false,
+				ai_hint_available: true,
+			}),
+		});
+		await openWhy([UNIT]);
+		expect(screen.queryByText("Ask AI")).not.toBeInTheDocument();
+		expect(screen.queryByText("AI opinion")).not.toBeInTheDocument();
+	});
+
+	it("hides Ask AI when accept hints are unavailable", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({ ai_hint_available: false, ai_hint_stale: false }),
+		});
+		await openWhy();
+		expect(screen.queryByText("Ask AI")).not.toBeInTheDocument();
+	});
+
+	it("hides Ask AI from users who cannot manage hosts, but shows the facts", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({ ai_hint_available: true }),
+		});
+		await openWhy([OUTBOUND], false);
+		expect(screen.getByText(/Server04, a host/)).toBeInTheDocument();
+		expect(screen.queryByText("Ask AI")).not.toBeInTheDocument();
+	});
+
+	it("asks the AI and shows its answer below the facts", async () => {
+		const run = hintRun({ verdict: "investigate" });
+		adminHostsAPI.getSecurityEventContext
+			.mockResolvedValueOnce({
+				data: context({ ai_hint_available: true, ai_hint_stale: false }),
+			})
+			.mockResolvedValue({
+				data: context({
+					ai_hint_available: true,
+					ai_hint_stale: false,
+					ai_hint: run,
+				}),
+			});
+		adminHostsAPI.askSecurityEventHint.mockResolvedValue({
+			data: { run, cached: false },
+		});
+		await openWhy();
+		fireEvent.click(screen.getByText("Ask AI"));
+		expect(await screen.findByText("AI: worth checking")).toBeInTheDocument();
+		expect(adminHostsAPI.askSecurityEventHint).toHaveBeenCalledWith(
+			"host-1",
+			"ev-out",
+		);
+		expect(screen.getByText("Server04 serves this port.")).toBeInTheDocument();
+		expect(screen.getByText(/Written by AI/)).toBeInTheDocument();
+		// The facts are refetched so they match what the AI saw.
+		await waitFor(() =>
+			expect(adminHostsAPI.getSecurityEventContext).toHaveBeenCalledTimes(2),
+		);
+		// Nothing changed: asking again would only return the cached answer.
+		const again = screen.getByText("Ask again").closest("button");
+		expect(again).toBeDisabled();
+		expect(again).toHaveAttribute(
+			"title",
+			"Nothing has changed since the last answer",
+		);
+	});
+
+	it("offers to ask again when the facts changed", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: true,
+				ai_hint: hintRun({ verdict: "investigate" }),
+			}),
+		});
+		await openWhy();
+		const again = screen
+			.getByText("Ask again (facts changed)")
+			.closest("button");
+		expect(again).not.toBeDisabled();
+	});
+
+	it("does not show a stale probably-expected verdict the facts no longer allow", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: true,
+				max_verdict: "investigate",
+				ai_hint: hintRun({ verdict: "likely_expected" }),
+			}),
+		});
+		await openWhy();
+		expect(screen.getByText("AI: worth checking")).toBeInTheDocument();
+		expect(screen.queryByText("AI: probably expected")).not.toBeInTheDocument();
+	});
+
+	it("keeps a stale probably-expected verdict the facts still allow", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: true,
+				max_verdict: "likely_expected",
+				ai_hint: hintRun({ verdict: "likely_expected" }),
+			}),
+		});
+		await openWhy();
+		expect(screen.getByText("AI: probably expected")).toBeInTheDocument();
+	});
+
+	it("offers no context for event types without facts", async () => {
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: overview({
+				events: [
+					{
+						...UNIT,
+						id: "ev-cfg",
+						type: "config_drift",
+						evidence: { path: "/etc/nginx/nginx.conf" },
+					},
+				],
+			}),
+		});
+		renderTab(true);
+		expect(await screen.findByText("Accept as normal")).toBeInTheDocument();
+		expect(screen.queryByText("Why did this happen?")).not.toBeInTheDocument();
+	});
+
+	it("never renders the verdict in a green badge", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: false,
+				ai_hint: hintRun({ verdict: "likely_expected" }),
+			}),
+		});
+		await openWhy();
+		const badge = screen.getByText("AI: probably expected");
+		expect(badge.className).toMatch(/bg-blue-50/);
+		expect(badge.className).not.toMatch(/green/);
+		for (const el of screen.getByTestId("ai-hint").querySelectorAll("*")) {
+			expect(String(el.className)).not.toMatch(/green/);
+		}
+	});
+
+	it("shows the downgrade explanation", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: false,
+				ai_hint: hintRun({
+					verdict: "investigate",
+					downgraded: true,
+					model_verdict: "likely_expected",
+				}),
+			}),
+		});
+		await openWhy();
+		expect(screen.getByText("AI: worth checking")).toBeInTheDocument();
+		expect(screen.queryByText("AI: probably expected")).not.toBeInTheDocument();
+		expect(
+			screen.getByText(
+				/The AI suggested this was expected, but PatchMon's facts/,
+			),
+		).toBeInTheDocument();
+	});
+
+	it("labels a stale hint", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: true,
+				ai_hint: hintRun({ verdict: "investigate" }),
+			}),
+		});
+		await openWhy();
+		expect(
+			screen.getByText("Facts have changed since this was written"),
+		).toBeInTheDocument();
+		expect(screen.getByTestId("ai-hint").className).toMatch(/opacity-60/);
+	});
+
+	it("says when today's hint budget is used up", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: false,
+				ai_hint: hintRun({}, { status: "budget", output: null }),
+			}),
+		});
+		await openWhy();
+		expect(
+			screen.getByText("Today's AI budget for accept hints is used up."),
+		).toBeInTheDocument();
+	});
+
+	it("Accept still needs a click after a likely_expected hint", async () => {
+		adminHostsAPI.getSecurityEventContext.mockResolvedValue({
+			data: context({
+				ai_hint_available: true,
+				ai_hint_stale: false,
+				ai_hint: hintRun({ verdict: "likely_expected" }),
+			}),
+		});
+		await openWhy();
+		await screen.findByText("AI: probably expected");
+		const accept = screen.getByText("Accept as normal").closest("button");
+		expect(accept).not.toBeDisabled();
+		expect(adminHostsAPI.acceptSecurityEvent).not.toHaveBeenCalled();
+		// No verdict in the row itself, only inside the panel.
+		expect(accept.parentElement.textContent).not.toMatch(/AI:/);
+		fireEvent.click(accept);
+		await waitFor(() =>
+			expect(adminHostsAPI.acceptSecurityEvent).toHaveBeenCalledWith(
+				"host-1",
+				"ev-out",
+			),
+		);
 	});
 });

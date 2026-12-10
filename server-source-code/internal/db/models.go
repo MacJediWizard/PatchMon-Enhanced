@@ -22,6 +22,7 @@ type AiRun struct {
 	Error            *string          `json:"error"`
 	DurationMs       int32            `json:"duration_ms"`
 	CreatedAt        pgtype.Timestamp `json:"created_at"`
+	InputDigest      string           `json:"input_digest"`
 }
 
 type Alert struct {
@@ -520,6 +521,26 @@ type HostSecurityHourly struct {
 	CoverageTotal int32            `json:"coverage_total"`
 }
 
+type HostSecurityListener struct {
+	HostID    string           `json:"host_id"`
+	Proto     string           `json:"proto"`
+	Addr      string           `json:"addr"`
+	Port      int32            `json:"port"`
+	Proc      string           `json:"proc"`
+	Pkg       string           `json:"pkg"`
+	LibPkgs   []string         `json:"lib_pkgs"`
+	UpdatedAt pgtype.Timestamp `json:"updated_at"`
+}
+
+type HostSecurityPeer struct {
+	HostID   string           `json:"host_id"`
+	Exe      string           `json:"exe"`
+	Comm     string           `json:"comm"`
+	Raddr    string           `json:"raddr"`
+	Rport    int32            `json:"rport"`
+	LastSeen pgtype.Timestamp `json:"last_seen"`
+}
+
 type HostSecurityReport struct {
 	ID               string           `json:"id"`
 	HostID           string           `json:"host_id"`
@@ -545,19 +566,20 @@ type HostSecuritySalt struct {
 }
 
 type HostSecurityState struct {
-	HostID          string           `json:"host_id"`
-	LastReportAt    pgtype.Timestamp `json:"last_report_at"`
-	SampleCount     int32            `json:"sample_count"`
-	Phase           string           `json:"phase"`
-	RiskScore       *int32           `json:"risk_score"`
-	Posture         string           `json:"posture"`
-	RiskHighSince   pgtype.Timestamp `json:"risk_high_since"`
-	BelowClearCount int32            `json:"below_clear_count"`
-	AcceptedHashes  []byte           `json:"accepted_hashes"`
-	ExpectedSaltID  *string          `json:"expected_salt_id"`
-	LastFactors     []byte           `json:"last_factors"`
-	UpdatedAt       pgtype.Timestamp `json:"updated_at"`
-	LatestDetail    []byte           `json:"latest_detail"`
+	HostID           string           `json:"host_id"`
+	LastReportAt     pgtype.Timestamp `json:"last_report_at"`
+	SampleCount      int32            `json:"sample_count"`
+	Phase            string           `json:"phase"`
+	RiskScore        *int32           `json:"risk_score"`
+	Posture          string           `json:"posture"`
+	RiskHighSince    pgtype.Timestamp `json:"risk_high_since"`
+	BelowClearCount  int32            `json:"below_clear_count"`
+	AcceptedHashes   []byte           `json:"accepted_hashes"`
+	ExpectedSaltID   *string          `json:"expected_salt_id"`
+	LastFactors      []byte           `json:"last_factors"`
+	UpdatedAt        pgtype.Timestamp `json:"updated_at"`
+	LatestDetail     []byte           `json:"latest_detail"`
+	ListenerFailures int32            `json:"listener_failures"`
 }
 
 type InstallState struct {
@@ -942,6 +964,8 @@ type Setting struct {
 	AiCorrelationEnabled            bool             `json:"ai_correlation_enabled"`
 	AiReviewEnabled                 bool             `json:"ai_review_enabled"`
 	AiDailyTokenBudget              int32            `json:"ai_daily_token_budget"`
+	AiAcceptHintsEnabled            bool             `json:"ai_accept_hints_enabled"`
+	AiPatchPriorityEnabled          bool             `json:"ai_patch_priority_enabled"`
 }
 
 type SystemStatistic struct {

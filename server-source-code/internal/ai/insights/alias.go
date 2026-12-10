@@ -26,10 +26,12 @@ type Aliaser struct {
 	names    []nameLabel       // host names, longest first
 	ips      map[string]string // address -> label
 	users    map[string]string // user name -> label
-	reverse  map[string]string // ip/user label -> original
+	boxes    map[string]string // container name -> label
+	reverse  map[string]string // ip/user/container label -> original
 	nHost    int
 	nIP      int
 	nUser    int
+	nBox     int
 }
 
 type nameLabel struct {
@@ -42,7 +44,7 @@ type nameLabel struct {
 func NewAliaser(hosts []HostName) *Aliaser {
 	a := &Aliaser{
 		hostByID: map[string]string{}, display: map[string]string{},
-		ips: map[string]string{}, users: map[string]string{}, reverse: map[string]string{},
+		ips: map[string]string{}, users: map[string]string{}, boxes: map[string]string{}, reverse: map[string]string{},
 	}
 	sorted := slices.Clone(hosts)
 	slices.SortFunc(sorted, func(x, y HostName) int { return strings.Compare(x.ID, y.ID) })
@@ -138,6 +140,20 @@ func (a *Aliaser) User(name string) string {
 	return l
 }
 
+// Container returns a Docker container name's label (container_01).
+// Container names can carry customer or project names, so they never reach
+// the model.
+func (a *Aliaser) Container(name string) string {
+	if l, ok := a.boxes[name]; ok {
+		return l
+	}
+	a.nBox++
+	l := fmt.Sprintf("container_%02d", a.nBox)
+	a.boxes[name] = l
+	a.reverse[l] = name
+	return l
+}
+
 var systemUsers = map[string]bool{
 	"root": true, "nobody": true, "daemon": true, "bin": true, "sys": true, "adm": true,
 	"www-data": true, "sshd": true, "systemd-network": true, "systemd-resolve": true,
@@ -158,7 +174,7 @@ var (
 	// Candidate IPv6 text: hex groups with at least two colons. Each match is
 	// checked with net.ParseIP, so times and MAC addresses are left alone.
 	ipv6Re  = regexp.MustCompile(`[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[0-9A-Za-z]+)?`)
-	labelRe = regexp.MustCompile(`\b(host|ip|user)_\d{2,}\b`)
+	labelRe = regexp.MustCompile(`\b(host|ip|user|container)_\d{2,}\b`)
 )
 
 // Text replaces home folders, host names and IP addresses in free text.

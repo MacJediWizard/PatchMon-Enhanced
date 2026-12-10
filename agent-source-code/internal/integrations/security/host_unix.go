@@ -157,6 +157,11 @@ func (h *procHost) owner(ctx context.Context, path string) string {
 		return pkg
 	}
 	pkg = cleanString(h.pkgs.Owner(ctx, path))
+	if a, ok := preMergedUsr(path); ok && pkg == "" && ctx.Err() == nil {
+		// The kernel reports /usr/lib/x/libz.so.1; on merged-/usr systems
+		// dpkg may have recorded it as /lib/x/libz.so.1.
+		pkg = cleanString(h.pkgs.Owner(ctx, a))
+	}
 	h.mu.Lock()
 	h.owners[path] = pkg
 	h.mu.Unlock()

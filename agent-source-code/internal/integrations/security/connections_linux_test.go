@@ -58,6 +58,43 @@ func TestProcHostConnections(t *testing.T) {
 	}
 }
 
+func TestConnectionPeerCarriesPkg(t *testing.T) {
+	root := treeRoot(t, []fakeProc{
+		{pid: 200, ppid: 1, comm: "curl", state: "S", start: 1, exe: "/usr/bin/curl", uid: "0"},
+		{pid: 300, ppid: 1, comm: "tool", state: "S", start: 1, exe: "/opt/tool", uid: "0"},
+	})
+	write(t, root, "/proc/net/tcp", `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0F02000A:9C40 22D8B85D:01BB 01 00000000:00000000 02:000AE6B5 00000000     0        0 4444 4 0000000000000000 20 4 29 10 -1
+   1: 0F02000A:9C41 22D8B85D:01BB 01 00000000:00000000 02:000AE6B5 00000000     0        0 4445 4 0000000000000000 20 4 29 10 -1
+   2: 0F02000A:9C42 22D8B85D:0050 01 00000000:00000000 02:000AE6B5 00000000     0        0 5555 4 0000000000000000 20 4 29 10 -1
+`, 0o444)
+	link(t, root, "/proc/200/fd/5", "socket:[4444]")
+	link(t, root, "/proc/200/fd/6", "socket:[4445]")
+	link(t, root, "/proc/300/fd/5", "socket:[5555]")
+	db := &fakePkgDB{owners: map[string]string{"/usr/bin/curl": "curl"}}
+	h := newProcHost(root, db, nil, "")
+	r := h.Collect(context.Background(), Connections, Env{Salt: []byte("s")})
+	if r.Status != StatusOK {
+		t.Fatalf("got %s %q", r.Status, r.Reason)
+	}
+	want := []ConnectionPeer{
+		{Proto: "tcp", RAddr: "93.184.216.34", RPort: 443, LPort: 40000, Comm: "curl", Exe: "/usr/bin/curl", Pkg: "curl", Count: 2},
+		{Proto: "tcp", RAddr: "93.184.216.34", RPort: 80, LPort: 40002, Comm: "tool", Exe: "/opt/tool", Count: 1}, // no package owns it
+	}
+	if got := r.Data.(*ConnectionStats).Peers; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+	// The owner of each program is looked up once and cached.
+	calls := db.ownerCalls
+	if calls != 2 {
+		t.Errorf("owner lookups = %d, want 2", calls)
+	}
+	h.Collect(context.Background(), Connections, Env{Salt: []byte("s")})
+	if db.ownerCalls != calls {
+		t.Errorf("owner lookups repeated: %d -> %d", calls, db.ownerCalls)
+	}
+}
+
 func TestProcHostConnectionsNoProc(t *testing.T) {
 	h := newProcHost(t.TempDir(), nil, nil, "")
 	if r := h.Collect(context.Background(), Connections, Env{}); r.Status != StatusError || r.Reason == "" {

@@ -28,6 +28,46 @@ func (q *Queries) ClearHostSecurityAcceptedHash(ctx context.Context, arg ClearHo
 	return err
 }
 
+const countFleetPendingByExposure = `-- name: CountFleetPendingByExposure :one
+SELECT
+  (SELECT count(*) FROM hosts h WHERE h.security_enabled AND h.os_type NOT ILIKE 'windows%'
+     AND NOT EXISTS (SELECT 1 FROM host_security_listeners l WHERE l.host_id = h.id))::INT AS hosts_without_listeners,
+  (SELECT count(*) FROM host_packages hp JOIN hosts h ON h.id = hp.host_id AND h.security_enabled
+     WHERE hp.needs_update AND hp.wua_browse_only IS NOT TRUE)::INT AS pending,
+  (SELECT count(*) FROM host_packages hp JOIN hosts h ON h.id = hp.host_id AND h.security_enabled
+     WHERE hp.needs_update AND hp.is_security_update AND hp.wua_browse_only IS NOT TRUE)::INT AS pending_security
+`
+
+type CountFleetPendingByExposureRow struct {
+	HostsWithoutListeners int32 `json:"hosts_without_listeners"`
+	Pending               int32 `json:"pending"`
+	PendingSecurity       int32 `json:"pending_security"`
+}
+
+// Watchdog hosts with no listener rows, and pending updates on watchdog hosts.
+func (q *Queries) CountFleetPendingByExposure(ctx context.Context) (CountFleetPendingByExposureRow, error) {
+	row := q.db.QueryRow(ctx, countFleetPendingByExposure)
+	var i CountFleetPendingByExposureRow
+	err := row.Scan(&i.HostsWithoutListeners, &i.Pending, &i.PendingSecurity)
+	return i, err
+}
+
+const countHostBaselineKeysByKind = `-- name: CountHostBaselineKeysByKind :one
+SELECT count(*)::INT FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2
+`
+
+type CountHostBaselineKeysByKindParams struct {
+	HostID string `json:"host_id"`
+	Kind   string `json:"kind"`
+}
+
+func (q *Queries) CountHostBaselineKeysByKind(ctx context.Context, arg CountHostBaselineKeysByKindParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countHostBaselineKeysByKind, arg.HostID, arg.Kind)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countHostsBySecurityEnabled = `-- name: CountHostsBySecurityEnabled :one
 SELECT COUNT(*)::INTEGER AS total,
        COUNT(*) FILTER (WHERE security_enabled)::INTEGER AS enabled
@@ -43,6 +83,39 @@ func (q *Queries) CountHostsBySecurityEnabled(ctx context.Context) (CountHostsBy
 	row := q.db.QueryRow(ctx, countHostsBySecurityEnabled)
 	var i CountHostsBySecurityEnabledRow
 	err := row.Scan(&i.Total, &i.Enabled)
+	return i, err
+}
+
+const countOtherHostsWithBaselineKey = `-- name: CountOtherHostsWithBaselineKey :one
+SELECT
+  count(DISTINCT host_id) FILTER (WHERE source IN ('accepted','pinned'))::INT AS by_person,
+  count(DISTINCT host_id) FILTER (WHERE source = 'learned' AND first_seen < $1::TIMESTAMP)::INT AS learned_before
+FROM host_security_baseline_keys
+WHERE kind = $2::TEXT AND key = $3::TEXT AND host_id <> $4::TEXT
+`
+
+type CountOtherHostsWithBaselineKeyParams struct {
+	Before pgtype.Timestamp `json:"before"`
+	Kind   string           `json:"kind"`
+	Key    string           `json:"key"`
+	HostID string           `json:"host_id"`
+}
+
+type CountOtherHostsWithBaselineKeyRow struct {
+	ByPerson      int32 `json:"by_person"`
+	LearnedBefore int32 `json:"learned_before"`
+}
+
+// Split by trust: accepted or pinned by a person, or learned before this event was first seen.
+func (q *Queries) CountOtherHostsWithBaselineKey(ctx context.Context, arg CountOtherHostsWithBaselineKeyParams) (CountOtherHostsWithBaselineKeyRow, error) {
+	row := q.db.QueryRow(ctx, countOtherHostsWithBaselineKey,
+		arg.Before,
+		arg.Kind,
+		arg.Key,
+		arg.HostID,
+	)
+	var i CountOtherHostsWithBaselineKeyRow
+	err := row.Scan(&i.ByPerson, &i.LearnedBefore)
 	return i, err
 }
 
@@ -173,6 +246,74 @@ func (q *Queries) DeleteStaleLearnedHostSecurityBaselineKeys(ctx context.Context
 	return result.RowsAffected(), nil
 }
 
+const findHostsByAddress = `-- name: FindHostsByAddress :many
+SELECT h.id, h.friendly_name, h.hostname, h.security_enabled FROM hosts h
+WHERE h.ip = $1::TEXT
+   OR (jsonb_typeof(h.network_interfaces) = 'array' AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(h.network_interfaces) i,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(i->'addresses') = 'array' THEN i->'addresses' ELSE '[]'::jsonb END) a
+        WHERE a->>'address' = $1::TEXT))
+ORDER BY h.id LIMIT 4
+`
+
+type FindHostsByAddressRow struct {
+	ID              string  `json:"id"`
+	FriendlyName    string  `json:"friendly_name"`
+	Hostname        *string `json:"hostname"`
+	SecurityEnabled bool    `json:"security_enabled"`
+}
+
+// Hosts that have this address as their primary IP or on any interface.
+func (q *Queries) FindHostsByAddress(ctx context.Context, addr string) ([]FindHostsByAddressRow, error) {
+	rows, err := q.db.Query(ctx, findHostsByAddress, addr)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FindHostsByAddressRow
+	for rows.Next() {
+		var i FindHostsByAddressRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.SecurityEnabled,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getHostPendingPackage = `-- name: GetHostPendingPackage :one
+SELECT hp.is_security_update, hp.current_version, hp.available_version
+FROM host_packages hp JOIN packages p ON p.id = hp.package_id
+WHERE hp.host_id = $1 AND p.name = $2 AND hp.needs_update
+LIMIT 1
+`
+
+type GetHostPendingPackageParams struct {
+	HostID string `json:"host_id"`
+	Name   string `json:"name"`
+}
+
+type GetHostPendingPackageRow struct {
+	IsSecurityUpdate bool    `json:"is_security_update"`
+	CurrentVersion   string  `json:"current_version"`
+	AvailableVersion *string `json:"available_version"`
+}
+
+func (q *Queries) GetHostPendingPackage(ctx context.Context, arg GetHostPendingPackageParams) (GetHostPendingPackageRow, error) {
+	row := q.db.QueryRow(ctx, getHostPendingPackage, arg.HostID, arg.Name)
+	var i GetHostPendingPackageRow
+	err := row.Scan(&i.IsSecurityUpdate, &i.CurrentVersion, &i.AvailableVersion)
+	return i, err
+}
+
 const getHostSecurityEvent = `-- name: GetHostSecurityEvent :one
 SELECT id, host_id, type, severity, condition_key, evidence, first_seen, last_seen, count, resolved_at
 FROM host_security_events
@@ -274,7 +415,7 @@ func (q *Queries) GetHostSecuritySettings(ctx context.Context, id string) (GetHo
 }
 
 const getHostSecurityState = `-- name: GetHostSecurityState :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail FROM host_security_state WHERE host_id = $1
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures FROM host_security_state WHERE host_id = $1
 `
 
 func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -294,12 +435,13 @@ func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (Host
 		&i.LastFactors,
 		&i.UpdatedAt,
 		&i.LatestDetail,
+		&i.ListenerFailures,
 	)
 	return i, err
 }
 
 const getHostSecurityStateForUpdate = `-- name: GetHostSecurityStateForUpdate :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail FROM host_security_state WHERE host_id = $1 FOR UPDATE
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures FROM host_security_state WHERE host_id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -319,6 +461,7 @@ func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID stri
 		&i.LastFactors,
 		&i.UpdatedAt,
 		&i.LatestDetail,
+		&i.ListenerFailures,
 	)
 	return i, err
 }
@@ -547,6 +690,137 @@ func (q *Queries) ListFleetAttackers(ctx context.Context, arg ListFleetAttackers
 	return items, nil
 }
 
+const listFleetKernelPending = `-- name: ListFleetKernelPending :many
+SELECT hp.host_id, h.friendly_name, h.hostname, p.name, hp.is_security_update,
+       hp.current_version, hp.available_version, ps.first_seen_pending
+FROM host_packages hp
+JOIN hosts h ON h.id = hp.host_id AND h.security_enabled AND h.os_type NOT ILIKE 'windows%'
+JOIN packages p ON p.id = hp.package_id
+LEFT JOIN host_package_pending_since ps ON ps.host_id = hp.host_id AND ps.package_id = hp.package_id
+WHERE hp.needs_update AND hp.is_security_update AND hp.wua_browse_only IS NOT TRUE
+  AND (
+    -- kernel-names:begin
+    p.name LIKE 'linux-image-%' OR p.name LIKE 'linux-modules-%' OR p.name LIKE 'kernel-modules%'
+    OR p.name IN ('kernel', 'kernel-core', 'linux')
+    -- kernel-names:end
+    -- core-library-names:begin
+    OR p.name LIKE 'libssl%' OR p.name LIKE 'zlib%' OR p.name LIKE 'libcurl%' OR p.name LIKE 'libgnutls%'
+    OR p.name IN ('openssl', 'glibc', 'libc6', 'libnss3', 'systemd-libs')
+    -- core-library-names:end
+  )
+ORDER BY hp.host_id, p.name
+`
+
+type ListFleetKernelPendingRow struct {
+	HostID           string           `json:"host_id"`
+	FriendlyName     string           `json:"friendly_name"`
+	Hostname         *string          `json:"hostname"`
+	Name             string           `json:"name"`
+	IsSecurityUpdate bool             `json:"is_security_update"`
+	CurrentVersion   string           `json:"current_version"`
+	AvailableVersion *string          `json:"available_version"`
+	FirstSeenPending pgtype.Timestamp `json:"first_seen_pending"`
+}
+
+// Pending kernel and core library security updates on watchdog hosts. The
+// name lists between the kernel-names and core-library-names markers must
+// match security.IsKernelPackage and security.IsCoreLibrary (a test checks).
+func (q *Queries) ListFleetKernelPending(ctx context.Context) ([]ListFleetKernelPendingRow, error) {
+	rows, err := q.db.Query(ctx, listFleetKernelPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFleetKernelPendingRow
+	for rows.Next() {
+		var i ListFleetKernelPendingRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.Name,
+			&i.IsSecurityUpdate,
+			&i.CurrentVersion,
+			&i.AvailableVersion,
+			&i.FirstSeenPending,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFleetListeningPendingPackages = `-- name: ListFleetListeningPendingPackages :many
+SELECT l.host_id, h.friendly_name, h.hostname, p.name, hp.is_security_update,
+       hp.current_version, hp.available_version, ps.first_seen_pending,
+       l.proto, l.addr, l.port, l.proc, l.pkg, l.lib_pkgs
+FROM host_security_listeners l
+JOIN hosts h ON h.id = l.host_id AND h.security_enabled AND h.os_type NOT ILIKE 'windows%'
+JOIN packages p ON p.name = l.pkg OR p.name = ANY(l.lib_pkgs)
+JOIN host_packages hp ON hp.host_id = l.host_id AND hp.package_id = p.id AND hp.needs_update
+    AND hp.wua_browse_only IS NOT TRUE
+LEFT JOIN host_package_pending_since ps ON ps.host_id = hp.host_id AND ps.package_id = hp.package_id
+ORDER BY l.host_id, p.name, l.port
+`
+
+type ListFleetListeningPendingPackagesRow struct {
+	HostID           string           `json:"host_id"`
+	FriendlyName     string           `json:"friendly_name"`
+	Hostname         *string          `json:"hostname"`
+	Name             string           `json:"name"`
+	IsSecurityUpdate bool             `json:"is_security_update"`
+	CurrentVersion   string           `json:"current_version"`
+	AvailableVersion *string          `json:"available_version"`
+	FirstSeenPending pgtype.Timestamp `json:"first_seen_pending"`
+	Proto            string           `json:"proto"`
+	Addr             string           `json:"addr"`
+	Port             int32            `json:"port"`
+	Proc             string           `json:"proc"`
+	Pkg              string           `json:"pkg"`
+	LibPkgs          []string         `json:"lib_pkgs"`
+}
+
+// Pending updates for packages that own a listener or are mapped by one
+// (lib_pkgs), on hosts with the watchdog on.
+func (q *Queries) ListFleetListeningPendingPackages(ctx context.Context) ([]ListFleetListeningPendingPackagesRow, error) {
+	rows, err := q.db.Query(ctx, listFleetListeningPendingPackages)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFleetListeningPendingPackagesRow
+	for rows.Next() {
+		var i ListFleetListeningPendingPackagesRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.Name,
+			&i.IsSecurityUpdate,
+			&i.CurrentVersion,
+			&i.AvailableVersion,
+			&i.FirstSeenPending,
+			&i.Proto,
+			&i.Addr,
+			&i.Port,
+			&i.Proc,
+			&i.Pkg,
+			&i.LibPkgs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFleetOpenSecurityEvents = `-- name: ListFleetOpenSecurityEvents :many
 SELECT e.id, e.host_id, e.type, e.severity, e.evidence, e.first_seen, e.last_seen, e.count,
        h.friendly_name, h.hostname
@@ -729,6 +1003,60 @@ func (q *Queries) ListFleetSecurityTrend(ctx context.Context, arg ListFleetSecur
 	return items, nil
 }
 
+const listHostAddresses = `-- name: ListHostAddresses :one
+SELECT h.ip, h.network_interfaces, h.security_enabled, h.os_type FROM hosts h WHERE h.id = $1
+`
+
+type ListHostAddressesRow struct {
+	Ip                *string `json:"ip"`
+	NetworkInterfaces []byte  `json:"network_interfaces"`
+	SecurityEnabled   bool    `json:"security_enabled"`
+	OsType            string  `json:"os_type"`
+}
+
+func (q *Queries) ListHostAddresses(ctx context.Context, id string) (ListHostAddressesRow, error) {
+	row := q.db.QueryRow(ctx, listHostAddresses, id)
+	var i ListHostAddressesRow
+	err := row.Scan(
+		&i.Ip,
+		&i.NetworkInterfaces,
+		&i.SecurityEnabled,
+		&i.OsType,
+	)
+	return i, err
+}
+
+const listHostBaselineKeysWithPrefix = `-- name: ListHostBaselineKeysWithPrefix :many
+SELECT key FROM host_security_baseline_keys
+WHERE host_id = $1::TEXT AND kind = $2::TEXT AND starts_with(key, $3::TEXT)
+`
+
+type ListHostBaselineKeysWithPrefixParams struct {
+	HostID string `json:"host_id"`
+	Kind   string `json:"kind"`
+	Prefix string `json:"prefix"`
+}
+
+func (q *Queries) ListHostBaselineKeysWithPrefix(ctx context.Context, arg ListHostBaselineKeysWithPrefixParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listHostBaselineKeysWithPrefix, arg.HostID, arg.Kind, arg.Prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		items = append(items, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostContainerPorts = `-- name: ListHostContainerPorts :many
 SELECT ports FROM docker_containers WHERE host_id = $1 AND ports IS NOT NULL
 `
@@ -746,6 +1074,88 @@ func (q *Queries) ListHostContainerPorts(ctx context.Context, hostID string) ([]
 			return nil, err
 		}
 		items = append(items, ports)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostPendingPackagesForPriority = `-- name: ListHostPendingPackagesForPriority :many
+SELECT p.name, hp.is_security_update, hp.current_version, hp.available_version, ps.first_seen_pending
+FROM host_packages hp
+JOIN packages p ON p.id = hp.package_id
+LEFT JOIN host_package_pending_since ps ON ps.host_id = hp.host_id AND ps.package_id = hp.package_id
+WHERE hp.host_id = $1 AND hp.needs_update AND hp.wua_browse_only IS NOT TRUE
+ORDER BY p.name
+`
+
+type ListHostPendingPackagesForPriorityRow struct {
+	Name             string           `json:"name"`
+	IsSecurityUpdate bool             `json:"is_security_update"`
+	CurrentVersion   string           `json:"current_version"`
+	AvailableVersion *string          `json:"available_version"`
+	FirstSeenPending pgtype.Timestamp `json:"first_seen_pending"`
+}
+
+func (q *Queries) ListHostPendingPackagesForPriority(ctx context.Context, hostID string) ([]ListHostPendingPackagesForPriorityRow, error) {
+	rows, err := q.db.Query(ctx, listHostPendingPackagesForPriority, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostPendingPackagesForPriorityRow
+	for rows.Next() {
+		var i ListHostPendingPackagesForPriorityRow
+		if err := rows.Scan(
+			&i.Name,
+			&i.IsSecurityUpdate,
+			&i.CurrentVersion,
+			&i.AvailableVersion,
+			&i.FirstSeenPending,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostRunningPublishedContainers = `-- name: ListHostRunningPublishedContainers :many
+SELECT name, image_name, image_tag, ports FROM docker_containers
+WHERE host_id = $1 AND ports IS NOT NULL AND state = 'running'
+ORDER BY name
+`
+
+type ListHostRunningPublishedContainersRow struct {
+	Name      string `json:"name"`
+	ImageName string `json:"image_name"`
+	ImageTag  string `json:"image_tag"`
+	Ports     []byte `json:"ports"`
+}
+
+// Running containers only. ports keeps the bind address: {"80/tcp":"0.0.0.0:8080"}.
+func (q *Queries) ListHostRunningPublishedContainers(ctx context.Context, hostID string) ([]ListHostRunningPublishedContainersRow, error) {
+	rows, err := q.db.Query(ctx, listHostRunningPublishedContainers, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostRunningPublishedContainersRow
+	for rows.Next() {
+		var i ListHostRunningPublishedContainersRow
+		if err := rows.Scan(
+			&i.Name,
+			&i.ImageName,
+			&i.ImageTag,
+			&i.Ports,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1020,7 +1430,7 @@ func (q *Queries) ListHostSecurityReports(ctx context.Context, arg ListHostSecur
 }
 
 const listHostSecurityStates = `-- name: ListHostSecurityStates :many
-SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, h.friendly_name, h.hostname
+SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, s.listener_failures, h.friendly_name, h.hostname
 FROM host_security_state s
 JOIN hosts h ON h.id = s.host_id
 WHERE h.security_enabled
@@ -1028,21 +1438,22 @@ ORDER BY s.risk_score DESC NULLS LAST, h.friendly_name
 `
 
 type ListHostSecurityStatesRow struct {
-	HostID          string           `json:"host_id"`
-	LastReportAt    pgtype.Timestamp `json:"last_report_at"`
-	SampleCount     int32            `json:"sample_count"`
-	Phase           string           `json:"phase"`
-	RiskScore       *int32           `json:"risk_score"`
-	Posture         string           `json:"posture"`
-	RiskHighSince   pgtype.Timestamp `json:"risk_high_since"`
-	BelowClearCount int32            `json:"below_clear_count"`
-	AcceptedHashes  []byte           `json:"accepted_hashes"`
-	ExpectedSaltID  *string          `json:"expected_salt_id"`
-	LastFactors     []byte           `json:"last_factors"`
-	UpdatedAt       pgtype.Timestamp `json:"updated_at"`
-	LatestDetail    []byte           `json:"latest_detail"`
-	FriendlyName    string           `json:"friendly_name"`
-	Hostname        *string          `json:"hostname"`
+	HostID           string           `json:"host_id"`
+	LastReportAt     pgtype.Timestamp `json:"last_report_at"`
+	SampleCount      int32            `json:"sample_count"`
+	Phase            string           `json:"phase"`
+	RiskScore        *int32           `json:"risk_score"`
+	Posture          string           `json:"posture"`
+	RiskHighSince    pgtype.Timestamp `json:"risk_high_since"`
+	BelowClearCount  int32            `json:"below_clear_count"`
+	AcceptedHashes   []byte           `json:"accepted_hashes"`
+	ExpectedSaltID   *string          `json:"expected_salt_id"`
+	LastFactors      []byte           `json:"last_factors"`
+	UpdatedAt        pgtype.Timestamp `json:"updated_at"`
+	LatestDetail     []byte           `json:"latest_detail"`
+	ListenerFailures int32            `json:"listener_failures"`
+	FriendlyName     string           `json:"friendly_name"`
+	Hostname         *string          `json:"hostname"`
 }
 
 func (q *Queries) ListHostSecurityStates(ctx context.Context) ([]ListHostSecurityStatesRow, error) {
@@ -1068,6 +1479,7 @@ func (q *Queries) ListHostSecurityStates(ctx context.Context) ([]ListHostSecurit
 			&i.LastFactors,
 			&i.UpdatedAt,
 			&i.LatestDetail,
+			&i.ListenerFailures,
 			&i.FriendlyName,
 			&i.Hostname,
 		); err != nil {
@@ -1632,19 +2044,26 @@ INSERT INTO host_security_events (id, host_id, type, severity, condition_key, ev
 VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
 ON CONFLICT (host_id, condition_key) WHERE resolved_at IS NULL DO UPDATE SET
     severity = EXCLUDED.severity,
-    evidence = EXCLUDED.evidence,
+    evidence = (EXCLUDED.evidence - 'pkg_updated') || CASE
+        WHEN host_security_events.evidence->'pkg_updated' = 'true'::jsonb THEN '{"pkg_updated": true}'::jsonb
+        WHEN EXCLUDED.evidence->'pkg_updated' = 'true'::jsonb
+            AND host_security_events.first_seen >= CURRENT_TIMESTAMP - make_interval(secs => $7::DOUBLE PRECISION)
+            THEN '{"pkg_updated": true}'::jsonb
+        ELSE '{}'::jsonb
+    END,
     last_seen = CURRENT_TIMESTAMP,
     count = host_security_events.count + 1
 RETURNING id, (xmax = 0)::BOOLEAN AS inserted
 `
 
 type UpsertHostSecurityEventParams struct {
-	ID           string `json:"id"`
-	HostID       string `json:"host_id"`
-	Type         string `json:"type"`
-	Severity     string `json:"severity"`
-	ConditionKey string `json:"condition_key"`
-	Evidence     []byte `json:"evidence"`
+	ID           string  `json:"id"`
+	HostID       string  `json:"host_id"`
+	Type         string  `json:"type"`
+	Severity     string  `json:"severity"`
+	ConditionKey string  `json:"condition_key"`
+	Evidence     []byte  `json:"evidence"`
+	PkgSlackSecs float64 `json:"pkg_slack_secs"`
 }
 
 type UpsertHostSecurityEventRow struct {
@@ -1653,6 +2072,9 @@ type UpsertHostSecurityEventRow struct {
 }
 
 // Opens an event, or bumps the open event with the same condition_key.
+// pkg_updated means "the package changed around when this was first seen",
+// so a bump keeps the stored flag and may only add it while first_seen is
+// still inside the package window (pkg_slack_secs before now).
 func (q *Queries) UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error) {
 	row := q.db.QueryRow(ctx, upsertHostSecurityEvent,
 		arg.ID,
@@ -1661,6 +2083,7 @@ func (q *Queries) UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSec
 		arg.Severity,
 		arg.ConditionKey,
 		arg.Evidence,
+		arg.PkgSlackSecs,
 	)
 	var i UpsertHostSecurityEventRow
 	err := row.Scan(&i.ID, &i.Inserted)

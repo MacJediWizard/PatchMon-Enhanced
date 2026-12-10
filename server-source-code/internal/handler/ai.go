@@ -34,6 +34,7 @@ type AIHandler struct {
 	security *store.SecurityStore
 	dbs      database.DBProvider
 	briefer  SecurityBriefer
+	advisor  SecurityAdvisor
 
 	// audit records command policy decisions; see WithAuditLog.
 	audit *store.AuditLogsStore
@@ -161,13 +162,15 @@ func aiReady(s *models.Settings, enc *util.Encryption) bool {
 // aiInsightsSettings is the AI Insights part of the settings reply.
 func aiInsightsSettings(s *models.Settings) map[string]interface{} {
 	return map[string]interface{}{
-		"ai_base_url":            s.AiBaseURL,
-		"ai_insights_enabled":    s.AiInsightsEnabled,
-		"ai_triage_enabled":      s.AiTriageEnabled,
-		"ai_brief_enabled":       s.AiBriefEnabled,
-		"ai_correlation_enabled": s.AiCorrelationEnabled,
-		"ai_review_enabled":      s.AiReviewEnabled,
-		"ai_daily_token_budget":  s.AiDailyTokenBudget,
+		"ai_base_url":               s.AiBaseURL,
+		"ai_insights_enabled":       s.AiInsightsEnabled,
+		"ai_triage_enabled":         s.AiTriageEnabled,
+		"ai_brief_enabled":          s.AiBriefEnabled,
+		"ai_correlation_enabled":    s.AiCorrelationEnabled,
+		"ai_review_enabled":         s.AiReviewEnabled,
+		"ai_accept_hints_enabled":   s.AiAcceptHintsEnabled,
+		"ai_patch_priority_enabled": s.AiPatchPriorityEnabled,
+		"ai_daily_token_budget":     s.AiDailyTokenBudget,
 	}
 }
 
@@ -221,14 +224,16 @@ type UpdateSettingsRequest struct {
 	AiAPIKey   *string `json:"ai_api_key"`
 	// AiAPIKeyClear removes the saved key, for a self-hosted server that
 	// needs none.
-	AiAPIKeyClear        *bool   `json:"ai_api_key_clear"`
-	AiBaseURL            *string `json:"ai_base_url"`
-	AiInsightsEnabled    *bool   `json:"ai_insights_enabled"`
-	AiTriageEnabled      *bool   `json:"ai_triage_enabled"`
-	AiBriefEnabled       *bool   `json:"ai_brief_enabled"`
-	AiCorrelationEnabled *bool   `json:"ai_correlation_enabled"`
-	AiReviewEnabled      *bool   `json:"ai_review_enabled"`
-	AiDailyTokenBudget   *int    `json:"ai_daily_token_budget"`
+	AiAPIKeyClear          *bool   `json:"ai_api_key_clear"`
+	AiBaseURL              *string `json:"ai_base_url"`
+	AiInsightsEnabled      *bool   `json:"ai_insights_enabled"`
+	AiTriageEnabled        *bool   `json:"ai_triage_enabled"`
+	AiBriefEnabled         *bool   `json:"ai_brief_enabled"`
+	AiCorrelationEnabled   *bool   `json:"ai_correlation_enabled"`
+	AiReviewEnabled        *bool   `json:"ai_review_enabled"`
+	AiAcceptHintsEnabled   *bool   `json:"ai_accept_hints_enabled"`
+	AiPatchPriorityEnabled *bool   `json:"ai_patch_priority_enabled"`
+	AiDailyTokenBudget     *int    `json:"ai_daily_token_budget"`
 }
 
 var allowedProviders = map[string]bool{
@@ -288,6 +293,8 @@ func (h *AIHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		{req.AiBriefEnabled, &s.AiBriefEnabled},
 		{req.AiCorrelationEnabled, &s.AiCorrelationEnabled},
 		{req.AiReviewEnabled, &s.AiReviewEnabled},
+		{req.AiAcceptHintsEnabled, &s.AiAcceptHintsEnabled},
+		{req.AiPatchPriorityEnabled, &s.AiPatchPriorityEnabled},
 	} {
 		if f.in != nil {
 			*f.out = *f.in

@@ -51,6 +51,8 @@ function settings(over = {}) {
 		ai_brief_enabled: true,
 		ai_correlation_enabled: true,
 		ai_review_enabled: true,
+		ai_accept_hints_enabled: false,
+		ai_patch_priority_enabled: false,
 		ai_daily_token_budget: 200000,
 		...over,
 	};
@@ -209,6 +211,45 @@ describe("AiSettings", () => {
 				ai_review_enabled: false,
 			}),
 		);
+	});
+
+	it("saves accept hint and patch note toggles", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({
+				ai_insights_enabled: true,
+				ai_patch_priority_enabled: true,
+			}),
+		});
+		renderPage();
+		fireEvent.click(
+			await screen.findByRole("switch", { name: "Accept hints" }),
+		);
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_accept_hints_enabled: true,
+			}),
+		);
+		fireEvent.click(screen.getByRole("switch", { name: "Patch notes" }));
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_patch_priority_enabled: false,
+			}),
+		);
+		expect(
+			screen.getByText(/it never accepts anything for you/),
+		).toBeInTheDocument();
+	});
+
+	it("says package names go to the provider", async () => {
+		renderPage();
+		expect(
+			await screen.findByText(
+				/Package names, versions and which ones are reachable from the network are sent to your AI provider/,
+			),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(/Turning on more notes gives each one a smaller share/),
+		).toBeInTheDocument();
 	});
 
 	it("checks the daily token limit before saving it", async () => {

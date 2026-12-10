@@ -63,6 +63,18 @@ const INSIGHT_FEATURES = [
 		label: "Daily look at each host",
 		text: "Once a day the AI looks over each watched host for patterns a single alert would miss.",
 	},
+	{
+		key: "ai_accept_hints_enabled",
+		feature: "accept_hint",
+		label: "Accept hints",
+		text: "When you click Ask AI on a new connection or listening port, the AI reads the facts PatchMon gathered and gives its opinion on whether it looks expected. PatchMon will not let it call something expected unless the facts back that up, and it never accepts anything for you.",
+	},
+	{
+		key: "ai_patch_priority_enabled",
+		feature: "patch_priority",
+		label: "Patch notes",
+		text: "When you click Explain on a host's patch list, the AI says why the top updates matter. The order never comes from the AI. Package names, versions and which ones are reachable from the network are sent to your AI provider.",
+	},
 ];
 
 const FEATURE_NAMES = {
@@ -70,6 +82,8 @@ const FEATURE_NAMES = {
 	brief: "Summaries",
 	correlation: "Incident names",
 	review: "Daily looks",
+	accept_hint: "Accept hints",
+	patch_priority: "Patch notes",
 };
 
 const inputClass =
@@ -732,7 +746,8 @@ const AiSettings = () => {
 						className={`mt-1 text-xs ${budgetInput !== null && !budgetValid ? "text-red-600 dark:text-red-400" : "text-secondary-500 dark:text-white"}`}
 					>
 						Between {fmt(MIN_BUDGET)} and {fmt(MAX_BUDGET)}. Shared between the
-						four notes above; when a note's share runs out it waits until
+						AI notes above that are turned on. Turning on more notes gives each
+						one a smaller share. When a note's share runs out it waits until
 						tomorrow (UTC). Caps what a paid provider can cost you.
 					</p>
 				</div>

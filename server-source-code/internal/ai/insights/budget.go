@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
@@ -13,25 +14,62 @@ import (
 // ErrBudgetSpent means the feature's share of today's token budget is used up.
 var ErrBudgetSpent = errors.New("today's AI token budget for this feature is spent")
 
-// Shares of the daily token budget, in percent. Triage is time-sensitive and
-// gets the most; the brief runs once a day.
+// Shares of the daily token budget. Triage is time-sensitive and gets the
+// most; the brief runs once a day. The four original shares sum to 100; the
+// two newer features are added on top only when switched on (see Limit).
 var Shares = map[string]int{
-	FeatureTriage:      40,
-	FeatureCorrelation: 20,
-	FeatureReview:      25,
-	FeatureBrief:       15,
+	FeatureTriage:        40,
+	FeatureCorrelation:   20,
+	FeatureReview:        25,
+	FeatureBrief:         15,
+	FeatureAcceptHint:    10,
+	FeaturePatchPriority: 10,
 }
+
+// optInShares are features whose share counts only while they are on, so
+// turning them off leaves the original four exactly where they were.
+var optInShares = []string{FeatureAcceptHint, FeaturePatchPriority}
+
+// usageOrder is the fixed order Usage reports features in.
+var usageOrder = []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief, FeatureAcceptHint, FeaturePatchPriority}
 
 // budgetTTL keeps a day's counters a little past midnight UTC so a call that
 // straddles midnight can still settle.
 const budgetTTL = 48 * time.Hour
 
-// Limit is a feature's share of a daily budget.
-func Limit(daily int, feature string) int64 {
+// Limit is daily * share / sum(shares of the features that count). The
+// original four always count; accept_hint and patch_priority count when on
+// in s (and a feature always counts in its own limit). With both newer
+// features off, the four existing features get exactly what they got before.
+func Limit(daily int, feature string, s *models.Settings) int64 {
 	if daily < 0 {
 		daily = 0
 	}
-	return int64(daily) * int64(Shares[feature]) / 100
+	sum := 0
+	for f, share := range Shares {
+		if !slices.Contains(optInShares, f) || f == feature || optInOn(s, f) {
+			sum += share
+		}
+	}
+	if sum == 0 {
+		return 0
+	}
+	return int64(daily) * int64(Shares[feature]) / int64(sum)
+}
+
+// optInOn reports whether an opt-in feature's own switch is on. Only the
+// switch counts: a share does not move when the provider is down.
+func optInOn(s *models.Settings, feature string) bool {
+	if s == nil {
+		return false
+	}
+	switch feature {
+	case FeatureAcceptHint:
+		return s.AiAcceptHintsEnabled
+	case FeaturePatchPriority:
+		return s.AiPatchPriorityEnabled
+	}
+	return false
 }
 
 // Budget counts tokens per feature per UTC day in one Redis hash per context:
@@ -103,7 +141,7 @@ func (b *Budget) Reserve(ctx context.Context, s *models.Settings, feature string
 	if s == nil {
 		return nil, errors.New("no settings")
 	}
-	limit := Limit(s.AiDailyTokenBudget, feature)
+	limit := Limit(s.AiDailyTokenBudget, feature, s)
 	if limit <= 0 {
 		return nil, ErrBudgetSpent
 	}
@@ -155,7 +193,7 @@ func (b *Budget) Usage(ctx context.Context, s *models.Settings) ([]FeatureUsage,
 		return nil, err
 	}
 	out := make([]FeatureUsage, 0, len(Shares))
-	for _, f := range []string{FeatureTriage, FeatureCorrelation, FeatureReview, FeatureBrief} {
+	for _, f := range usageOrder {
 		var used int64
 		if v, ok := vals[f]; ok {
 			_, _ = fmt.Sscan(v, &used)
@@ -163,7 +201,7 @@ func (b *Budget) Usage(ctx context.Context, s *models.Settings) ([]FeatureUsage,
 		if used < 0 {
 			used = 0
 		}
-		out = append(out, FeatureUsage{Feature: f, Used: used, Limit: Limit(daily, f)})
+		out = append(out, FeatureUsage{Feature: f, Used: used, Limit: Limit(daily, f, s)})
 	}
 	return out, nil
 }
