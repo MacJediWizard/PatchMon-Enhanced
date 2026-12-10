@@ -72,12 +72,20 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 export const unusedMentionText = (names) =>
 	`Your question mentioned ${names.join(", ")}, but this query is not limited to it.`;
 
+// noDataText names what is missing: with a check, recent data from that
+// check (it can be off, failing, or not reported yet); otherwise any recent
+// report.
+const noDataText = (res) =>
+	res.check
+		? "no recent data from this check (it is off, failing, or has not reported yet)"
+		: "no recent data";
+
 export function emptyText(res) {
 	if (res.incomplete) return ASK_COPY.emptyIncomplete;
 	const base = `No matches on the ${plural(res.hosts_checked, "host", "hosts")} checked.`;
 	if (res.hosts_without_data > 0) {
 		const n = res.hosts_without_data;
-		return `${base} ${plural(n, "host has", "hosts have")} no recent data, so ${n === 1 ? "it was" : "they were"} not checked.`;
+		return `${base} ${plural(n, "host has", "hosts have")} ${noDataText(res)}, so ${n === 1 ? "it was" : "they were"} not checked.`;
 	}
 	return base;
 }
@@ -345,7 +353,7 @@ export function AskResults({ result }) {
 					Checked {result.hosts_checked} of{" "}
 					{plural(result.hosts_in_scope, "host", "hosts")}
 					{result.hosts_without_data > 0
-						? `; ${result.hosts_without_data} ${result.hosts_without_data === 1 ? "has" : "have"} no recent data.`
+						? `; ${result.hosts_without_data} ${result.hosts_without_data === 1 ? "has" : "have"} ${noDataText(result)}.`
 						: "."}
 				</p>
 				{result.incomplete && rows.length > 0 && <p>{ASK_COPY.incomplete}</p>}

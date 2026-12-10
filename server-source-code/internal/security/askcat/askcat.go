@@ -20,7 +20,7 @@ import (
 
 // Version changes whenever any query, parameter, enum value, column or note
 // changes. Cache keys include it.
-const Version = "2"
+const Version = "3"
 
 // Row limits and the per-run time limit.
 const (
@@ -79,6 +79,19 @@ const (
 	CoverPackages Coverage = "packages"
 )
 
+// Checks a query can depend on. They match the store's collector names
+// (askcat does not import store; a store test keeps them in step).
+const (
+	CheckAuth        = "auth"
+	CheckListeners   = "listeners"
+	CheckConfigs     = "configs"
+	CheckConnections = "connections"
+	CheckSSHKeys     = "ssh_keys"
+	CheckUnits       = "systemd_units"
+	CheckModules     = "kernel_modules"
+	CheckSetuid      = "setuid"
+)
+
 // Query is one catalogue entry.
 type Query struct {
 	ID       string
@@ -87,8 +100,12 @@ type Query struct {
 	Words    string // template, see Words
 	Note     string // limits of this query, shown under results
 	Coverage Coverage
-	Params   []Param
-	Columns  []Column
+	// Check is the security check the query reads (a collector name, see
+	// the Check constants). Only hosts whose newest report has it working
+	// count as checked. Empty means any recent security report.
+	Check   string
+	Params  []Param
+	Columns []Column
 }
 
 // Params are canonical parameter values: string, int or bool. host and
@@ -395,6 +412,7 @@ type UIQuery struct {
 	Group    string   `json:"group"`
 	Note     string   `json:"note"`
 	Coverage Coverage `json:"coverage"`
+	Check    string   `json:"check,omitempty"`
 	Params   []Param  `json:"params"`
 	Columns  []Column `json:"columns"`
 }
@@ -403,7 +421,7 @@ type UIQuery struct {
 func UIQueries() []UIQuery {
 	out := make([]UIQuery, 0, len(catalogue))
 	for _, q := range catalogue {
-		out = append(out, UIQuery{ID: q.ID, Title: q.Title, Group: q.Group, Note: q.Note, Coverage: q.Coverage, Params: q.Params, Columns: q.Columns})
+		out = append(out, UIQuery{ID: q.ID, Title: q.Title, Group: q.Group, Note: q.Note, Coverage: q.Coverage, Check: q.Check, Params: q.Params, Columns: q.Columns})
 	}
 	return out
 }

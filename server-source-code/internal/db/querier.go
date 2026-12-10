@@ -27,7 +27,13 @@ type Querier interface {
 	// With lines, for the flag filter only. Lines never reach the client.
 	AskConfigDiffs(ctx context.Context, arg AskConfigDiffsParams) ([]AskConfigDiffsRow, error)
 	// Hosts in the selection, and how many sent a security report or a package
-	// report since the given time.
+	// report since the given time. check_checked narrows security_checked to
+	// hosts whose newest report has the named check working ("ok"). For
+	// listeners it also needs a stored listening set: an accepted hash (a clean
+	// report, which covers a host with no listeners) or stored rows (a host
+	// with unaccepted listeners keeps sending them in full). Right after
+	// migration 78 a host has neither until it resends. An empty check equals
+	// security_checked.
 	AskCoverage(ctx context.Context, arg AskCoverageParams) (AskCoverageRow, error)
 	// Only the whitelisted evidence fields user (stored hashed), path and scope.
 	AskEvents(ctx context.Context, arg AskEventsParams) ([]AskEventsRow, error)

@@ -7,7 +7,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import SecurityAsk, { ASK_COPY } from "../../components/security/SecurityAsk";
+import SecurityAsk, {
+	ASK_COPY,
+	emptyText,
+} from "../../components/security/SecurityAsk";
 
 vi.mock("../../utils/api", async (importOriginal) => ({
 	...(await importOriginal()),
@@ -530,5 +533,25 @@ describe("SecurityAsk", () => {
 		const empty = await screen.findByText("No matches on the 1 host checked.");
 		expect(empty.closest("[aria-live]")).toHaveAttribute("aria-live", "polite");
 		expect(screen.getByText("Checked 1 of 1 host.")).toBeInTheDocument();
+	});
+});
+
+describe("emptyText", () => {
+	it("says the check had no data when the query reads one check", () => {
+		expect(
+			emptyText({
+				hosts_checked: 5,
+				hosts_without_data: 2,
+				check: "listeners",
+			}),
+		).toBe(
+			"No matches on the 5 hosts checked. 2 hosts have no recent data from this check (it is off, failing, or has not reported yet), so they were not checked.",
+		);
+	});
+
+	it("keeps the general wording without a check", () => {
+		expect(emptyText({ hosts_checked: 1, hosts_without_data: 1 })).toBe(
+			"No matches on the 1 host checked. 1 host has no recent data, so it was not checked.",
+		);
 	});
 });

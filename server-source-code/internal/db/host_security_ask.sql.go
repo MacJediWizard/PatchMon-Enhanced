@@ -273,30 +273,59 @@ func (q *Queries) AskConfigDiffs(ctx context.Context, arg AskConfigDiffsParams) 
 const askCoverage = `-- name: AskCoverage :one
 SELECT count(*)::INT AS hosts,
        (count(*) FILTER (WHERE h.security_enabled AND s.last_report_at >= $1::TIMESTAMP))::INT AS security_checked,
+       (count(*) FILTER (WHERE h.security_enabled AND s.last_report_at >= $1::TIMESTAMP
+            AND ($2::TEXT = ''
+                 OR (r.collector_status ->> $2::TEXT = 'ok'
+                     AND ($2::TEXT <> 'listeners' OR s.accepted_hashes ? 'listeners'
+                          OR EXISTS (SELECT 1 FROM host_security_listeners l WHERE l.host_id = h.id))))))::INT AS check_checked,
        (count(*) FILTER (WHERE h.last_update >= $1::TIMESTAMP))::INT AS packages_checked
 FROM hosts h
 LEFT JOIN host_security_state s ON s.host_id = h.id
-WHERE ($2::BOOLEAN OR h.id = ANY($3::TEXT[]))
+LEFT JOIN LATERAL (
+    SELECT collector_status FROM host_security_reports
+    WHERE host_id = h.id
+    ORDER BY collected_at DESC
+    LIMIT 1
+) r ON TRUE
+WHERE ($3::BOOLEAN OR h.id = ANY($4::TEXT[]))
 `
 
 type AskCoverageParams struct {
-	Since    pgtype.Timestamp `json:"since"`
-	AllHosts bool             `json:"all_hosts"`
-	HostIds  []string         `json:"host_ids"`
+	Since     pgtype.Timestamp `json:"since"`
+	CheckName string           `json:"check_name"`
+	AllHosts  bool             `json:"all_hosts"`
+	HostIds   []string         `json:"host_ids"`
 }
 
 type AskCoverageRow struct {
 	Hosts           int32 `json:"hosts"`
 	SecurityChecked int32 `json:"security_checked"`
+	CheckChecked    int32 `json:"check_checked"`
 	PackagesChecked int32 `json:"packages_checked"`
 }
 
 // Hosts in the selection, and how many sent a security report or a package
-// report since the given time.
+// report since the given time. check_checked narrows security_checked to
+// hosts whose newest report has the named check working ("ok"). For
+// listeners it also needs a stored listening set: an accepted hash (a clean
+// report, which covers a host with no listeners) or stored rows (a host
+// with unaccepted listeners keeps sending them in full). Right after
+// migration 78 a host has neither until it resends. An empty check equals
+// security_checked.
 func (q *Queries) AskCoverage(ctx context.Context, arg AskCoverageParams) (AskCoverageRow, error) {
-	row := q.db.QueryRow(ctx, askCoverage, arg.Since, arg.AllHosts, arg.HostIds)
+	row := q.db.QueryRow(ctx, askCoverage,
+		arg.Since,
+		arg.CheckName,
+		arg.AllHosts,
+		arg.HostIds,
+	)
 	var i AskCoverageRow
-	err := row.Scan(&i.Hosts, &i.SecurityChecked, &i.PackagesChecked)
+	err := row.Scan(
+		&i.Hosts,
+		&i.SecurityChecked,
+		&i.CheckChecked,
+		&i.PackagesChecked,
+	)
 	return i, err
 }
 

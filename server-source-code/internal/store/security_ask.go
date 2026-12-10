@@ -35,6 +35,7 @@ type AskResult struct {
 	HostsInScope     int              `json:"hosts_in_scope"`
 	HostsChecked     int              `json:"hosts_checked"`
 	HostsWithoutData int              `json:"hosts_without_data"`
+	Check            string           `json:"check,omitempty"` // the security check hosts_checked counts
 	Version          string           `json:"catalogue_version"`
 }
 
@@ -203,7 +204,7 @@ func (s *SecurityStore) RunAskQuery(ctx context.Context, id string, p askcat.Par
 	if err != nil {
 		return nil, askErr(ctx, err)
 	}
-	cov, err := qq.AskCoverage(ctx, db.AskCoverageParams{Since: askTS(now.Add(-24 * time.Hour)), AllHosts: sel.All, HostIds: sel.ids()})
+	cov, err := qq.AskCoverage(ctx, db.AskCoverageParams{Since: askTS(now.Add(-24 * time.Hour)), AllHosts: sel.All, HostIds: sel.ids(), CheckName: q.Check})
 	if err != nil {
 		return nil, askErr(ctx, err)
 	}
@@ -212,9 +213,11 @@ func (s *SecurityStore) RunAskQuery(ctx context.Context, id string, p askcat.Par
 	}
 	res.Truncated, res.Incomplete = out.Truncated, out.Incomplete
 	res.HostsInScope = int(cov.Hosts)
-	res.HostsChecked = int(cov.SecurityChecked)
+	res.HostsChecked = int(cov.CheckChecked)
+	res.Check = q.Check
 	if q.Coverage == askcat.CoverPackages {
 		res.HostsChecked = int(cov.PackagesChecked)
+		res.Check = ""
 	}
 	res.HostsWithoutData = res.HostsInScope - res.HostsChecked
 	return res, nil
