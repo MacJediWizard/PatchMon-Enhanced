@@ -10,7 +10,7 @@ import {
 	Trash2,
 	X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useToast } from "../../contexts/ToastContext";
 import {
 	adminHostsAPI,
@@ -23,6 +23,7 @@ import { ConfigDiff } from "./ConfigDiff";
 import { EventContext } from "./EventContext";
 import { HostHealthCard } from "./HostHealthCard";
 import { HostPatchPriorityCard } from "./PatchPriorityCard";
+import SecurityAsk from "./SecurityAsk";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	AGENT_UPDATE_REASON,
@@ -341,19 +342,39 @@ const CONTEXT_TYPES = new Set([
 // Event types whose captured file change "What changed?" shows.
 const DIFF_TYPES = new Set(["config_drift", "unit_change"]);
 
-function EventRow({ event, hostId, canManage, busy, onAccept, onResolve }) {
+function EventRow({
+	event,
+	hostId,
+	canManage,
+	busy,
+	onAccept,
+	onResolve,
+	focusEventId,
+}) {
 	const open = !event.resolved_at;
-	const [showWhy, setShowWhy] = useState(false);
-	const [showDiff, setShowDiff] = useState(false);
+	// A link such as ?tab=security&event=<id> (Ask results) points at one
+	// event: it is scrolled to, marked and has its change shown.
+	const focused = !!focusEventId && event.id === focusEventId;
 	// Captured changes exist for file events, open or resolved.
 	const hasDiff = DIFF_TYPES.has(event.type) && !!hostId;
+	const [showWhy, setShowWhy] = useState(false);
+	const [showDiff, setShowDiff] = useState(focused && hasDiff);
+	const rowRef = useRef(null);
+	useEffect(() => {
+		if (focused) rowRef.current?.scrollIntoView?.({ block: "center" });
+	}, [focused]);
 	// Facts exist for open, acceptable events of the fact types. The panel
 	// sits under the event text, away from the Accept button, which it never
 	// touches.
 	const hasContext =
 		open && event.acceptable && CONTEXT_TYPES.has(event.type) && !!hostId;
 	return (
-		<li className="flex flex-wrap items-start justify-between gap-3 py-3">
+		<li
+			ref={rowRef}
+			data-focused={focused || undefined}
+			aria-current={focused ? "true" : undefined}
+			className={`flex flex-wrap items-start justify-between gap-3 py-3 ${focused ? "rounded-md ring-2 ring-primary-500 px-2" : ""}`}
+		>
 			<div className="min-w-0 flex-1">
 				<div className="flex flex-wrap items-center gap-2">
 					<Badge
@@ -452,8 +473,11 @@ function EventList({
 	onShowResolved,
 	...rowProps
 }) {
+	// The linked event is shown even when resolved or filtered out.
 	const visible = events.filter(
-		(e) => (showResolved || !e.resolved_at) && (!filter || e.type === filter),
+		(e) =>
+			e.id === rowProps.focusEventId ||
+			((showResolved || !e.resolved_at) && (!filter || e.type === filter)),
 	);
 	const openCount = events.filter((e) => !e.resolved_at).length;
 	return (
@@ -889,7 +913,7 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 	);
 }
 
-export default function SecurityTab({ hostId, canManage }) {
+export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 	const toast = useToast();
 	const queryClient = useQueryClient();
 	const [eventFilter, setEventFilter] = useState("");
@@ -1046,6 +1070,8 @@ export default function SecurityTab({ hostId, canManage }) {
 
 			<HostHealthCard hostId={hostId} />
 
+			<SecurityAsk hostId={hostId} compact />
+
 			{(overview.settings.enabled || overview.state) && (
 				<>
 					<HostPatchPriorityCard hostId={hostId} />
@@ -1062,6 +1088,7 @@ export default function SecurityTab({ hostId, canManage }) {
 						onShowResolved={setShowResolved}
 						hostId={hostId}
 						canManage={canManage}
+						focusEventId={focusEventId}
 						busy={eventBusy}
 						onAccept={(id) => acceptMutation.mutate(id)}
 						onResolve={(id) => resolveMutation.mutate(id)}

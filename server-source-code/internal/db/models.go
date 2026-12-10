@@ -985,6 +985,7 @@ type Setting struct {
 	AiConfigExplainEnabled          bool             `json:"ai_config_explain_enabled"`
 	AiIncidentStoryEnabled          bool             `json:"ai_incident_story_enabled"`
 	SecurityConfigDiffsEnabled      bool             `json:"security_config_diffs_enabled"`
+	AiSecurityAskEnabled            bool             `json:"ai_security_ask_enabled"`
 }
 
 type SystemStatistic struct {

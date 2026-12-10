@@ -34,6 +34,9 @@ type Aliaser struct {
 	// raw holds label-shaped tokens that were already in host text. Restore
 	// never rewrites them and no label is issued that matches one.
 	raw     map[string]bool
+	groups  map[string]string // group label -> group id
+	words   map[string]string // host/group label -> the text it first replaced
+	nGroup  int
 	nHost   int
 	nIP     int
 	nUser   int
@@ -41,6 +44,8 @@ type Aliaser struct {
 	nMail   int
 	nDomain int
 	nFile   int
+	// question is the last Question output, for Mentions.
+	question string
 }
 
 type nameLabel struct {
@@ -48,13 +53,26 @@ type nameLabel struct {
 	label string
 }
 
+// GroupName is one host group's id and name, for aliasing.
+type GroupName struct {
+	ID   string
+	Name string
+}
+
 // NewAliaser labels every host up front, so a host named in free text is
 // replaced even when the data never refers to it by id.
 func NewAliaser(hosts []HostName) *Aliaser {
+	return NewAliaserWithGroups(hosts, nil)
+}
+
+// NewAliaserWithGroups is NewAliaser that also labels host groups
+// (group_01), so a group named in free text is replaced like a host name.
+func NewAliaserWithGroups(hosts []HostName, groups []GroupName) *Aliaser {
 	a := &Aliaser{
 		hostByID: map[string]string{}, display: map[string]string{},
 		ips: map[string]string{}, users: map[string]string{}, boxes: map[string]string{}, reverse: map[string]string{},
 		mails: map[string]string{}, domains: map[string]string{}, files: map[string]string{}, raw: map[string]bool{},
+		groups: map[string]string{}, words: map[string]string{},
 	}
 	sorted := slices.Clone(hosts)
 	slices.SortFunc(sorted, func(x, y HostName) int { return strings.Compare(x.ID, y.ID) })
@@ -76,6 +94,17 @@ func NewAliaser(hosts []HostName) *Aliaser {
 			seen[l] = true
 			a.names = append(a.names, nameLabel{lower: l, label: label})
 		}
+	}
+	gs := slices.Clone(groups)
+	slices.SortFunc(gs, func(x, y GroupName) int { return strings.Compare(x.ID, y.ID) })
+	for _, g := range gs {
+		label := a.Group(g.ID, g.Name)
+		n := strings.TrimSpace(g.Name)
+		if len(n) < 2 || seen[asciiLower(n)] {
+			continue // a host or an earlier group keeps the name
+		}
+		seen[asciiLower(n)] = true
+		a.names = append(a.names, nameLabel{lower: asciiLower(n), label: label})
 	}
 	// Longest first, so web-1.example.com is replaced before web-1.
 	slices.SortStableFunc(a.names, func(x, y nameLabel) int { return len(y.lower) - len(x.lower) })
@@ -109,6 +138,148 @@ func (a *Aliaser) Host(id string) string {
 	a.hostByID[id] = l
 	a.display[l] = id
 	return l
+}
+
+// Group returns a host group's label, giving it the next one if it is new.
+func (a *Aliaser) Group(id, name string) string {
+	for l, gid := range a.groups {
+		if gid == id {
+			return l
+		}
+	}
+	l := a.nextLabel(&a.nGroup, "group_%02d")
+	a.groups[l] = id
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = id
+	}
+	a.reverse[l] = name
+	return l
+}
+
+// HostID returns the host id behind a host label. Labels that were already
+// in the text before aliasing are not labels and return false.
+func (a *Aliaser) HostID(label string) (string, bool) {
+	if a.raw[label] {
+		return "", false
+	}
+	for id, l := range a.hostByID {
+		if l == label {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// GroupID returns the group id behind a group label.
+func (a *Aliaser) GroupID(label string) (string, bool) {
+	if a.raw[label] {
+		return "", false
+	}
+	id, ok := a.groups[label]
+	return id, ok
+}
+
+// Unalias returns the original text behind an issued ip, user or other
+// non-host label.
+func (a *Aliaser) Unalias(label string) (string, bool) {
+	if a.raw[label] {
+		return "", false
+	}
+	v, ok := a.reverse[label]
+	return v, ok
+}
+
+// UnaliasText puts the original words back into a short text the model
+// copied from the question: host and group labels become the text they
+// replaced, other labels (such as user_01 in /home/user_01) their original.
+func (a *Aliaser) UnaliasText(s string) string {
+	s = dashLabelRe.ReplaceAllStringFunc(s, func(m string) string {
+		if v, ok := a.Unalias(m); ok {
+			return v
+		}
+		return m
+	})
+	return labelRe.ReplaceAllStringFunc(s, func(m string) string {
+		if a.raw[m] {
+			return m
+		}
+		if w, ok := a.words[m]; ok {
+			return w
+		}
+		// Every host and group has a label up front; only those the
+		// question used may be put back.
+		if strings.HasPrefix(m, "host_") || strings.HasPrefix(m, "group_") {
+			if !a.InQuestion(m) {
+				return m
+			}
+			if strings.HasPrefix(m, "host_") {
+				if n, ok := a.display[m]; ok {
+					return n
+				}
+				return m
+			}
+		}
+		if v, ok := a.reverse[m]; ok {
+			return v
+		}
+		return m
+	})
+}
+
+// InQuestion reports whether label was issued in the last Question. Hosts
+// and groups are labelled up front, so a valid label alone does not mean
+// the person named it.
+func (a *Aliaser) InQuestion(label string) bool {
+	if a.raw[label] {
+		return false
+	}
+	return slices.Contains(labelRe.FindAllString(a.question, -1), label)
+}
+
+// Mention is a host, group or address label issued in a question.
+type Mention struct {
+	Kind  string `json:"kind"` // host, group or ip
+	Label string `json:"label"`
+	ID    string `json:"id"`   // host or group id, or the address
+	Name  string `json:"name"` // the name shown to people
+}
+
+// Question aliases a person's question: home folders, host and group names
+// and addresses as in Text, then e-mail addresses, domains and known user
+// names. Paths are sent as typed. Mentions lists what it replaced.
+func (a *Aliaser) Question(s string) string {
+	out := a.KnownNames(a.Domain(a.Email(a.Text(s))))
+	a.question = out
+	return out
+}
+
+// Mentions lists the host, group and ip labels in the last Question, in
+// order of first appearance.
+func (a *Aliaser) Mentions() []Mention {
+	out := []Mention{}
+	seen := map[string]bool{}
+	for _, m := range labelRe.FindAllString(a.question, -1) {
+		if seen[m] || a.raw[m] {
+			continue
+		}
+		seen[m] = true
+		switch {
+		case strings.HasPrefix(m, "host_"):
+			if id, ok := a.HostID(m); ok {
+				out = append(out, Mention{Kind: "host", Label: m, ID: id, Name: a.display[m]})
+			}
+		case strings.HasPrefix(m, "group_"):
+			if id, ok := a.GroupID(m); ok {
+				out = append(out, Mention{Kind: "group", Label: m, ID: id, Name: a.reverse[m]})
+			}
+		case strings.HasPrefix(m, "ip_"):
+			if ip, ok := a.Unalias(m); ok {
+				out = append(out, Mention{Kind: "ip", Label: m, ID: ip, Name: ip})
+			}
+		}
+	}
+	return out
 }
 
 // Hosts labels a list of host ids.
@@ -180,7 +351,7 @@ var (
 	// Candidate IPv6 text: hex groups with at least two colons. Each match is
 	// checked with net.ParseIP, so times and MAC addresses are left alone.
 	ipv6Re  = regexp.MustCompile(`[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[0-9A-Za-z]+)?`)
-	labelRe = regexp.MustCompile(`\b(host|ip|user|container)_\d{2,}\b`)
+	labelRe = regexp.MustCompile(`\b(host|ip|user|container|group)_\d{2,}\b`)
 	// Labels for e-mail local parts, domains and file names.
 	dashLabelRe = regexp.MustCompile(`\bdomain-\d+\.example\b|\b(?:user|file)-\d+\b`)
 )
@@ -256,6 +427,9 @@ func (a *Aliaser) replaceNames(s string) string {
 			if wordStart(s, start) && wordEnd(s, end) {
 				b.WriteString(s[i:start])
 				b.WriteString(n.label)
+				if _, ok := a.words[n.label]; !ok {
+					a.words[n.label] = s[start:end]
+				}
 			} else {
 				b.WriteString(s[i:end])
 			}

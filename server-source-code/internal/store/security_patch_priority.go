@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -116,7 +117,11 @@ func patchDigest(items []security.PatchItem) string {
 // HostPatchPriority ranks a host's pending updates. It returns pgx.ErrNoRows
 // when the host does not exist.
 func (s *SecurityStore) HostPatchPriority(ctx context.Context, hostID string) (*HostPatchPriority, error) {
-	q := s.db.DB(ctx).Queries
+	return hostPatchPriority(ctx, s.db.DB(ctx).Queries, hostID)
+}
+
+// hostPatchPriority is HostPatchPriority on a given querier.
+func hostPatchPriority(ctx context.Context, q *db.Queries, hostID string) (*HostPatchPriority, error) {
 	host, err := q.ListHostAddresses(ctx, hostID)
 	if err != nil {
 		return nil, err
@@ -149,18 +154,38 @@ func (s *SecurityStore) FleetPatchPriority(ctx context.Context, limit int) (*Fle
 		limit = FleetPatchDefaultLimit
 	}
 	limit = min(limit, FleetPatchMaxLimit)
-	q := s.db.DB(ctx).Queries
-	lrows, err := q.ListFleetListeningPendingPackages(ctx)
+	all, counts, withoutListeners, err := fleetPatchItems(ctx, s.db.DB(ctx).Queries)
 	if err != nil {
 		return nil, err
+	}
+	out := &FleetPatchPriority{Items: []FleetPatchItem{}, Counts: counts, HostsWithoutListeners: withoutListeners}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	for i := range all {
+		all[i].Rank = i + 1
+	}
+	if all != nil {
+		out.Items = all
+	}
+	return out, nil
+}
+
+// fleetPatchItems is every fleet-tier item across watchdog hosts, sorted
+// most urgent first and not truncated, with per-tier counts and the number
+// of hosts without listener rows.
+func fleetPatchItems(ctx context.Context, q *db.Queries) ([]FleetPatchItem, map[string]int, int, error) {
+	lrows, err := q.ListFleetListeningPendingPackages(ctx)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	krows, err := q.ListFleetKernelPending(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 	counts, err := q.CountFleetPendingByExposure(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 
 	type hostRows struct {
@@ -194,7 +219,7 @@ func (s *SecurityStore) FleetPatchPriority(ctx context.Context, limit int) (*Fle
 		}
 	}
 
-	out := &FleetPatchPriority{Items: []FleetPatchItem{}, Counts: map[string]int{}, HostsWithoutListeners: int(counts.HostsWithoutListeners)}
+	tierCounts := map[string]int{}
 	var all []FleetPatchItem
 	for id, h := range hosts {
 		pkgs := make([]security.PendingPackage, 0, len(h.pkgs))
@@ -205,7 +230,7 @@ func (s *SecurityStore) FleetPatchPriority(ctx context.Context, limit int) (*Fle
 			if _, ok := fleetTiers[it.Tier]; !ok {
 				continue
 			}
-			out.Counts[string(it.Tier)]++
+			tierCounts[string(it.Tier)]++
 			all = append(all, FleetPatchItem{PatchItem: it, HostID: id, HostName: h.name})
 		}
 	}
@@ -231,14 +256,5 @@ func (s *SecurityStore) FleetPatchPriority(ctx context.Context, limit int) (*Fle
 		}
 		return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.HostID, b.HostID), cmp.Compare(a.Package, b.Package))
 	})
-	if len(all) > limit {
-		all = all[:limit]
-	}
-	for i := range all {
-		all[i].Rank = i + 1
-	}
-	if all != nil {
-		out.Items = all
-	}
-	return out, nil
+	return all, tierCounts, int(counts.HostsWithoutListeners), nil
 }

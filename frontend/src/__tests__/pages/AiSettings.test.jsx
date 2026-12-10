@@ -55,6 +55,7 @@ function settings(over = {}) {
 		ai_patch_priority_enabled: false,
 		ai_config_explain_enabled: false,
 		ai_incident_story_enabled: false,
+		ai_security_ask_enabled: false,
 		ai_daily_token_budget: 200000,
 		...over,
 	};
@@ -273,6 +274,29 @@ describe("AiSettings", () => {
 		await waitFor(() =>
 			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
 				ai_incident_story_enabled: true,
+			}),
+		);
+	});
+
+	it("shows Questions toggle", async () => {
+		aiAPI.getSettings.mockResolvedValue({
+			data: settings({
+				ai_insights_enabled: true,
+				ai_security_ask_enabled: undefined,
+			}),
+		});
+		renderPage();
+		const toggle = await screen.findByRole("switch", { name: "Questions" });
+		expect(toggle).toHaveAttribute("aria-checked", "false");
+		expect(
+			screen.getByText(
+				/the AI never sees the answers\. Your question is sent to your AI provider with host names, group names, addresses, e-mail addresses and domains replaced\. Other words, such as user names, are sent as typed\. The saved queries work without AI\./,
+			),
+		).toBeInTheDocument();
+		fireEvent.click(toggle);
+		await waitFor(() =>
+			expect(aiAPI.updateSettings).toHaveBeenCalledWith({
+				ai_security_ask_enabled: true,
 			}),
 		);
 	});

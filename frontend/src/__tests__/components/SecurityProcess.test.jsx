@@ -29,6 +29,13 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
+	securityAPI: {
+		askCatalogue: vi.fn().mockResolvedValue({
+			data: { version: "1", ai_available: false, queries: [] },
+		}),
+		askRun: vi.fn(),
+		askInterpret: vi.fn(),
+	},
 }));
 
 import { adminHostsAPI, aiAPI, hostHealthAPI } from "../../utils/api";

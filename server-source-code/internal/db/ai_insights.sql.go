@@ -227,6 +227,36 @@ func (q *Queries) ListAIRuns(ctx context.Context, arg ListAIRunsParams) ([]ListA
 	return items, nil
 }
 
+const listHostGroupsForAliasing = `-- name: ListHostGroupsForAliasing :many
+SELECT id, name FROM host_groups
+`
+
+type ListHostGroupsForAliasingRow struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Every host group name, so the Ask question can replace them.
+func (q *Queries) ListHostGroupsForAliasing(ctx context.Context) ([]ListHostGroupsForAliasingRow, error) {
+	rows, err := q.db.Query(ctx, listHostGroupsForAliasing)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostGroupsForAliasingRow
+	for rows.Next() {
+		var i ListHostGroupsForAliasingRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostNamesForAliasing = `-- name: ListHostNamesForAliasing :many
 SELECT id, friendly_name, hostname FROM hosts
 `
@@ -518,9 +548,10 @@ UPDATE settings SET
     ai_patch_priority_enabled = $12,
     ai_config_explain_enabled = $13,
     ai_incident_story_enabled = $14,
-    ai_daily_token_budget = $15,
+    ai_security_ask_enabled = $15,
+    ai_daily_token_budget = $16,
     updated_at = NOW()
-WHERE id = $16
+WHERE id = $17
 `
 
 type UpdateAISettingsParams struct {
@@ -538,6 +569,7 @@ type UpdateAISettingsParams struct {
 	AiPatchPriorityEnabled bool    `json:"ai_patch_priority_enabled"`
 	AiConfigExplainEnabled bool    `json:"ai_config_explain_enabled"`
 	AiIncidentStoryEnabled bool    `json:"ai_incident_story_enabled"`
+	AiSecurityAskEnabled   bool    `json:"ai_security_ask_enabled"`
 	AiDailyTokenBudget     int32   `json:"ai_daily_token_budget"`
 	ID                     string  `json:"id"`
 }
@@ -560,6 +592,7 @@ func (q *Queries) UpdateAISettings(ctx context.Context, arg UpdateAISettingsPara
 		arg.AiPatchPriorityEnabled,
 		arg.AiConfigExplainEnabled,
 		arg.AiIncidentStoryEnabled,
+		arg.AiSecurityAskEnabled,
 		arg.AiDailyTokenBudget,
 		arg.ID,
 	)

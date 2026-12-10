@@ -3,6 +3,7 @@ package security
 import (
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -301,5 +302,15 @@ func ConfigFlags(p string, unit bool, lines []DiffLine) []ConfigFlag {
 			}
 		}
 	}
+	return out
+}
+
+// ConfigFlagCodes returns every flag code, sorted.
+func ConfigFlagCodes() []string {
+	out := make([]string, 0, len(configFlagText))
+	for c := range configFlagText {
+		out = append(out, c)
+	}
+	sort.Strings(out)
 	return out
 }

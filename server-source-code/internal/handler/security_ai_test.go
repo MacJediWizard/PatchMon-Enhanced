@@ -21,6 +21,9 @@ type fakeAdvisor struct {
 	cached                      bool
 	hints, note, explain, story int
 	gotDigest                   string
+	ask                         *insights.AskInterpretation
+	asks                        int
+	gotQuestion                 string
 }
 
 func (f *fakeAdvisor) ConfigExplain(_ context.Context, _ *database.DB, _ string, c *store.SecurityEventContext) (*insights.Run, bool) {
@@ -33,6 +36,18 @@ func (f *fakeAdvisor) IncidentStory(_ context.Context, _ *database.DB, _ string,
 	f.story++
 	f.gotDigest = tl.Digest
 	return f.run, f.cached
+}
+
+func (f *fakeAdvisor) InterpretQuestion(_ context.Context, _ *database.DB, _, question string) *insights.AskInterpretation {
+	f.asks++
+	f.gotQuestion = question
+	if f.ask != nil {
+		return f.ask
+	}
+	if f.run == nil {
+		return nil
+	}
+	return &insights.AskInterpretation{Run: f.run, Cached: f.cached}
 }
 
 func (f *fakeAdvisor) AcceptHint(_ context.Context, _ *database.DB, _ string, c *store.SecurityEventContext) (*insights.Run, bool) {

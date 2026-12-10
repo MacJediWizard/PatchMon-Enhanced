@@ -184,6 +184,15 @@ export const securityAPI = {
 	getIncidentTimeline: (id) => api.get(`/security/incidents/${id}/timeline`),
 	// Asks the AI to tell an incident's story. It never resolves anything.
 	askIncidentStory: (id) => api.post(`/security/incidents/${id}/ai-story`),
+	// Ask a security question: the saved queries, running one, and asking
+	// the AI which one fits a question. The AI never runs anything.
+	askCatalogue: () => api.get("/security/ask/catalogue"),
+	askRun: (body) => api.post("/security/ask/run", body),
+	askInterpret: (question, hostId) =>
+		api.post(
+			"/security/ask/interpret",
+			hostId ? { question, host_id: hostId } : { question },
+		),
 };
 
 // Host health checks: what each check finds now, for all hosts or one host.

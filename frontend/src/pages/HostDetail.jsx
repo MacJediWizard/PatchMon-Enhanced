@@ -3972,7 +3972,13 @@ const HostDetail = () => {
 						{/* Agent Activity (merged Package Reports + Agent Queue) */}
 						{activeTab === "activity" && <AgentActivityTab hostId={hostId} />}
 						{activeTab === "security" && (
-							<SecurityTab hostId={hostId} canManage={canManageHosts()} />
+							<SecurityTab
+								hostId={hostId}
+								canManage={canManageHosts()}
+								focusEventId={
+									new URLSearchParams(location.search).get("event") ?? ""
+								}
+							/>
 						)}
 
 						{/* Terminal - Always mounted and open to preserve connection, hidden when not active.

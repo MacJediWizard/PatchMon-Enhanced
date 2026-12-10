@@ -40,6 +40,8 @@ type SecurityAdvisor interface {
 	PatchNote(ctx context.Context, d *database.DB, tenantHost string, p *store.HostPatchPriority) (*insights.Run, bool)
 	ConfigExplain(ctx context.Context, d *database.DB, tenantHost string, c *store.SecurityEventContext) (*insights.Run, bool)
 	IncidentStory(ctx context.Context, d *database.DB, tenantHost string, tl *store.SecurityIncidentTimeline) (*insights.Run, bool)
+	// InterpretQuestion picks a catalogue query for a question; nil when off.
+	InterpretQuestion(ctx context.Context, d *database.DB, tenantHost, question string) *insights.AskInterpretation
 }
 
 // WithAdvisor adds "Ask AI" for accept hints and "Explain" for patch notes.
@@ -50,9 +52,9 @@ func (h *AIHandler) WithAdvisor(advisor SecurityAdvisor) *AIHandler {
 }
 
 var (
-	aiFeatures = []string{insights.FeatureTriage, insights.FeatureBrief, insights.FeatureCorrelation, insights.FeatureReview, insights.FeatureAcceptHint, insights.FeaturePatchPriority, insights.FeatureConfigExplain, insights.FeatureIncidentStory}
+	aiFeatures = []string{insights.FeatureTriage, insights.FeatureBrief, insights.FeatureCorrelation, insights.FeatureReview, insights.FeatureAcceptHint, insights.FeaturePatchPriority, insights.FeatureConfigExplain, insights.FeatureIncidentStory, insights.FeatureSecurityAsk}
 	aiStatuses = []string{insights.StatusOK, insights.StatusDropped, insights.StatusFailed, insights.StatusBudget, insights.StatusDisabled}
-	aiSubjects = []string{insights.SubjectHost, insights.SubjectIncident, insights.SubjectReport, insights.SubjectBrief, insights.SubjectEvent}
+	aiSubjects = []string{insights.SubjectHost, insights.SubjectIncident, insights.SubjectReport, insights.SubjectBrief, insights.SubjectEvent, insights.SubjectSecurityAsk}
 )
 
 func queryLimit(r *http.Request) (int, bool) {
@@ -255,6 +257,7 @@ func (h *AIHandler) AIOverview(w http.ResponseWriter, r *http.Request) {
 			"patch_priority_enabled": s.AiPatchPriorityEnabled,
 			"config_explain_enabled": s.AiConfigExplainEnabled,
 			"incident_story_enabled": s.AiIncidentStoryEnabled,
+			"security_ask_enabled":   s.AiSecurityAskEnabled,
 		},
 		"latest_brief": latest,
 		"reviews":      reviews,

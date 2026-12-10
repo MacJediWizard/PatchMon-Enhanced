@@ -87,6 +87,12 @@ const INSIGHT_FEATURES = [
 		label: "Incident stories",
 		text: "When you click Ask AI on an incident's timeline, the AI tells what happened across the hosts in order. The timeline and the patterns come from PatchMon's own rules; the AI only writes the story. Event details are sent to your AI provider with names replaced.",
 	},
+	{
+		key: "ai_security_ask_enabled",
+		feature: "security_ask",
+		label: "Questions",
+		text: "Ask a security question in plain English. The AI only chooses one of PatchMon's saved queries and fills in its options; PatchMon runs the query itself with the asker's permissions and the AI never sees the answers. Your question is sent to your AI provider with host names, group names, addresses, e-mail addresses and domains replaced. Other words, such as user names, are sent as typed. The saved queries work without AI.",
+	},
 ];
 
 const FEATURE_NAMES = {
@@ -98,6 +104,7 @@ const FEATURE_NAMES = {
 	patch_priority: "Patch notes",
 	config_explain: "Change explanations",
 	incident_story: "Incident stories",
+	security_ask: "Questions",
 };
 
 const inputClass =
