@@ -86,3 +86,19 @@ func TestCountKinfoFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePkgWhich(t *testing.T) {
+	out := "/usr/local/bin/sudo was installed by package sudo-1.9.15p5\n" +
+		"/usr/local/bin/mine was not found in the database\n" +
+		"/etc/unasked was installed by package base-1\n"
+	got := parsePkgWhich(out, []string{"/usr/local/bin/sudo", "/usr/local/bin/mine", "/usr/local/bin/silent"})
+	want := map[string]string{"/usr/local/bin/sudo": "sudo", "/usr/local/bin/mine": ""}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for p, pkg := range want {
+		if v, ok := got[p]; !ok || v != pkg {
+			t.Errorf("%s = %q (%v), want %q", p, v, ok, pkg)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -71,7 +72,7 @@ func TestSecurityOverviewBeforeAndAfterReports(t *testing.T) {
 		t.Fatalf("state: %+v", ov.State)
 	}
 	l := ov.Latest
-	if l == nil || l.CoverageOK != 5 || l.CoverageTotal != 9 {
+	if l == nil || l.CoverageOK != 9 || l.CoverageTotal != 13 {
 		t.Fatalf("latest: %+v", l)
 	}
 	if c := l.Checks[CollectorFileAccess]; c.Status != "unavailable" || c.Reason != "auditd is not running" {
@@ -83,7 +84,7 @@ func TestSecurityOverviewBeforeAndAfterReports(t *testing.T) {
 	if c := l.Checks[CollectorListeners]; c.Status != "ok" || c.Reason != "" {
 		t.Fatalf("listeners check: %+v", c)
 	}
-	if len(ov.Trend) != 1 || ov.Trend[0].CoverageTotal != 9 {
+	if len(ov.Trend) != 1 || ov.Trend[0].CoverageTotal != 13 {
 		t.Fatalf("trend: %+v", ov.Trend)
 	}
 	found := false
@@ -286,5 +287,147 @@ func TestSecurityChangeBaselineKey(t *testing.T) {
 	}
 	if err := s.ChangeBaselineKey(ctx, "missing-host", "listener", "tcp:22", SecurityKeyPin, ""); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("unknown host: %v", err)
+	}
+}
+
+// --- persistence checks: accept ------------------------------------------------
+
+func storedEvent(typ string, evidence map[string]any) db.HostSecurityEvent {
+	return db.HostSecurityEvent{Type: typ, Evidence: raw(evidence)}
+}
+
+func TestBaselineEntriesSSHKeyForms(t *testing.T) {
+	u := testUser(10)
+	good := []string{
+		u + "|" + testFP(1) + "|",
+		u + "|" + testFP(1) + "|" + testH16(2),
+		u + "|bad:" + testH16(3),
+		u + "|principal:" + testH16(4),
+		u + "|big:" + akPath,
+		u + "|link:" + akPath + "#" + testH16(5),
+	}
+	got, err := baselineEntries(storedEvent("ssh_key_change", map[string]any{"user": u, "accept": good}))
+	if err != nil || len(got) != len(good) {
+		t.Fatalf("entries %v, %v", got, err)
+	}
+	for i, e := range got {
+		if e[0] != "ssh_key" || e[1] != good[i] {
+			t.Fatalf("entry %d = %v", i, e)
+		}
+	}
+	if got, err := baselineEntries(storedEvent("ssh_key_change", map[string]any{"scope": "ca", "accept": []string{"ca|" + testFP(1)}})); err != nil || got[0][1] != "ca|"+testFP(1) {
+		t.Fatalf("ca entry %v, %v", got, err)
+	}
+	for _, bad := range [][]string{
+		{u + "|" + testFP(1) + "|" + testH16(2), "ssh-ed25519 AAAA"},
+		{testUser(11) + "|" + testFP(1) + "|"},
+		{u + "|bad:not-a-hash"},
+		{u + "|link:" + akPath},
+		{"ca|" + testFP(1)},
+		{},
+	} {
+		if _, err := baselineEntries(storedEvent("ssh_key_change", map[string]any{"user": u, "accept": bad})); !errors.Is(err, ErrSecurityNotAcceptable) {
+			t.Fatalf("%v must not be acceptable: %v", bad, err)
+		}
+	}
+	if _, err := baselineEntries(storedEvent("ssh_key_change", map[string]any{"user": "alice", "accept": []string{"alice|" + testFP(1) + "|"}})); err == nil {
+		t.Fatal("a plain user must not be acceptable")
+	}
+}
+
+func TestBaselineEntryUnit(t *testing.T) {
+	kind, key, err := baselineEntry(storedEvent("unit_change", map[string]any{"path": unitA, "sha256": sha('a')}))
+	if err != nil || kind != "unit" || key != unitA+"@"+sha('a') {
+		t.Fatalf("unit entry %s %s %v", kind, key, err)
+	}
+	if _, _, err := baselineEntry(storedEvent("unit_change", map[string]any{"path": unitA, "sha256": "x"})); err == nil {
+		t.Fatal("bad sha must not be acceptable")
+	}
+}
+
+func TestBaselineEntryModuleAndTaint(t *testing.T) {
+	if kind, key, err := baselineEntry(storedEvent("new_kernel_module", map[string]any{"module": "vboxdrv"})); err != nil || kind != "module" || key != "vboxdrv" {
+		t.Fatalf("module entry %s %s %v", kind, key, err)
+	}
+	if _, _, err := baselineEntry(storedEvent("new_kernel_module", map[string]any{"module": "a b"})); err == nil {
+		t.Fatal("bad module name must not be acceptable")
+	}
+	if kind, key, err := baselineEntry(storedEvent("kernel_taint", map[string]any{"bits": "1000", "boot": testH16(1)})); err != nil ||
+		kind != "module" || key != "taint:"+testH16(1)+":1000" {
+		t.Fatalf("taint entry %s %s %v", kind, key, err)
+	}
+	if _, _, err := baselineEntry(storedEvent("kernel_taint", map[string]any{"bits": "zz", "boot": testH16(1)})); err == nil {
+		t.Fatal("bad bits must not be acceptable")
+	}
+}
+
+func TestBaselineEntrySetuidWithCaps(t *testing.T) {
+	kind, key, err := baselineEntry(storedEvent("setuid_change", map[string]any{"path": "/usr/bin/x", "sha256": sha('a'), "caps": "cap_setuid+ep"}))
+	if err != nil || kind != "setuid" || key != "/usr/bin/x@"+sha('a')+";caps=cap_setuid+ep" {
+		t.Fatalf("setuid entry %s %s %v", kind, key, err)
+	}
+	if _, key, _ := baselineEntry(storedEvent("setuid_change", map[string]any{"path": "/usr/bin/x", "sha256": sha('a')})); key != "/usr/bin/x@"+sha('a') {
+		t.Fatalf("no caps: %s", key)
+	}
+	if _, _, err := baselineEntry(storedEvent("setuid_change", map[string]any{"path": "/usr/bin/x", "sha256": sha('a'), "caps": "x;y"})); err == nil {
+		t.Fatal("bad caps must not be acceptable")
+	}
+}
+
+func TestAcceptSSHEventAcceptsAllListedKeys(t *testing.T) {
+	ctx, d, s, host, salt := sshHost(t, testFP(1))
+	rep := report(salt, withSSH("h-ssh-2", sshFile(akPath, testUser(10), testFP(1), testFP(2), testFP(3))))
+	mustIngest(t, ctx, s, host, rep)
+	id := eventID(t, overview(t, ctx, s, host), "ssh_key_change")
+	res, err := s.AcceptEvent(ctx, host, id, "")
+	if err != nil || res.Kind != "ssh_key" || res.Resolved != 1 {
+		t.Fatalf("accept %+v, %v", res, err)
+	}
+	for _, fp := range []string{testFP(2), testFP(3)} {
+		if src := keySource(t, ctx, d, host, "ssh_key", testUser(10)+"|"+fp+"|"); src != "accepted" {
+			t.Fatalf("%s source %q", fp, src)
+		}
+	}
+	got := mustIngest(t, ctx, s, host, rep)
+	if len(openOfType(t, ctx, d, host, "ssh_key_change")) != 0 || got.AcceptedHashes[CollectorSSHKeys] != "h-ssh-2" {
+		t.Fatalf("after accept: hashes %v", got.AcceptedHashes)
+	}
+}
+
+func TestAcceptSetuidEventNextReportAcceptsHash(t *testing.T) {
+	ctx, d, s, host, salt := suidHost(t, suid("/usr/bin/sudo", sha('a')))
+	f := suid("/usr/bin/sudo", sha('b'))
+	f["caps"] = "cap_setuid+ep"
+	rep := report(salt, withSetuid("h-s-2", false, f))
+	if res := mustIngest(t, ctx, s, host, rep); res.AcceptedHashes[CollectorSetuid] == "h-s-2" {
+		t.Fatal("hash must be held while the event is open")
+	}
+	id := eventID(t, overview(t, ctx, s, host), "setuid_change")
+	if res, err := s.AcceptEvent(ctx, host, id, ""); err != nil || res.Key != "/usr/bin/sudo@"+sha('b')+";caps=cap_setuid+ep" {
+		t.Fatalf("accept %+v, %v", res, err)
+	}
+	got := mustIngest(t, ctx, s, host, rep)
+	if got.AcceptedHashes[CollectorSetuid] != "h-s-2" || len(openOfType(t, ctx, d, host, "setuid_change")) != 0 {
+		t.Fatalf("the next report must accept the hash: %v", got.AcceptedHashes)
+	}
+}
+
+func TestAcceptableEventPersistenceTypes(t *testing.T) {
+	for _, typ := range []string{"ssh_key_change", "unit_change", "new_kernel_module", "kernel_taint", "setuid_change"} {
+		if !acceptableEvent(typ, nil) {
+			t.Fatalf("%s must be acceptable", typ)
+		}
+	}
+	if acceptableEvent("persistence_note", nil) {
+		t.Fatal("a note has nothing to accept")
+	}
+}
+
+func TestSecurityKeyCollectorNewKinds(t *testing.T) {
+	want := map[string]string{"ssh_key": CollectorSSHKeys, "unit": CollectorSystemdUnits, "module": CollectorKernelModules, "setuid": CollectorSetuid}
+	for k, c := range want {
+		if securityKeyCollector[k] != c {
+			t.Fatalf("%s -> %q, want %q", k, securityKeyCollector[k], c)
+		}
 	}
 }

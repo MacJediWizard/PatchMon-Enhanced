@@ -99,6 +99,26 @@ func pkgName(s string) string {
 	return cleanString(s[:i])
 }
 
+// parsePkgWhich reads `pkg which p1 p2 ...` output: "<path> was installed by
+// package <name-version>" or "<path> was not found in the database". Paths
+// with neither line are left out, so the caller treats them as unknown.
+func parsePkgWhich(out string, paths []string) map[string]string {
+	asked := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		asked[p] = true
+	}
+	m := make(map[string]string, len(paths))
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if p, pkg, ok := strings.Cut(line, " was installed by package "); ok && asked[p] {
+			m[p] = pkgName(pkg)
+		} else if p, ok := strings.CutSuffix(line, " was not found in the database"); ok && asked[p] {
+			m[p] = ""
+		}
+	}
+	return m
+}
+
 // countKinfoFiles counts the real file descriptors in a packed array of
 // FreeBSD struct kinfo_file records. Each record starts with its own size
 // (kf_structsize) and holds kf_fd at byte 8; the cwd, root, jail, text and

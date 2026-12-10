@@ -30,9 +30,13 @@ const (
 
 // unsupportedChecks: the audit checks have no Windows source.
 var unsupportedChecks = map[string]string{
-	Privesc:    reasonNoAuditWindows,
-	FileAccess: reasonNoAuditWindows,
-	TmpExec:    reasonNoAuditWindows,
+	Privesc:       reasonNoAuditWindows,
+	FileAccess:    reasonNoAuditWindows,
+	TmpExec:       reasonNoAuditWindows,
+	SSHKeys:       "SSH authorized keys are not checked on Windows",
+	SystemdUnits:  "systemd units are not checked on Windows",
+	KernelModules: "kernel modules are not checked on Windows",
+	Setuid:        "setuid files do not exist on Windows",
 }
 
 // windowsHost collects listeners from the TCP and UDP tables, process

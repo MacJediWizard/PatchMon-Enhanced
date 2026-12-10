@@ -42,6 +42,17 @@ export const ALERT_LABEL_OVERRIDES = {
 		"Contact with an attacking address cleared",
 	security_new_outbound: "New outbound connection",
 	security_new_outbound_resolved: "New outbound connection cleared",
+	security_ssh_key_change: "New SSH key",
+	security_ssh_key_change_resolved: "New SSH key cleared",
+	security_unit_change: "systemd unit changed",
+	security_unit_change_resolved: "systemd unit changed cleared",
+	security_new_kernel_module: "Out-of-tree kernel module",
+	security_new_kernel_module_resolved: "Out-of-tree kernel module cleared",
+	security_kernel_taint: "Hidden kernel module",
+	security_kernel_taint_resolved: "Hidden kernel module cleared",
+	security_setuid_change: "Privileged program added or changed",
+	security_setuid_change_resolved:
+		"Privileged program added or changed cleared",
 	// Host health checks
 	host_patch_sla_breached: "Security updates waiting too long",
 	host_patch_sla_breached_resolved: "Security updates waiting too long cleared",

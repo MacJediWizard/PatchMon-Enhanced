@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,9 +20,21 @@ import (
 	"patchmon-agent/pkg/models"
 )
 
-// unsupportedChecks: every check runs on FreeBSD. The audit checks read
-// the BSM trail (audit_freebsd.go).
-var unsupportedChecks = map[string]string{}
+// unsupportedChecks: every other check runs on FreeBSD. The audit checks
+// read the BSM trail (audit_freebsd.go).
+var unsupportedChecks = map[string]string{
+	SystemdUnits: "FreeBSD does not use systemd",
+}
+
+// setuidSystemRoots are checked every report, before setuidWritableRoots so
+// junk in a world-writable folder cannot use up the report first.
+var setuidSystemRoots = []setuidRoot{
+	{"/bin", 1}, {"/sbin", 1}, {"/usr/bin", 1}, {"/usr/sbin", 1},
+	{"/usr/local/bin", 1}, {"/usr/local/sbin", 1},
+	{"/usr/libexec", 3}, {"/usr/local/libexec", 3}, {"/usr/local/lib", 3},
+}
+
+var setuidWritableRoots = []setuidRoot{{"/tmp", 4}, {"/var/tmp", 4}}
 
 // configGlobs are the files watched for changes. FreeBSD keeps password
 // hashes in master.passwd and ports software (sudo, doas) under /usr/local.
@@ -262,6 +275,28 @@ func (freebsdPkgDB) Owner(ctx context.Context, path string) string {
 		return "" // not owned by a package
 	}
 	return pkgName(string(out))
+}
+
+// Owners implements batchOwner with one `pkg which` run for many paths. It
+// exits non-zero when some path is not in the database, which is not an
+// error.
+func (freebsdPkgDB) Owners(ctx context.Context, paths []string) (map[string]string, error) {
+	if _, err := os.Stat(pkgBin); err != nil {
+		m := make(map[string]string, len(paths))
+		for _, p := range paths {
+			m[p] = ""
+		}
+		return m, nil
+	}
+	out, err := exec.CommandContext(ctx, pkgBin, append([]string{"which"}, paths...)...).Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var ee *exec.ExitError
+	if err != nil && !errors.As(err, &ee) {
+		return nil, err
+	}
+	return parsePkgWhich(string(out), paths), nil
 }
 
 func (freebsdPkgDB) ChangedAt(ctx context.Context, pkg string) *time.Time {

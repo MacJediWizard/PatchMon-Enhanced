@@ -31,6 +31,10 @@ var securityKeyCollector = map[string]string{
 	"user":     CollectorAuth,
 	"process":  CollectorProcessTree,
 	"outbound": CollectorConnections,
+	"ssh_key":  CollectorSSHKeys,
+	"unit":     CollectorSystemdUnits,
+	"module":   CollectorKernelModules,
+	"setuid":   CollectorSetuid,
 }
 
 // Overview limits: enough for the tab, small enough to load fast.
@@ -92,6 +96,9 @@ type SecurityReportView struct {
 type SecurityLatestDetail struct {
 	Processes   *SecurityProcessesView   `json:"processes,omitempty"`
 	Connections *SecurityConnectionsView `json:"connections,omitempty"`
+	// Notes are the last full report's remarks of ok checks ("systemd is
+	// not installed"), kept while the agent reports them unchanged.
+	Notes map[string]string `json:"notes,omitempty"`
 }
 
 // SecurityProcessesView is the processes check's counts and big programs.
@@ -305,7 +312,8 @@ func rawOrEmpty(b []byte) json.RawMessage {
 // cannot, because it is a count against the learned normal, not a key.
 func acceptableEvent(typ string, evidence []byte) bool {
 	switch typ {
-	case "new_listener", "new_auth_source", "config_drift", "password_change", "new_outbound":
+	case "new_listener", "new_auth_source", "config_drift", "password_change", "new_outbound",
+		"ssh_key_change", "unit_change", "new_kernel_module", "kernel_taint", "setuid_change":
 		return true
 	case "suspicious_process":
 		var e struct {
@@ -353,7 +361,7 @@ func (s *SecurityStore) AcceptEvent(ctx context.Context, hostID, eventID, userID
 				return err
 			}
 		}
-		kind, key, err := baselineEntry(ev)
+		entries, err := baselineEntries(ev)
 		if err != nil {
 			return err
 		}
@@ -361,11 +369,14 @@ func (s *SecurityStore) AcceptEvent(ctx context.Context, hostID, eventID, userID
 		if userID == "" {
 			uid = nil
 		}
-		if err := q.SetHostSecurityBaselineKeySource(ctx, db.SetHostSecurityBaselineKeySourceParams{
-			HostID: hostID, Kind: kind, Key: key, Source: "accepted", AcceptedByUserID: uid,
-		}); err != nil {
-			return err
+		for _, e := range entries {
+			if err := q.SetHostSecurityBaselineKeySource(ctx, db.SetHostSecurityBaselineKeySourceParams{
+				HostID: hostID, Kind: e[0], Key: e[1], Source: "accepted", AcceptedByUserID: uid,
+			}); err != nil {
+				return err
+			}
 		}
+		kind, key := entries[0][0], entries[0][1]
 		res = &SecurityAcceptResult{Kind: kind, Key: key}
 		closeKeys := []string{ev.ConditionKey}
 		if kind == "config" {
@@ -385,8 +396,36 @@ func (s *SecurityStore) AcceptEvent(ctx context.Context, hostID, eventID, userID
 	return res, err
 }
 
-// baselineEntry derives the baseline kind and key from a stored event, in the
-// same form ingest uses, so the next report finds it known.
+// baselineEntries derives the baseline (kind, key) pairs from a stored
+// event, in the same form ingest uses, so the next report finds them known.
+// An SSH event can carry several keys; every other event has one.
+func baselineEntries(ev db.HostSecurityEvent) ([][2]string, error) {
+	if ev.Type == "ssh_key_change" {
+		var e struct {
+			User   string   `json:"user"`
+			Scope  string   `json:"scope"`
+			Accept []string `json:"accept"`
+		}
+		if err := json.Unmarshal(ev.Evidence, &e); err != nil || len(e.Accept) == 0 || len(e.Accept) > maxSecuritySSHKeysPerFile+1 {
+			return nil, ErrSecurityNotAcceptable
+		}
+		out := make([][2]string, 0, len(e.Accept))
+		for _, k := range e.Accept {
+			if !validSSHBaselineKey(k, e.User, e.Scope) {
+				return nil, ErrSecurityNotAcceptable
+			}
+			out = append(out, [2]string{"ssh_key", k})
+		}
+		return out, nil
+	}
+	kind, key, err := baselineEntry(ev)
+	if err != nil {
+		return nil, err
+	}
+	return [][2]string{{kind, key}}, nil
+}
+
+// baselineEntry derives the one baseline kind and key of a stored event.
 func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 	var e struct {
 		Proto   string `json:"proto"`
@@ -399,6 +438,12 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 		Comm    string `json:"comm"`
 		Proc    string `json:"proc"`
 		Addr    string `json:"addr"`
+		Module  string `json:"module"`
+		Taint   string `json:"taint"`
+		Bits    string `json:"bits"`
+		Boot    string `json:"boot"`
+		Caps    string `json:"caps"`
+		Link    string `json:"link"`
 	}
 	if err := json.Unmarshal(ev.Evidence, &e); err != nil {
 		return "", "", ErrSecurityNotAcceptable
@@ -436,6 +481,26 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 			return "", "", ErrSecurityNotAcceptable
 		}
 		return "outbound", outboundKey(e.Comm, e.Port), nil
+	case "unit_change":
+		if checkPath("path", e.Path) != nil || checkSHA("sha256", e.SHA256) != nil {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "unit", boundProcessKey(e.Path + "@" + e.SHA256), nil
+	case "setuid_change":
+		if checkPath("path", e.Path) != nil || checkSHA("sha256", e.SHA256) != nil || len(e.Caps) > 512 || !capsPattern.MatchString(e.Caps) {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "setuid", setuidKey(e.Path, e.SHA256, e.Caps), nil
+	case "new_kernel_module":
+		if !moduleNamePattern.MatchString(e.Module) || !moduleTaintPattern.MatchString(e.Taint) {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "module", moduleKey(e.Module, e.Taint), nil
+	case "kernel_taint":
+		if (e.Boot != "" && !h16Pattern.MatchString(e.Boot)) || !taintBitsPattern.MatchString(e.Bits) {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "module", "taint:" + e.Boot + ":" + e.Bits, nil
 	}
 	return "", "", ErrSecurityNotAcceptable
 }

@@ -74,7 +74,7 @@ func finishListeners(ls []Listener) []Listener {
 // finishHighFD sorts processes by open files, most first, and caps the list.
 func finishHighFD(hs []HighFD) []HighFD {
 	slices.SortFunc(hs, func(a, b HighFD) int {
-		return cmp.Or(cmp.Compare(b.FDs, a.FDs), cmp.Compare(a.Name, b.Name))
+		return cmp.Or(cmp.Compare(b.FDs, a.FDs), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Exe, b.Exe))
 	})
 	if len(hs) > maxHighFD {
 		hs = hs[:maxHighFD]

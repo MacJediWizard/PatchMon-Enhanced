@@ -5,6 +5,7 @@ package security
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -267,7 +268,11 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 		if err != nil || len(fds) < highFDFloor {
 			continue
 		}
-		ps.HighFD = append(ps.HighFD, HighFD{Name: h.comm(pid), FDs: len(fds)})
+		hf := HighFD{Name: h.comm(pid), FDs: len(fds)}
+		if exe, err := os.Readlink(h.path("/proc/" + pid + "/exe")); err == nil && exe != "" {
+			hf.Exe = cleanString(aliasHome(exe, env.Salt))
+		}
+		ps.HighFD = append(ps.HighFD, hf)
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
 	ps.HighMem = finishHighMem(ps.HighMem)
@@ -337,6 +342,58 @@ func (d systemPkgDB) Owner(ctx context.Context, path string) string {
 		return parseRpmOwner(out)
 	}
 	return ""
+}
+
+// Owners implements batchOwner: one dpkg-query or rpm run for many paths.
+// Both exit non-zero when some path has no owner, which is not an error.
+func (d systemPkgDB) Owners(ctx context.Context, paths []string) (map[string]string, error) {
+	if _, err := exec.LookPath("dpkg-query"); err == nil {
+		out, err := exec.CommandContext(ctx, "dpkg-query", append([]string{"-S"}, paths...)...).Output()
+		if err := ownerRunErr(ctx, err, false); err != nil {
+			return nil, err
+		}
+		return parseDpkgOwners(string(out), paths), nil
+	}
+	if _, err := exec.LookPath("rpm"); err == nil {
+		out, err := exec.CommandContext(ctx, "rpm", append([]string{"-qf", "--qf", "%{NAME}\n"}, paths...)...).Output()
+		if err := ownerRunErr(ctx, err, true); err != nil {
+			return nil, err
+		}
+		if m, ok := parseRpmOwners(string(out), paths); ok {
+			return m, nil
+		}
+		// A file with two owners, or one that is gone, breaks the one line
+		// per path order: ask one at a time.
+		m := make(map[string]string, len(paths))
+		for _, p := range paths {
+			pkg := d.Owner(ctx, p)
+			if ctx.Err() != nil {
+				return m, nil
+			}
+			m[p] = pkg
+		}
+		return m, nil
+	}
+	m := make(map[string]string, len(paths))
+	for _, p := range paths {
+		m[p] = "" // no package manager: nothing is owned
+	}
+	return m, nil
+}
+
+// ownerRunErr is the error of an owner lookup run: none for a clean exit or
+// a "some paths are not owned" exit, the context error after a timeout.
+// dpkg-query exits 1 for that; rpm exits with the number of such paths
+// (anyExit).
+func ownerRunErr(ctx context.Context, err error, anyExit bool) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var ee *exec.ExitError
+	if err == nil || (errors.As(err, &ee) && (ee.ExitCode() == 1 || (anyExit && ee.ExitCode() > 1))) {
+		return nil
+	}
+	return err
 }
 
 func (d systemPkgDB) ChangedAt(ctx context.Context, pkg string) *time.Time {

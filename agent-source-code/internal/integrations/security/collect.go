@@ -29,15 +29,19 @@ const SchemaVersion = 1
 
 // Check names, matching the server.
 const (
-	Auth        = "auth"
-	Privesc     = "privesc"
-	FileAccess  = "file_access"
-	TmpExec     = "tmp_exec"
-	Listeners   = "listeners"
-	Configs     = "configs"
-	Processes   = "processes"
-	ProcessTree = "process_tree"
-	Connections = "connections"
+	Auth          = "auth"
+	Privesc       = "privesc"
+	FileAccess    = "file_access"
+	TmpExec       = "tmp_exec"
+	Listeners     = "listeners"
+	Configs       = "configs"
+	Processes     = "processes"
+	ProcessTree   = "process_tree"
+	Connections   = "connections"
+	SSHKeys       = "ssh_keys"
+	SystemdUnits  = "systemd_units"
+	KernelModules = "kernel_modules"
+	Setuid        = "setuid"
 )
 
 // Check statuses, matching the server.
@@ -238,7 +242,7 @@ func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[st
 	return out
 }
 
-var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes, ProcessTree, Connections}
+var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes, ProcessTree, Connections, SSHKeys, SystemdUnits, KernelModules, Setuid}
 
 func (r *Runner) send(ctx context.Context, cfg *models.SecurityConfig, results map[string]collected, full bool) (*models.SecurityReportResponse, error) {
 	rep := r.buildReport(cfg, results, full)
@@ -333,6 +337,10 @@ type ProcessStats struct {
 type HighFD struct {
 	Name string `json:"name"`
 	FDs  int    `json:"fds"`
+	// Exe is the executable (Linux), home folders aliased, keeping the
+	// kernel's " (deleted)" suffix. The server learns open-file counts per
+	// executable, because the name is settable by the process itself.
+	Exe string `json:"exe,omitempty"`
 }
 
 // HighMem is a process with a large resident set. Exe has home-directory
@@ -421,6 +429,103 @@ type TmpExecHit struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
 	User   string `json:"user"`
+}
+
+// SSHKeysData is the ssh_keys check payload: every file sshd reads login
+// keys from, as key fingerprints and salted hashes. Key text, comments,
+// options and principals are never sent.
+type SSHKeysData struct {
+	Files       []SSHKeyFile `json:"files"`
+	KeysCommand bool         `json:"keys_command,omitempty"` // sshd also uses AuthorizedKeysCommand
+	Truncated   bool         `json:"truncated,omitempty"`
+}
+
+// SSHKeyFile is one authorized keys, principals or trusted CA file. Path has
+// the home folder aliased and always starts with "/".
+type SSHKeyFile struct {
+	Path       string   `json:"path"`
+	User       string   `json:"user,omitempty"`        // HashUser pseudonym; "" only for scope "ca"
+	Scope      string   `json:"scope,omitempty"`       // "" authorized keys, "principals" or "ca"
+	Keys       []SSHKey `json:"keys,omitempty"`        // sorted by fp, opts
+	Bad        []string `json:"bad,omitempty"`         // salted hash per line that did not parse
+	Principals []string `json:"principals,omitempty"`  // salted hash per principal line
+	LinkTarget string   `json:"link_target,omitempty"` // the file is a symlink out of its folder; never opened
+	LinkID     string   `json:"link_id,omitempty"`     // salted hash of the target's path and lstat
+	Big        bool     `json:"big,omitempty"`         // too large to read
+	Unreadable bool     `json:"unreadable,omitempty"`  // there, but could not be read: its last keys stand
+	Truncated  bool     `json:"truncated,omitempty"`
+}
+
+// SSHKey is one login key: its fingerprint, type and a salted hash of its
+// options ("" when it has none).
+type SSHKey struct {
+	FP   string `json:"fp"`
+	Type string `json:"type"`
+	Opts string `json:"opts,omitempty"`
+}
+
+// UnitsData is the systemd_units check payload: every unit file, drop-in,
+// enablement link and generator systemd reads, hashed. Absent says why the
+// list is empty on a host without systemd.
+type UnitsData struct {
+	Units     []Unit `json:"units"`
+	Absent    string `json:"absent,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// SetuidFile is one setuid or setgid program, or one with file
+// capabilities. Config.Mode keeps the 04000/02000 bits.
+type SetuidFile struct {
+	Config
+	PkgUnknown bool   `json:"pkg_unknown,omitempty"`
+	Priv       bool   `json:"priv,omitempty"` // setuid to uid < 1000, setgid to gid < 1000, or has file caps
+	Caps       string `json:"caps,omitempty"` // decoded security.capability, e.g. "cap_net_raw+ep"
+}
+
+// SetuidData is the setuid check result.
+type SetuidData struct {
+	Files     []SetuidFile      `json:"files"`
+	Fixed     []SetuidFixedRoot `json:"fixed,omitempty"` // folders checked in full this report
+	Swept     bool              `json:"swept,omitempty"` // the mount sweep finished a full cycle since agent start
+	Truncated bool              `json:"truncated,omitempty"`
+}
+
+// SetuidFixedRoot is a folder walked every report down to Depth levels
+// (1 = files directly inside). A file below it within that depth that is
+// missing from Files is gone.
+type SetuidFixedRoot struct {
+	Path  string `json:"path"`
+	Depth int    `json:"depth"`
+}
+
+// Module is one loaded kernel module. Load addresses are never read or sent:
+// they would leak the kernel's address layout.
+type Module struct {
+	Name  string `json:"name"`
+	Taint string `json:"taint,omitempty"` // letters from /proc/modules, e.g. "OE"; "" = in-tree, signed
+}
+
+// ModulesData is the kernel_modules check result.
+type ModulesData struct {
+	Modules   []Module `json:"modules"`           // sorted by name, unique
+	Tainted   *uint64  `json:"tainted,omitempty"` // /proc/sys/kernel/tainted (Linux)
+	Boot      string   `json:"boot,omitempty"`    // first 16 hex of sha256(boot_id)
+	Absent    string   `json:"absent,omitempty"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+// Unit is one unit file or link. For a symlink SHA256 is the hash of
+// "link:" plus the raw target, which is never followed.
+type Unit struct {
+	Path         string     `json:"path"`
+	SHA256       string     `json:"sha256"`
+	Mode         string     `json:"mode,omitempty"`  // regular files only
+	Owner        string     `json:"owner,omitempty"` // name below uid 1000, else HashUser
+	Link         string     `json:"link,omitempty"`  // home folders aliased
+	Pkg          string     `json:"pkg,omitempty"`   // package, or "snap:<name>"
+	PkgChangedAt *time.Time `json:"pkg_changed_at,omitempty"`
+	PkgUnknown   bool       `json:"pkg_unknown,omitempty"` // the owner lookup failed or ran out of time
+	Scope        string     `json:"scope,omitempty"`       // "" system, "user" for a user's own units
 }
 
 // unsupported is the result for a check this agent does not implement here.

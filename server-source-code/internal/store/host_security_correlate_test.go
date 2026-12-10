@@ -316,3 +316,62 @@ func TestFleetSummaryIncidents(t *testing.T) {
 	}
 	t.Fatalf("incident for %s missing from %+v", ip, sum.Incidents)
 }
+
+func TestIncidentIndicatorSSHKeySingle(t *testing.T) {
+	kind, ind, ok := incidentIndicator("ssh_key_change", []byte(`{"user":"user_0000000a","keys":[{"fp":"SHA256:abc","type":"ssh-ed25519"}]}`))
+	if !ok || kind != IncidentSSHKey || ind != "SHA256:abc" {
+		t.Fatalf("%s %s %v", kind, ind, ok)
+	}
+}
+
+func TestIncidentIndicatorSSHKeyMulti(t *testing.T) {
+	_, a, ok1 := incidentIndicator("ssh_key_change", []byte(`{"keys":[{"fp":"SHA256:b"},{"fp":"SHA256:a"}]}`))
+	_, b, ok2 := incidentIndicator("ssh_key_change", []byte(`{"keys":[{"fp":"SHA256:a"},{"fp":"SHA256:b"}]}`))
+	if !ok1 || !ok2 || a != b || a != h16("SHA256:a\nSHA256:b") {
+		t.Fatalf("several keys must give one order-free indicator: %q %q", a, b)
+	}
+}
+
+func TestIncidentIndicatorSSHKeyNoFPSkipped(t *testing.T) {
+	if _, _, ok := incidentIndicator("ssh_key_change", []byte(`{"keys":[],"bad":1,"principals":2}`)); ok {
+		t.Fatal("an event with no key must not correlate")
+	}
+}
+
+func TestIncidentIndicatorSetuid(t *testing.T) {
+	kind, ind, ok := incidentIndicator("setuid_change", []byte(`{"path":"/tmp/.x","sha256":"abc"}`))
+	if !ok || kind != IncidentSetuid || ind != "/tmp/.x@abc" {
+		t.Fatalf("%s %s %v", kind, ind, ok)
+	}
+	if _, _, ok := incidentIndicator("setuid_change", []byte(`{"path":"/tmp/.x"}`)); ok {
+		t.Fatal("no hash, no indicator")
+	}
+}
+
+func TestIncidentIndicatorUnitIsConfigChange(t *testing.T) {
+	kind, ind, ok := incidentIndicator("unit_change", []byte(`{"path":"/etc/systemd/system/x.service","sha256":"abc"}`))
+	if !ok || kind != IncidentConfigChange || ind != "/etc/systemd/system/x.service@abc" {
+		t.Fatalf("%s %s %v", kind, ind, ok)
+	}
+}
+
+func TestCorrelateSameSSHKeyOnThreeHosts(t *testing.T) {
+	ctx, d, _, a := newIngestHost(t)
+	_, _, _, b := newIngestHost(t)
+	_, _, _, c := newIngestHost(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	fp := "SHA256:" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	// Users are hashed per host, so they differ; the fingerprint is shared.
+	for i, h := range []string{a, b, c} {
+		addEvent(t, d, h, "ssh_key_change", fmt.Sprintf(`{"path":"/root/.ssh/authorized_keys","user":"user_%08x","keys":[{"fp":%q,"type":"ssh-ed25519"}]}`, i, fp), now)
+	}
+	if _, err := CorrelateSecurityIncidents(ctx, d.Queries, now); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{a, b, c}
+	slices.Sort(want)
+	inc := incidentFor(t, d, IncidentSSHKey, fp)
+	if len(inc) != 1 || !slices.Equal(inc[0].hosts, want) || inc[0].events != 3 {
+		t.Fatalf("ssh key incident: %+v", inc)
+	}
+}

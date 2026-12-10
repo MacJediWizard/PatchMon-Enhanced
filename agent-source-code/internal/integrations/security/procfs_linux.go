@@ -197,6 +197,47 @@ func parseDpkgOwner(out string) string {
 	return name
 }
 
+// parseDpkgOwners reads `dpkg-query -S p1 p2 ...` output. Every asked path
+// is answered: "" for one with no line (dpkg printed "no path found" for it
+// on stderr). Diversion lines are skipped.
+func parseDpkgOwners(out string, paths []string) map[string]string {
+	m := make(map[string]string, len(paths))
+	for _, p := range paths {
+		m[p] = ""
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, "diversion by") {
+			continue
+		}
+		pkgs, p, ok := strings.Cut(strings.TrimSpace(line), ": ")
+		if !ok {
+			continue
+		}
+		if cur, asked := m[p]; !asked || cur != "" {
+			continue
+		}
+		first, _, _ := strings.Cut(pkgs, ",")
+		name, _, _ := strings.Cut(strings.TrimSpace(first), ":")
+		m[p] = name
+	}
+	return m
+}
+
+// parseRpmOwners reads `rpm -qf --qf '%{NAME}\n' p1 p2 ...` output, one line
+// per path in order. ok is false when the line count does not match (a
+// file with two owners, or an error line), so the caller asks per path.
+func parseRpmOwners(out string, paths []string) (map[string]string, bool) {
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if out == "" || len(lines) != len(paths) {
+		return nil, false
+	}
+	m := make(map[string]string, len(paths))
+	for i, p := range paths {
+		m[p] = parseRpmOwner(lines[i])
+	}
+	return m, true
+}
+
 // parseRpmOwner reads `rpm -qf --qf '%{NAME}\n' <path>` output.
 func parseRpmOwner(out string) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")

@@ -16,6 +16,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/notifications"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtest"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/store"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
@@ -728,6 +729,11 @@ func TestGapChecksRegistered(t *testing.T) {
 		"config_world_writable": "warning",
 		"attacker_contact":      "critical",
 		"new_outbound":          "warning",
+		"ssh_key_change":        "warning",
+		"unit_change":           "warning",
+		"new_kernel_module":     "warning",
+		"kernel_taint":          "warning",
+		"setuid_change":         "critical",
 	}
 	types := SecurityAlertTypes()
 	for ev, sev := range want {
@@ -800,5 +806,92 @@ func TestSecurityMonitor_GapAlerts(t *testing.T) {
 	}
 	if len(got) != 2 || resolved["security_config_world_writable_resolved"] != ww || resolved["security_attacker_contact_resolved"] != atk {
 		t.Fatalf("resolve run: %v", eventTypes(got))
+	}
+}
+
+// checkText runs the text function of the check for eventType.
+func checkText(t *testing.T, eventType, evidence string) (string, string) {
+	t.Helper()
+	data := securityData{events: []db.ListOpenHostSecurityEventsForAlertsRow{{
+		ID: "e1", HostID: "h1", Type: eventType, Severity: "warning", ConditionKey: "k1",
+		Evidence: []byte(evidence), Count: 1, FriendlyName: "web1",
+	}}}
+	for _, chk := range securityChecks {
+		if chk.eventType != eventType {
+			continue
+		}
+		got := chk.conditions(data, nil)
+		if len(got) != 1 {
+			t.Fatalf("%s: %d conditions", eventType, len(got))
+		}
+		return got[0].title, got[0].message
+	}
+	t.Fatalf("%s is not registered", eventType)
+	return "", ""
+}
+
+func TestSecurityPersistenceAlertTexts(t *testing.T) {
+	cases := []struct {
+		name, typ, evidence, title, msg string
+	}{
+		{"ssh one key", "ssh_key_change",
+			`{"path":"/root/.ssh/authorized_keys","user":"user_0000000a","keys":[{"type":"ssh-ed25519","fp":"SHA256:abc"}],"accept":["k1"]}`,
+			"New SSH key on web1", "1 new login entry for user_0000000a in /root/.ssh/authorized_keys on web1: ssh-ed25519 SHA256:abc."},
+		{"ssh unreadable", "ssh_key_change",
+			`{"path":"/root/.ssh/authorized_keys","user":"u","accept":["a","b"]}`,
+			"New SSH key on web1", "2 new login entries for u in /root/.ssh/authorized_keys on web1: unreadable lines or principals."},
+		{"ssh ca", "ssh_key_change", `{"scope":"ca","keys":[{"type":"ssh-rsa","fp":"SHA256:ca"}]}`,
+			"New SSH key on web1", "A new trusted SSH certificate authority (ssh-rsa SHA256:ca) was added on web1; any certificate it signs can log in."},
+		{"ssh symlink", "ssh_key_change", `{"path":"/home/a/.ssh/authorized_keys","link_target":"/tmp/k"}`,
+			"New SSH key on web1", "/home/a/.ssh/authorized_keys on web1 is a symlink to /tmp/k; sshd will read whatever it points to."},
+		{"ssh big", "ssh_key_change", `{"path":"/root/.ssh/authorized_keys","big":true}`,
+			"New SSH key on web1", "/root/.ssh/authorized_keys on web1 is too large to check."},
+		{"unit", "unit_change", `{"path":"/etc/systemd/system/x.service","sha256":"abc"}`,
+			"systemd unit changed on web1", "/etc/systemd/system/x.service changed on web1 outside a package update."},
+		{"unit link", "unit_change", `{"path":"/etc/systemd/system/multi-user.target.wants/x.service","link":"/etc/systemd/system/x.service"}`,
+			"systemd unit changed on web1", "/etc/systemd/system/multi-user.target.wants/x.service on web1 now points to /etc/systemd/system/x.service (enabled or masked outside a package update)."},
+		{"module", "new_kernel_module", `{"module":"rk","taint":"OE"}`,
+			"New kernel module on web1", "rk (OE: out-of-tree/unsigned) was loaded on web1; this host has not loaded it before."},
+		{"taint", "kernel_taint", `{"flags":"O"}`,
+			"Kernel taint with no visible module on web1", "The kernel on web1 is tainted (O) but no loaded module accounts for it; a module may be hiding itself."},
+		{"setuid new", "setuid_change", `{"path":"/tmp/.x","new":true,"mode":"4755","caps":"cap_setuid=ep"}`,
+			"Privileged program changed on web1", "/tmp/.x on web1 is a new program that runs with elevated rights (mode 4755, capabilities cap_setuid=ep)."},
+		{"setuid changed", "setuid_change", `{"path":"/usr/bin/passwd","new":false}`,
+			"Privileged program changed on web1", "/usr/bin/passwd on web1 changed outside a package update and runs with elevated rights."},
+	}
+	for _, c := range cases {
+		title, msg := checkText(t, c.typ, c.evidence)
+		if title != c.title || msg != c.msg {
+			t.Errorf("%s: %q / %q", c.name, title, msg)
+		}
+	}
+}
+
+func TestSecurityIncidentKindsSSHKeyAndSetuid(t *testing.T) {
+	title, msg := incidentText(store.IncidentSSHKey, "SHA256:abc", "web1, web2", 2)
+	if title != "The same new SSH key on 2 hosts" || !strings.Contains(msg, "(SHA256:abc) was added on web1, web2") {
+		t.Fatalf("ssh: %q / %q", title, msg)
+	}
+	title, msg = incidentText(store.IncidentSetuid, "/tmp/.x@abc", "web1, web2, web3", 3)
+	if title != "The same privileged program on 3 hosts" || msg != "/tmp/.x changed to the same content (sha256 abc) on web1, web2, web3 and runs with elevated rights." {
+		t.Fatalf("setuid: %q / %q", title, msg)
+	}
+}
+
+func TestPersistenceNoteNeverAlerts(t *testing.T) {
+	if slices.Contains(SecurityAlertTypes(), "security_persistence_note") {
+		t.Fatal("persistence_note must not be an alert type")
+	}
+	data := securityData{now: time.Now(), events: []db.ListOpenHostSecurityEventsForAlertsRow{{
+		ID: "e1", HostID: "h1", Type: "persistence_note", Severity: "info", ConditionKey: "note:h1:kernel_modules:veth",
+		Evidence: []byte(`{"check":"kernel_modules","reason":"module_loaded","module":"veth"}`), Count: 1,
+	}}}
+	for _, chk := range securityChecks {
+		if chk.eventType == "persistence_note" {
+			t.Fatal("persistence_note has a check")
+		}
+		if got := chk.conditions(data, nil); len(got) != 0 {
+			t.Fatalf("%s raised %+v from a note", chk.alertType, got)
+		}
 	}
 }

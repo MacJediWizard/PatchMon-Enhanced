@@ -853,11 +853,12 @@ CREATE TABLE IF NOT EXISTS host_security_baselines (
     PRIMARY KEY (host_id, metric)
 );
 
--- Known-good set members. kind: listener, config, process, ip, user.
+-- Known-good set members. kind: listener, config, process, ip, user,
+-- outbound, ssh_key, unit, module, setuid.
 -- source: learned (auto, only while calibrating), accepted, pinned.
 CREATE TABLE IF NOT EXISTS host_security_baseline_keys (
     host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('listener', 'config', 'process', 'ip', 'user', 'outbound')),
+    kind TEXT NOT NULL CHECK (kind IN ('listener', 'config', 'process', 'ip', 'user', 'outbound', 'ssh_key', 'unit', 'module', 'setuid')),
     key TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'learned' CHECK (source IN ('learned', 'accepted', 'pinned')),
     first_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -911,7 +912,7 @@ CREATE INDEX IF NOT EXISTS idx_host_security_attack_ips_last ON host_security_at
 -- The same indicator seen on two or more hosts within 30 minutes.
 CREATE TABLE IF NOT EXISTS security_incidents (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('source_ip', 'tmp_program', 'config_change', 'listener')),
+    kind TEXT NOT NULL CHECK (kind IN ('source_ip', 'tmp_program', 'config_change', 'listener', 'ssh_key', 'setuid')),
     indicator TEXT NOT NULL,
     host_ids TEXT[] NOT NULL DEFAULT '{}',
     event_ids TEXT[] NOT NULL DEFAULT '{}',

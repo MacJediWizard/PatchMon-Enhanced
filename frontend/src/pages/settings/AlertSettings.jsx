@@ -105,6 +105,11 @@ export const SECURITY_MONITOR_ALERT_TYPES = [
 	"security_config_world_writable",
 	"security_attacker_contact",
 	"security_new_outbound",
+	"security_ssh_key_change",
+	"security_unit_change",
+	"security_new_kernel_module",
+	"security_kernel_taint",
+	"security_setuid_change",
 	"security_report_stale",
 	"security_collector_degraded",
 ];

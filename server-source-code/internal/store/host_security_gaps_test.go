@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/ai/insights"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/database"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtime"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
 )
 
@@ -417,5 +419,215 @@ func TestBaselineEntryNewOutbound(t *testing.T) {
 		if _, _, err := baselineEntry(db.HostSecurityEvent{Type: typ, Evidence: []byte(`{"ip":"203.0.113.1","path":"/etc/hosts","port":1}`)}); !errors.Is(err, ErrSecurityNotAcceptable) {
 			t.Errorf("%s accepted", typ)
 		}
+	}
+}
+
+// --- HIGH_FD: per-program learned normal ------------------------------------
+
+func withFDs(procs ...map[string]any) reportOpt {
+	return with(CollectorProcesses, map[string]any{"total": 120, "zombies": 0, "high_fd": procs}, "")
+}
+
+func fdProc(name, exe string, fds int) map[string]any {
+	p := map[string]any{"name": name, "fds": fds}
+	if exe != "" {
+		p["exe"] = exe
+	}
+	return p
+}
+
+// seedFD gives metric a learned normal around mean.
+func seedFD(t *testing.T, ctx context.Context, d *database.DB, host, metric string, mean float64) {
+	t.Helper()
+	if _, err := d.Exec(ctx, `INSERT INTO host_security_baselines (host_id, metric, n, mean, m2, ewma_mean, ewma_var) VALUES ($1, $2, 60, $3, $4, $3, $5)
+		ON CONFLICT (host_id, metric) DO UPDATE SET n = 60, mean = $3, m2 = $4, ewma_mean = $3, ewma_var = $5`,
+		host, metric, mean, 59*mean*0.01, mean*0.01); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fdMetrics(t *testing.T, ctx context.Context, d *database.DB, host string) map[string]int {
+	t.Helper()
+	rows, err := d.Queries.ListHostSecurityBaselines(ctx, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]int{}
+	for _, r := range rows {
+		if strings.HasPrefix(r.Metric, "fd:") {
+			out[r.Metric] = int(r.N)
+		}
+	}
+	return out
+}
+
+const nginxExe = "/usr/sbin/nginx"
+
+func TestSecurityIngestHighFDLearningScoresNothing(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe, 5000))))
+	if hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("a program with no learned normal must not score")
+	}
+	if fdMetrics(t, ctx, d, host)["fd:"+nginxExe] != 1 {
+		t.Fatalf("the sample must be learned: %v", fdMetrics(t, ctx, d, host))
+	}
+}
+
+func TestSecurityIngestHighFDSteadyIsQuiet(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	seedFD(t, ctx, d, host, "fd:"+nginxExe, 2000)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe, 2050))))
+	if hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("a program at its normal must be quiet")
+	}
+}
+
+func TestSecurityIngestHighFDSpikeScores(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	seedFD(t, ctx, d, host, "fd:"+nginxExe, 2000)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe, 20000))))
+	if !hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatalf("a spike above the normal must score: %v", factorCodes(t, ctx, d, host))
+	}
+}
+
+func TestSecurityIngestHighFDFloorStillApplies(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	seedFD(t, ctx, d, host, "fd:"+nginxExe, 5)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe, security.DefaultFDThreshold-1))))
+	if hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("below the admin threshold must never score")
+	}
+}
+
+func TestSecurityIngestHighFDSameKeyUsesMax(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	seedFD(t, ctx, d, host, "fd:"+nginxExe, 2000)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe, 1900), fdProc("nginx", nginxExe, 20000))))
+	if !hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("the busiest worker must be judged")
+	}
+	if n := fdMetrics(t, ctx, d, host)["fd:"+nginxExe]; n != 61 {
+		t.Fatalf("one sample per program per report, n = %d", n)
+	}
+}
+
+func TestSecurityIngestHighFDKeyedByExe(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	seedFD(t, ctx, d, host, "fd:"+nginxExe, 2000)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", "/opt/x", 3000))))
+	m := fdMetrics(t, ctx, d, host)
+	if m["fd:"+nginxExe] != 60 || m["fd:/opt/x"] != 1 {
+		t.Fatalf("an impostor must not share nginx's normal: %v", m)
+	}
+}
+
+func TestSecurityIngestHighFDDeletedExeUsesFixedRule(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe+" (deleted)", security.DefaultFDThreshold+1))))
+	if !hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("a deleted program above the threshold must score at once")
+	}
+	if m := fdMetrics(t, ctx, d, host); len(m) != 0 {
+		t.Fatalf("a deleted program must not learn a normal: %v", m)
+	}
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("x", "/dev/shm/x", security.DefaultFDThreshold+1))))
+	if !hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("a temp-folder program above the threshold must score at once")
+	}
+}
+
+func TestSecurityIngestHighFDOldAgentKeyedByName(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("PHP-FPM8.2", "", 300))))
+	if m := fdMetrics(t, ctx, d, host); len(m) != 1 || m["fd:php-fpm"] != 1 {
+		t.Fatalf("an old agent is keyed by folded name: %v", m)
+	}
+}
+
+func TestSecurityIngestHighFDBaselineCap(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	if _, err := d.Exec(ctx, `INSERT INTO host_security_baselines (host_id, metric, n)
+		SELECT $1, 'fd:/usr/bin/p' || g, 1 FROM generate_series(1, $2::int) g`, host, maxFDBaselines); err != nil {
+		t.Fatal(err)
+	}
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("new", "/usr/bin/new", 300), fdProc("p1", "/usr/bin/p1", 300))))
+	m := fdMetrics(t, ctx, d, host)
+	if len(m) != maxFDBaselines || m["fd:/usr/bin/p1"] != 2 {
+		t.Fatalf("a full table learns no new programs but keeps known ones: %d, p1=%d", len(m), m["fd:/usr/bin/p1"])
+	}
+}
+
+func TestSecurityIngestHighFDFullTableStillScoresNewProgram(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	if _, err := d.Exec(ctx, `INSERT INTO host_security_baselines (host_id, metric, n)
+		SELECT $1, 'fd:/usr/bin/p' || g, 1 FROM generate_series(1, $2::int) g`, host, maxFDBaselines); err != nil {
+		t.Fatal(err)
+	}
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("new", "/usr/bin/new", security.DefaultFDThreshold-1))))
+	if hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("a count under the fixed threshold must stay quiet")
+	}
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("new", "/usr/bin/new", security.DefaultFDThreshold+1))))
+	if !hasCode(t, ctx, d, host, security.CodeHighFD) {
+		t.Fatal("with no room for a baseline, a count over the fixed threshold must still score")
+	}
+}
+
+func TestSecurityIngestHighFDNotInReportMetrics(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	learnedHost(t, ctx, d, s, host, salt)
+	mustIngest(t, ctx, s, host, report(salt, withFDs(fdProc("nginx", nginxExe, 300))))
+	for k := range lastMetrics(t, ctx, d, host) {
+		if strings.HasPrefix(k, "fd:") {
+			t.Fatalf("per-program counts must stay out of report metrics: %s", k)
+		}
+	}
+}
+
+func TestDeleteStaleHostSecurityFDBaselines(t *testing.T) {
+	ctx, d, _, host := newIngestHost(t)
+	old := time.Now().UTC().AddDate(0, 0, -40)
+	for _, m := range []string{"fd:/old", "seen:setuid"} {
+		if _, err := d.Exec(ctx, `INSERT INTO host_security_baselines (host_id, metric, n, updated_at) VALUES ($1, $2, 1, $3)`, host, m, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.Exec(ctx, `INSERT INTO host_security_baselines (host_id, metric, n) VALUES ($1, 'fd:/fresh', 1)`, host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Queries.DeleteStaleHostSecurityFDBaselines(ctx, pgtime.From(time.Now().UTC().AddDate(0, 0, -30))); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := d.Queries.ListHostSecurityBaselines(ctx, host)
+	got := []string{}
+	for _, r := range rows {
+		got = append(got, r.Metric)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"fd:/fresh", "seen:setuid"}) {
+		t.Fatalf("after prune %v", got)
 	}
 }

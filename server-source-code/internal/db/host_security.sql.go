@@ -147,6 +147,20 @@ func (q *Queries) DeleteOldResolvedSecurityIncidents(ctx context.Context, resolv
 	return result.RowsAffected(), nil
 }
 
+const deleteStaleHostSecurityFDBaselines = `-- name: DeleteStaleHostSecurityFDBaselines :execrows
+DELETE FROM host_security_baselines WHERE metric LIKE 'fd:%' AND updated_at < $1
+`
+
+// Per-program open-file baselines of programs no report has shown lately,
+// so retired or attacker-chosen names free their slot.
+func (q *Queries) DeleteStaleHostSecurityFDBaselines(ctx context.Context, updatedAt pgtype.Timestamp) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteStaleHostSecurityFDBaselines, updatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteStaleLearnedHostSecurityBaselineKeys = `-- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
 DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1
 `
@@ -1326,6 +1340,28 @@ type RefreshHostSecurityBaselineKeyParams struct {
 
 func (q *Queries) RefreshHostSecurityBaselineKey(ctx context.Context, arg RefreshHostSecurityBaselineKeyParams) (int64, error) {
 	result, err := q.db.Exec(ctx, refreshHostSecurityBaselineKey, arg.HostID, arg.Kind, arg.Key)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const refreshHostSecurityBaselineKeysByKind = `-- name: RefreshHostSecurityBaselineKeysByKind :execrows
+UPDATE host_security_baseline_keys SET last_seen = CURRENT_TIMESTAMP
+WHERE host_id = $1 AND kind = $2 AND last_seen < $3
+`
+
+type RefreshHostSecurityBaselineKeysByKindParams struct {
+	HostID   string           `json:"host_id"`
+	Kind     string           `json:"kind"`
+	LastSeen pgtype.Timestamp `json:"last_seen"`
+}
+
+// Keeps a check's learned keys alive while it reports "unchanged" (hash
+// only): the accepted hash means every key is still there. Only rows not
+// refreshed since $3 are written.
+func (q *Queries) RefreshHostSecurityBaselineKeysByKind(ctx context.Context, arg RefreshHostSecurityBaselineKeysByKindParams) (int64, error) {
+	result, err := q.db.Exec(ctx, refreshHostSecurityBaselineKeysByKind, arg.HostID, arg.Kind, arg.LastSeen)
 	if err != nil {
 		return 0, err
 	}

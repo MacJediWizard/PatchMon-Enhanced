@@ -847,6 +847,9 @@ const (
 	securityEventRetention      = 30 * 24 * time.Hour
 	securityHourlyRetention     = 400 * 24 * time.Hour
 	securityLearnedKeyRetention = 90 * 24 * time.Hour
+	// Per-program open-file baselines ("fd:<exe>") not updated for 30 days
+	// free their slot for programs the host runs now.
+	securityFDBaselineRetention = 30 * 24 * time.Hour
 	// Addresses that failed logins (raw IPs) and closed incidents.
 	securityAttackIPRetention = 30 * 24 * time.Hour
 	securityIncidentRetention = 30 * 24 * time.Hour
@@ -880,6 +883,9 @@ func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (in
 		},
 		func() (int64, error) {
 			return d.Queries.DeleteStaleLearnedHostSecurityBaselineKeys(ctx, pgtime.From(now.Add(-securityLearnedKeyRetention)))
+		},
+		func() (int64, error) {
+			return d.Queries.DeleteStaleHostSecurityFDBaselines(ctx, pgtime.From(now.Add(-securityFDBaselineRetention)))
 		},
 		func() (int64, error) {
 			return d.Queries.DeleteOldHostSecurityAttackIPs(ctx, pgtime.From(now.Add(-securityAttackIPRetention)))

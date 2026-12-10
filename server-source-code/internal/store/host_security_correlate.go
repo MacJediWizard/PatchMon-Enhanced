@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/PatchMon/PatchMon/server-source-code/internal/db"
@@ -39,10 +40,13 @@ const (
 	IncidentTmpProgram   = "tmp_program"   // the same program (by sha256) run from a temp folder, or a known miner
 	IncidentConfigChange = "config_change" // a config file changed to the same content
 	IncidentListener     = "listener"      // the same new listening port and program
+	IncidentSSHKey       = "ssh_key"       // the same new SSH login key (by fingerprint)
+	IncidentSetuid       = "setuid"        // the same privileged program (path and sha256)
 )
 
 // incidentEventTypes are the event types that can be shared across hosts.
-var incidentEventTypes = []string{"brute_force", "tmp_exec", "config_drift", "new_listener", "suspicious_process"}
+var incidentEventTypes = []string{"brute_force", "tmp_exec", "config_drift", "new_listener", "suspicious_process",
+	"ssh_key_change", "unit_change", "setuid_change"}
 
 // incidentIndicator returns what an event could share with the same event on
 // another host. ok is false when the event says too little to tell two hosts
@@ -68,6 +72,34 @@ func incidentIndicator(eventType string, evidence []byte) (kind, indicator strin
 	case "config_drift":
 		if p, sha := str("path"), str("sha256"); p != "" && sha != "" {
 			kind, indicator = IncidentConfigChange, p+"@"+sha
+		}
+	case "unit_change":
+		if p, sha := str("path"), str("sha256"); p != "" && sha != "" {
+			kind, indicator = IncidentConfigChange, p+"@"+sha
+		}
+	case "setuid_change":
+		if p, sha := str("path"), str("sha256"); p != "" && sha != "" {
+			kind, indicator = IncidentSetuid, p+"@"+sha
+		}
+	case "ssh_key_change":
+		// Users are salted per host, so the fingerprints are what hosts share.
+		// Entries with no key (unreadable lines, principals) do not correlate.
+		keys, _ := ev["keys"].([]any)
+		var fps []string
+		for _, k := range keys {
+			if m, ok := k.(map[string]any); ok {
+				if fp, _ := m["fp"].(string); fp != "" {
+					fps = append(fps, fp)
+				}
+			}
+		}
+		switch len(fps) {
+		case 0:
+		case 1:
+			kind, indicator = IncidentSSHKey, fps[0]
+		default:
+			slices.Sort(fps)
+			kind, indicator = IncidentSSHKey, h16(strings.Join(fps, "\n"))
 		}
 	case "new_listener":
 		port, _ := ev["port"].(float64)

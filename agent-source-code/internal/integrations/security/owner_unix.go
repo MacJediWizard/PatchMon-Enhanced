@@ -27,7 +27,13 @@ func fileOwner(fi os.FileInfo) string {
 			return u.Username
 		}
 		return id
-	}) + ":" + lookupName(groupNames, st.Gid, func(id string) string {
+	}) + ":" + groupName(st.Gid)
+}
+
+// groupName returns the group name for a GID, or the number when it has
+// none, cached for the agent's lifetime.
+func groupName(id uint32) string {
+	return lookupName(groupNames, id, func(id string) string {
 		if g, err := user.LookupGroupId(id); err == nil {
 			return g.Name
 		}
