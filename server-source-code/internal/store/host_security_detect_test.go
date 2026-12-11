@@ -636,6 +636,8 @@ func TestSecurityIngestConfigFirstSightLearned(t *testing.T) {
 	upgrade := []map[string]any{
 		cfgEntry("/etc/fstab", sha('a'), nil),
 		cfgEntry("/etc/pam.d/common-session", sha('a'), nil),
+		cfgEntry("/etc/pam.d/su", sha('a'), nil),    // core only on FreeBSD
+		cfgEntry("/etc/pam.d/login", sha('a'), nil), // core only on FreeBSD
 		cfgEntry("/etc/nginx/nginx.conf", sha('a'), nil),
 		cfgEntry("/opt/app/conf/app.yml", sha('a'), nil),
 	}
@@ -667,6 +669,26 @@ func TestSecurityIngestConfigFirstSightLearned(t *testing.T) {
 	}
 }
 
+// The FreeBSD agent always watched pam.d/su, so a first report of it there
+// is a new file, not an upgrade.
+func TestSecurityIngestConfigFirstSightFreeBSD(t *testing.T) {
+	ctx, d, s, host, salt := diffHost(t)
+	if _, err := d.Exec(ctx, `UPDATE hosts SET os_type = 'FreeBSD' WHERE id = $1`, host); err != nil {
+		t.Fatal(err)
+	}
+	mustIngest(t, ctx, s, host, report(salt, withCfgs(
+		cfgEntry("/etc/pam.d/su", sha('a'), nil),
+		cfgEntry("/etc/pam.d/other", sha('a'), nil),
+	)))
+	var paths []string
+	for _, e := range openOfType(t, ctx, d, host, "config_drift") {
+		paths = append(paths, evidenceOf(t, e)["path"].(string))
+	}
+	if want := []string{"/etc/pam.d/su"}; !slices.Equal(paths, want) {
+		t.Fatalf("drift %v, want %v", paths, want)
+	}
+}
+
 func TestFirstSightLearn(t *testing.T) {
 	seen := map[string]time.Time{"/etc/passwd": {}, "/etc/pam.d/sshd": {}, "/etc/nginx/conf.d/a.conf": {}}
 	for p, want := range map[string]bool{
@@ -679,11 +701,29 @@ func TestFirstSightLearn(t *testing.T) {
 		"/opt/app/x.yml":                        true,
 		"D:/Windows/System32/drivers/etc/hosts": false, // the Windows agent's only file
 	} {
-		if got := firstSightLearn(p, seen, map[string]bool{}); got != want {
+		if got := firstSightLearn(p, "Ubuntu", seen, map[string]bool{}); got != want {
 			t.Errorf("%s: %v, want %v", p, got, want)
 		}
 	}
-	if firstSightLearn("/etc/fstab", map[string]time.Time{}, map[string]bool{"/etc/fstab": true}) {
+	if firstSightLearn("/etc/fstab", "Ubuntu", map[string]time.Time{}, map[string]bool{"/etc/fstab": true}) {
 		t.Error("a path with stored attributes was seen")
+	}
+	// The Linux agent never watched pam.d/su or pam.d/login, so after an
+	// upgrade they are old files; the FreeBSD agent did, so there they are new.
+	for _, tc := range []struct {
+		os, path string
+		want     bool
+	}{
+		{"Ubuntu", "/etc/pam.d/su", true},
+		{"Debian", "/etc/pam.d/login", true},
+		{"FreeBSD", "/etc/pam.d/su", false},
+		{"pfSense", "/etc/pam.d/login", false},
+		{"FreeBSD", "/etc/shadow", true},
+		{"Ubuntu", "/etc/master.passwd", true},
+		{"Ubuntu", "/etc/shadow", false},
+	} {
+		if got := firstSightLearn(tc.path, tc.os, map[string]time.Time{"/etc/pam.d/sshd": {}}, map[string]bool{}); got != tc.want {
+			t.Errorf("%s on %s: %v, want %v", tc.path, tc.os, got, tc.want)
+		}
 	}
 }

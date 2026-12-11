@@ -528,6 +528,11 @@ func TestCheckPath(t *testing.T) {
 
 func TestSecurityIngestFreeBSDAndWindowsConfigs(t *testing.T) {
 	ctx, d, s, host := newIngestHost(t)
+	// master.passwd is core only for the FreeBSD agent; the Windows hosts
+	// file is core whatever the host says it runs.
+	if _, err := d.Exec(ctx, `UPDATE hosts SET os_type = 'FreeBSD' WHERE id = $1`, host); err != nil {
+		t.Fatal(err)
+	}
 	salt := saltID(t, ctx, d, host)
 	if _, err := s.Ingest(ctx, host, report(salt)); err != nil {
 		t.Fatal(err)

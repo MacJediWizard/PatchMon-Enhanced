@@ -1694,7 +1694,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					refresh = append(refresh, [2]string{"config", key})
 					continue
 				}
-				if autoLearn || firstSightLearn(cf.Path, lastSeenByPath["config"], prevConfigAttrs) {
+				if autoLearn || firstSightLearn(cf.Path, settings.OsType, lastSeenByPath["config"], prevConfigAttrs) {
 					touch = append(touch, [2]string{"config", key})
 					continue
 				}

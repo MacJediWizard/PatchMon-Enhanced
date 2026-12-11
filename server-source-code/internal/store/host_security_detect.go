@@ -690,27 +690,49 @@ func unitPermChanges(ctx context.Context, q *db.Queries, hostID string, data jso
 	return events, syncFileAttrs(ctx, q, hostID, "unit", attrs, d.Truncated)
 }
 
-// coreConfigGlobs are the files agents watched before the watch list grew
-// (and that FreeBSD agents watched). A path here that the host never
-// reported before is a new file, such as a dropped sudoers.d or cron.d
-// entry, so it is always drift.
-var coreConfigGlobs = []string{
-	"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/master.passwd",
-	"/etc/sudoers", "/etc/sudoers.d/*", "/usr/local/etc/sudoers", "/usr/local/etc/sudoers.d/*", "/usr/local/etc/doas.conf",
-	"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
-	"/etc/hosts", "/etc/resolv.conf", "/etc/ld.so.preload",
-	"/etc/crontab", "/etc/cron.d/*", "/usr/local/etc/cron.d/*", "/var/spool/cron/crontabs/*", "/var/spool/cron/*", "/var/cron/tabs/*",
-	"/etc/pam.d/sshd", "/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/pam.d/system-auth",
-	"/etc/pam.d/su", "/etc/pam.d/system", "/etc/pam.d/login",
-	"/etc/login.conf", "/etc/rc.conf",
+// coreConfigGlobs are the files each OS's agent watched before the watch
+// list grew. A path here that the host never reported before is a new
+// file, such as a dropped sudoers.d or cron.d entry, so it is always drift.
+// The lists are per OS: /etc/pam.d/su was core on FreeBSD, but a Linux
+// agent first reports it only after the upgrade, as an old file.
+var (
+	linuxCoreConfigGlobs = []string{
+		"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
+		"/etc/sudoers", "/etc/sudoers.d/*",
+		"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
+		"/etc/hosts", "/etc/resolv.conf", "/etc/ld.so.preload",
+		"/etc/crontab", "/etc/cron.d/*", "/var/spool/cron/crontabs/*", "/var/spool/cron/*",
+		"/etc/pam.d/sshd", "/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/pam.d/system-auth",
+	}
+	freebsdCoreConfigGlobs = []string{
+		"/etc/master.passwd", "/etc/passwd", "/etc/group",
+		"/usr/local/etc/sudoers", "/usr/local/etc/sudoers.d/*", "/usr/local/etc/doas.conf",
+		"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
+		"/etc/hosts", "/etc/resolv.conf",
+		"/etc/crontab", "/etc/cron.d/*", "/usr/local/etc/cron.d/*", "/var/cron/tabs/*",
+		"/etc/pam.d/sshd", "/etc/pam.d/su", "/etc/pam.d/system", "/etc/pam.d/login",
+		"/etc/login.conf", "/etc/rc.conf",
+	}
+)
+
+// coreConfigGlobsFor returns the core list for a host's os_type. The
+// FreeBSD agent runs on FreeBSD and pfSense; every other non-Windows host
+// runs the Linux agent.
+func coreConfigGlobsFor(osType string) []string {
+	switch strings.ToLower(osType) {
+	case "freebsd", "pfsense":
+		return freebsdCoreConfigGlobs
+	default:
+		return linuxCoreConfigGlobs
+	}
 }
 
-func coreConfigPath(p string) bool {
+func coreConfigPath(p, osType string) bool {
 	// The Windows agent watches only the hosts file, on whichever drive.
 	if strings.HasSuffix(strings.ToLower(p), "/windows/system32/drivers/etc/hosts") {
 		return true
 	}
-	return slices.ContainsFunc(coreConfigGlobs, func(g string) bool {
+	return slices.ContainsFunc(coreConfigGlobsFor(osType), func(g string) bool {
 		ok, _ := path.Match(g, p)
 		return ok
 	})
@@ -722,18 +744,18 @@ func coreConfigPath(p string) bool {
 // report is not a change. It is drift still for a core path, and for a new
 // file next to a non-core path the host already baselined (a new pam.d or
 // conf.d entry after the first report).
-func firstSightLearn(p string, seen map[string]time.Time, prevAttrs map[string]bool) bool {
-	if _, ok := seen[p]; ok || prevAttrs[p] || coreConfigPath(p) {
+func firstSightLearn(p, osType string, seen map[string]time.Time, prevAttrs map[string]bool) bool {
+	if _, ok := seen[p]; ok || prevAttrs[p] || coreConfigPath(p, osType) {
 		return false
 	}
 	dir := path.Dir(p)
 	for q := range seen {
-		if path.Dir(q) == dir && !coreConfigPath(q) {
+		if path.Dir(q) == dir && !coreConfigPath(q, osType) {
 			return false
 		}
 	}
 	for q := range prevAttrs {
-		if path.Dir(q) == dir && !coreConfigPath(q) {
+		if path.Dir(q) == dir && !coreConfigPath(q, osType) {
 			return false
 		}
 	}

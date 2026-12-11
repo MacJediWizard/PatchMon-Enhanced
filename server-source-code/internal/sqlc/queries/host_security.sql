@@ -16,7 +16,7 @@ ON CONFLICT (host_id) DO UPDATE SET host_id = host_security_salts.host_id
 RETURNING host_id, salt_id, salt, created_at;
 
 -- name: GetHostSecuritySettings :one
-SELECT security_enabled, security_collectors FROM hosts WHERE id = $1;
+SELECT security_enabled, security_collectors, os_type FROM hosts WHERE id = $1;
 
 -- name: UpdateHostSecuritySettings :exec
 UPDATE hosts SET security_enabled = $2, security_collectors = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1;

@@ -500,18 +500,19 @@ func (q *Queries) GetHostSecuritySalt(ctx context.Context, hostID string) (HostS
 }
 
 const getHostSecuritySettings = `-- name: GetHostSecuritySettings :one
-SELECT security_enabled, security_collectors FROM hosts WHERE id = $1
+SELECT security_enabled, security_collectors, os_type FROM hosts WHERE id = $1
 `
 
 type GetHostSecuritySettingsRow struct {
 	SecurityEnabled    bool   `json:"security_enabled"`
 	SecurityCollectors []byte `json:"security_collectors"`
+	OsType             string `json:"os_type"`
 }
 
 func (q *Queries) GetHostSecuritySettings(ctx context.Context, id string) (GetHostSecuritySettingsRow, error) {
 	row := q.db.QueryRow(ctx, getHostSecuritySettings, id)
 	var i GetHostSecuritySettingsRow
-	err := row.Scan(&i.SecurityEnabled, &i.SecurityCollectors)
+	err := row.Scan(&i.SecurityEnabled, &i.SecurityCollectors, &i.OsType)
 	return i, err
 }
 
