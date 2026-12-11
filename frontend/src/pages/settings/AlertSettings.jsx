@@ -110,6 +110,10 @@ export const SECURITY_MONITOR_ALERT_TYPES = [
 	"security_new_kernel_module",
 	"security_kernel_taint",
 	"security_setuid_change",
+	"security_listener_missing",
+	"security_mac_denial",
+	"security_config_perm_change",
+	"security_sensitive_file_change",
 	"security_report_stale",
 	"security_collector_degraded",
 ];

@@ -44,10 +44,11 @@ const (
 // paths configGlobs already watches produce diffs.
 var diffAllowGlobs = []string{
 	"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
+	"/etc/ssh/ssh_config", "/etc/ssh/ssh_config.d/*",
 	"/etc/sudoers", "/etc/sudoers.d/*",
 	"/usr/local/etc/sudoers", "/usr/local/etc/sudoers.d/*", "/usr/local/etc/doas.conf",
-	"/etc/pam.d/sshd", "/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/pam.d/system-auth",
-	"/etc/pam.d/su", "/etc/pam.d/system", "/etc/pam.d/login",
+	"/etc/pam.d/*", "/etc/security/limits.conf", "/etc/profile",
+	"/etc/postgresql/*/*/pg_hba.conf", "/var/lib/pgsql/data/pg_hba.conf", "/var/db/postgres/data*/pg_hba.conf",
 	"/etc/crontab", "/etc/cron.d/*",
 	"/var/spool/cron/crontabs/*", "/var/spool/cron/*",
 	"/var/cron/tabs/*", "/usr/local/etc/cron.d/*",

@@ -257,6 +257,14 @@ function incidentText(inc) {
 				detail:
 					"A program that runs with elevated rights changed to identical content outside a package update.",
 			};
+		case "perm_change": {
+			const at = inc.indicator.lastIndexOf("@");
+			const mode = at > 0 ? inc.indicator.slice(at + 1).split(":")[0] : "";
+			return {
+				title: `${indicatorPath(inc.indicator)} got the same permissions on ${n} hosts`,
+				detail: `The mode${mode ? ` (now ${mode})` : ""} or owner changed the same way, with the content unchanged. Fine if you rolled it out yourself.`,
+			};
+		}
 		case "listener":
 			return {
 				title: `The same new listening port on ${n} hosts`,

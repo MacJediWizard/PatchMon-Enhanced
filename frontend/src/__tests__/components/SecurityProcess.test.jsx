@@ -4,11 +4,14 @@
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import SecurityTab, {
 	ActivityCard,
+	AuditActivityCard,
 } from "../../components/security/SecurityTab";
 import { ProcessChain } from "../../components/security/ui";
+import { ConfirmProvider } from "../../contexts/ConfirmContext";
 import { ToastProvider } from "../../contexts/ToastContext";
 
 global.ResizeObserver = vi.fn().mockImplementation(() => ({
@@ -26,6 +29,12 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		resolveSecurityEvent: vi.fn(),
 		changeSecurityBaseline: vi.fn(),
 		installAuditRules: vi.fn(),
+		stopExpectingSecurityListener: vi.fn(),
+		getSecurityExtraPaths: vi.fn().mockResolvedValue({
+			data: { paths: [], global: [] },
+		}),
+		updateSecurityExtraPaths: vi.fn(),
+		getSecurityFiles: vi.fn().mockResolvedValue({ data: { files: [] } }),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -115,6 +124,64 @@ describe("ActivityCard", () => {
 		expect(screen.getByText("2,048 MB")).toBeInTheDocument();
 		expect(screen.getByText("user_11aa22bb")).toBeInTheDocument();
 		expect(screen.queryByText("Outbound connections")).not.toBeInTheDocument();
+	});
+
+	it("shows thread counts from newer agents", () => {
+		render(
+			<ActivityCard
+				latest={{
+					processes: {
+						stuck: 0,
+						threads: 1834,
+						high_mem: [
+							{
+								comm: "java",
+								exe: "/usr/bin/java",
+								rss_mb: 2048,
+								threads: 212,
+							},
+						],
+						high_threads: [
+							{
+								comm: "chrome",
+								exe: "/opt/google/chrome/chrome",
+								threads: 1450,
+							},
+						],
+					},
+				}}
+			/>,
+		);
+		expect(screen.getByText("All threads").nextSibling).toHaveTextContent(
+			"1834",
+		);
+		expect(screen.getByText("Over 1000 threads").nextSibling).toHaveTextContent(
+			"1",
+		);
+		expect(screen.getByText("212")).toBeInTheDocument();
+		expect(screen.getByText("Running very many threads")).toBeInTheDocument();
+		expect(screen.getByText("chrome")).toBeInTheDocument();
+		expect(screen.getByText("1,450")).toBeInTheDocument();
+	});
+
+	it("leaves thread counts out when an older agent does not send them", () => {
+		render(
+			<ActivityCard
+				latest={{
+					processes: {
+						stuck: 0,
+						high_mem: [{ comm: "java", rss_mb: 2048 }],
+					},
+				}}
+			/>,
+		);
+		// Missing means not reported: no tile, no column, never a 0.
+		expect(screen.queryByText("Threads")).not.toBeInTheDocument();
+		expect(screen.queryByText("All threads")).not.toBeInTheDocument();
+		expect(screen.queryByText("Over 1000 threads")).not.toBeInTheDocument();
+		expect(
+			screen.queryByText("Running very many threads"),
+		).not.toBeInTheDocument();
 	});
 
 	it("lists connections and notes when the list was cut short", () => {
@@ -225,9 +292,13 @@ describe("SecurityTab with the new checks", () => {
 		});
 		return render(
 			<QueryClientProvider client={queryClient}>
-				<ToastProvider>
-					<SecurityTab hostId="host-1" canManage />
-				</ToastProvider>
+				<MemoryRouter>
+					<ConfirmProvider>
+						<ToastProvider>
+							<SecurityTab hostId="host-1" canManage />
+						</ToastProvider>
+					</ConfirmProvider>
+				</MemoryRouter>
 			</QueryClientProvider>,
 		);
 	}
@@ -258,5 +329,100 @@ describe("SecurityTab with the new checks", () => {
 		expect(
 			screen.getByText(/One-click install is\s+Linux only/),
 		).toBeInTheDocument();
+	});
+});
+
+describe("AuditActivityCard", () => {
+	it("stays hidden when the agent sent none of it", () => {
+		const { container } = render(
+			<AuditActivityCard latest={{ factors: [] }} />,
+		);
+		expect(container).toBeEmptyDOMElement();
+	});
+
+	it("shows only the total for an older agent", () => {
+		render(<AuditActivityCard latest={{ privesc: { count: 4 } }} />);
+		expect(screen.getByText("All admin commands")).toBeInTheDocument();
+		expect(screen.getByText("4")).toBeInTheDocument();
+		for (const tool of ["sudo", "su", "pkexec", "doas"]) {
+			expect(screen.queryByText(tool)).toBeNull();
+		}
+		expect(screen.queryByText(/denials/)).toBeNull();
+		expect(screen.queryByText(/Permission or owner changes/)).toBeNull();
+	});
+
+	it("shows the split, denials and permission changes side by side", () => {
+		render(
+			<AuditActivityCard
+				latest={{
+					privesc: { count: 5, sudo: 3, su: 2, pkexec: 0 },
+					mac_denials: {
+						lsm: "apparmor",
+						mode: "enforcing",
+						total: 11,
+						truncated: true,
+						denials: [
+							{
+								lsm: "apparmor",
+								profile: "/usr/sbin/nginx",
+								op: "open",
+								class: "file",
+								denied: "r",
+								comm: "nginx",
+								exe: "/usr/sbin/nginx",
+								target: "/etc/shadow",
+								count: 9,
+							},
+						],
+					},
+					file_access: {
+						perm_changes: [
+							{
+								path: "/etc/sudoers",
+								exe: "/usr/bin/chmod",
+								user: "user_0000000a",
+								op: "attr",
+								count: 3,
+							},
+						],
+					},
+				}}
+			/>,
+		);
+		const tile = (label) => screen.getByText(label).closest("div");
+		expect(tile("sudo")).toHaveTextContent("3");
+		expect(tile("su")).toHaveTextContent("2");
+		expect(tile("pkexec")).toHaveTextContent("0");
+		expect(screen.queryByText("doas")).toBeNull();
+
+		expect(
+			screen.getByText("AppArmor denials (enforcing): 11"),
+		).toBeInTheDocument();
+		expect(screen.getByText(/most frequent/)).toBeInTheDocument();
+		const denial = screen.getByText("/etc/shadow").closest("tr");
+		expect(denial).toHaveTextContent("open (r)");
+		expect(denial).toHaveTextContent("nginx /usr/sbin/nginx");
+		expect(denial).toHaveTextContent("9");
+
+		const perm = screen.getByText("/etc/sudoers").closest("tr");
+		expect(perm).toHaveTextContent("/usr/bin/chmod");
+		expect(perm).toHaveTextContent("3");
+		expect(screen.queryByText(/user_0000000a/)).toBeNull();
+	});
+
+	it("says so when the latest report had no denials or changes", () => {
+		render(
+			<AuditActivityCard
+				latest={{
+					mac_denials: { lsm: "selinux", total: 0, denials: [] },
+					file_access: { perm_changes: [] },
+				}}
+			/>,
+		);
+		expect(screen.getByText("SELinux denials: 0")).toBeInTheDocument();
+		expect(
+			screen.getByText("No denials in the latest report."),
+		).toBeInTheDocument();
+		expect(screen.getByText("None in the latest report.")).toBeInTheDocument();
 	});
 });

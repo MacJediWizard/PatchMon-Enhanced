@@ -10,17 +10,22 @@ export const COLLECTORS = [
 	{
 		name: "privesc",
 		label: "Admin command use",
-		help: "Counts how often sudo, su or pkexec is run. Needs the audit rules (Linux) or auditd (FreeBSD).",
+		help: "Counts how often sudo, su or pkexec is run, with su counted on its own. Needs the audit rules (Linux) or auditd (FreeBSD).",
 	},
 	{
 		name: "file_access",
 		label: "Sensitive file changes",
-		help: "Reports changes to files such as /etc/shadow and sudoers. Needs the audit rules (Linux) or auditd (FreeBSD).",
+		help: "Reports changes to files such as /etc/shadow and sudoers, and permission or owner changes by logged-in users under /etc and the system program folders. Needs the audit rules (Linux) or auditd (FreeBSD).",
 	},
 	{
 		name: "tmp_exec",
 		label: "Programs run from temp folders",
 		help: "Reports programs started from /tmp, /var/tmp or /dev/shm. Needs the audit rules (Linux) or auditd (FreeBSD).",
+	},
+	{
+		name: "mac_denials",
+		label: "Security module denials",
+		help: "Reports what SELinux or AppArmor blocked (or, in permissive or complain mode, would have blocked), grouped by profile, action and program. Reads the audit log, or the kernel log when auditd is not running. Linux only. No user names are sent.",
 	},
 	{
 		name: "listeners",
@@ -30,12 +35,12 @@ export const COLLECTORS = [
 	{
 		name: "configs",
 		label: "Config file changes",
-		help: "Notices when key config files (sshd_config, sudoers, passwd and more) change.",
+		help: "Notices when key config files (sshd_config, sudoers, passwd, PAM, web server and database configs and more) change, including their permissions or owner. You can add your own files below.",
 	},
 	{
 		name: "processes",
 		label: "Processes",
-		help: "Looks for zombie and stuck processes, programs holding very many files open, programs using over 1 GB of memory and programs running for over 30 days.",
+		help: "Looks for zombie and stuck processes, programs holding very many files open, programs using over 1 GB of memory or over 1000 threads, and programs running for over 30 days.",
 	},
 	{
 		name: "process_tree",
@@ -167,6 +172,10 @@ export const FACTOR_EVENT_TYPE = {
 	NEW_KERNEL_MODULE: "new_kernel_module",
 	HIDDEN_KERNEL_TAINT: "kernel_taint",
 	SETUID_CHANGE: "setuid_change",
+	LISTENER_MISSING: "listener_missing",
+	MAC_DENIALS: "mac_denial",
+	PERM_CHANGE: "config_perm_change",
+	SENSITIVE_FILE_ACCESS: "sensitive_file_change",
 };
 
 // Fallback names for factor codes, used only when the server sends no label.
@@ -197,6 +206,10 @@ export const FACTOR_LABELS = {
 	HIDDEN_KERNEL_TAINT: "Hidden kernel module",
 	SETUID_CHANGE: "Privileged program added or changed",
 	CHECK_TRUNCATED: "Check hit a size limit",
+	LISTENER_MISSING: "Expected port not listening",
+	MAC_DENIALS: "Security module denial",
+	PERM_CHANGE: "File permissions changed",
+	SU_USE: "su used",
 };
 
 // Labels for the suspicious_process patterns the agent (and server) report.
@@ -229,6 +242,10 @@ export const EVENT_TYPES = {
 	kernel_taint: "Hidden kernel module",
 	setuid_change: "Privileged program added or changed",
 	persistence_note: "Recorded change",
+	listener_missing: "Expected port not listening",
+	mac_denial: "Security module denial",
+	config_perm_change: "File permissions changed",
+	sensitive_file_change: "Sensitive file changed",
 };
 
 export const KEY_KINDS = [
@@ -242,7 +259,16 @@ export const KEY_KINDS = [
 	{ kind: "unit", label: "Services" },
 	{ kind: "module", label: "Kernel modules" },
 	{ kind: "setuid", label: "Privileged programs" },
+	{ kind: "mac_denial", label: "Security module denials" },
 ];
+
+// Display names for the security modules the mac_denials check reports.
+const LSM_NAMES = { selinux: "SELinux", apparmor: "AppArmor" };
+
+// lsmName is "SELinux" or "AppArmor", or the raw value.
+export function lsmName(lsm) {
+	return LSM_NAMES[lsm] ?? (lsm || "Security module");
+}
 
 // A port in the random range is learned by program, as
 // "<proto>:ephemeral:<program>", since it changes on every restart.
@@ -292,6 +318,14 @@ export function keyLabel(kind, key) {
 		case "module": {
 			const m = /^taint:[^:]*:(.+)$/.exec(key);
 			return m ? `kernel taint ${m[1]} (this boot)` : key;
+		}
+		case "mac_denial": {
+			// "<lsm>|<profile>|<op>|<comm>"; a long key is shortened by the
+			// server and then shown as sent.
+			const parts = key.split("|");
+			if (parts.length !== 4) return key;
+			const [lsm, profile, op, comm] = parts;
+			return `${lsmName(lsm)} · ${profile || "?"} · ${op || "?"} · ${comm || "?"}`;
 		}
 		default:
 			return key;
@@ -417,6 +451,46 @@ function describeProcess(e) {
 	return text;
 }
 
+function describeMacDenial(e) {
+	const what = [str(e.op), str(e.denied) ? `(${e.denied})` : null]
+		.filter(Boolean)
+		.join(" ");
+	// Rows with the same profile, action and program are summed into one
+	// event; targets then lists every file involved (up to 10).
+	const targets = Array.isArray(e.targets)
+		? e.targets.filter((t) => str(t))
+		: [];
+	const target =
+		targets.length > 1
+			? ` on ${targets.join(", ")}`
+			: str(e.target)
+				? ` on ${e.target}`
+				: "";
+	const profile = str(e.profile) ? ` under profile ${e.profile}` : "";
+	const times =
+		typeof e.count === "number" && e.count > 1 ? `, ${e.count} times` : "";
+	const soft =
+		e.mode === "permissive" || e.mode === "complain"
+			? ` (${e.mode} mode: logged, not blocked)`
+			: "";
+	return `${lsmName(e.lsm)} denied ${str(e.comm) ?? "a program"}${what ? ` ${what}` : ""}${target}${profile}${times}${soft}`;
+}
+
+function describePermChange(e) {
+	const path = e.path ?? "A watched file";
+	if (e.world_writable) {
+		return `${path} became writable by everyone (mode ${str(e.mode) ?? "?"}${str(e.mode_before) ? `, was ${e.mode_before}` : ""})`;
+	}
+	const changes = [];
+	if (str(e.mode) && e.mode !== e.mode_before) {
+		changes.push(`mode ${str(e.mode_before) ?? "?"} to ${e.mode}`);
+	}
+	if (str(e.owner) && e.owner !== e.owner_before) {
+		changes.push(`owner ${str(e.owner_before) ?? "?"} to ${e.owner}`);
+	}
+	return `${path} changed ${changes.length ? changes.join(", ") : "permissions or owner"} without a content change`;
+}
+
 // describeEvent turns an event's evidence into one plain sentence.
 export function describeEvent(type, evidence) {
 	const e = evidence && typeof evidence === "object" ? evidence : {};
@@ -487,6 +561,28 @@ export function describeEvent(type, evidence) {
 		}
 		case "persistence_note":
 			return describeNote(e);
+		case "listener_missing": {
+			const port = `${String(e.proto ?? "").toUpperCase() || "Port"} ${e.port ?? "?"}`;
+			const who = str(e.proc) ? `, last opened by ${e.proc}` : "";
+			const misses =
+				typeof e.misses === "number" ? ` for ${e.misses} reports in a row` : "";
+			return `${port} is no longer listening${misses}${who}`;
+		}
+		case "mac_denial":
+			return describeMacDenial(e);
+		case "config_perm_change":
+			return describePermChange(e);
+		case "sensitive_file_change": {
+			const what =
+				e.op === "attr"
+					? "had its permissions or owner changed"
+					: "was written to";
+			const by = str(e.exe) ? ` by ${e.exe}` : "";
+			const user = str(e.user) ? ` (user ${e.user})` : "";
+			const times =
+				typeof e.count === "number" && e.count > 1 ? `, ${e.count} times` : "";
+			return `${e.path ?? "A sensitive file"} ${what}${by}${user}${times}`;
+		}
 		default:
 			return EVENT_TYPES[type] ?? type;
 	}

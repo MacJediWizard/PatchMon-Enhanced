@@ -112,6 +112,8 @@ type procStat struct {
 	flags uint64
 	start uint64 // clock ticks after boot
 	rss   int64  // resident pages
+	// threads is num_threads (0 when the line is too short to have it).
+	threads int
 	// full is set when the line reached the rss field, so ppid, flags,
 	// start and rss are all valid.
 	full bool
@@ -122,8 +124,9 @@ const pfKthread = 0x00200000
 
 // parseProcStat reads /proc/<pid>/stat. The command name is in parentheses
 // and may itself contain spaces or ')', so fields are counted from the last
-// ')': state is the first, ppid the second, flags the seventh, starttime the
-// twentieth and rss the twenty-second. ok is false when there is no state.
+// ')': state is the first, ppid the second, flags the seventh, num_threads
+// the eighteenth, starttime the twentieth and rss the twenty-second. ok is
+// false when there is no state.
 func parseProcStat(stat string) (procStat, bool) {
 	i := strings.LastIndexByte(stat, ')')
 	if i < 0 {
@@ -137,6 +140,11 @@ func parseProcStat(stat string) (procStat, bool) {
 	if len(f) > 1 {
 		if v, err := strconv.ParseInt(f[1], 10, 32); err == nil {
 			ps.ppid = int32(v)
+		}
+	}
+	if len(f) > 17 {
+		if v, err := strconv.Atoi(f[17]); err == nil && v > 0 {
+			ps.threads = v
 		}
 	}
 	if len(f) > 21 {

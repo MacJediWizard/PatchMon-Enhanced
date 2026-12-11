@@ -24,6 +24,10 @@ const (
 	// highMemFloor is the resident size that puts a process on it.
 	maxHighMem   = 20
 	highMemFloor = 1 << 30
+	// maxHighThreads caps the processes check's high_threads list, and
+	// highThreadFloor is the thread count over which a process is on it.
+	maxHighThreads  = 50
+	highThreadFloor = 1000
 	// longRunningAge is how old a process must be to count as long-running.
 	longRunningAge = 30 * 24 * time.Hour
 
@@ -34,19 +38,6 @@ const (
 	maxChain       = 8
 	maxExeHash     = 64 << 20
 )
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, maxConfigLen)); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
 
 // finishListeners drops duplicate sockets (one per address family or
 // process), sorts the rest and caps the list.
@@ -100,6 +91,18 @@ func fileSHA256Max(p string, limit int64) string {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// finishHighThreads sorts processes by thread count, most first, and caps
+// the list.
+func finishHighThreads(hs []HighThread) []HighThread {
+	slices.SortFunc(hs, func(a, b HighThread) int {
+		return cmp.Or(cmp.Compare(b.Threads, a.Threads), cmp.Compare(a.Comm, b.Comm), cmp.Compare(a.Exe, b.Exe))
+	})
+	if len(hs) > maxHighThreads {
+		hs = hs[:maxHighThreads]
+	}
+	return hs
 }
 
 // finishHighMem sorts processes by resident size, largest first, and caps

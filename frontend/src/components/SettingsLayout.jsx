@@ -128,6 +128,11 @@ const SettingsLayout = ({ children }) => {
 						href: "/settings/agent-version",
 						icon: Settings,
 					},
+					{
+						name: "Security watchdog",
+						href: "/settings/security",
+						icon: Shield,
+					},
 				],
 			});
 		}

@@ -331,7 +331,7 @@ func TestBuildEventFactsPkgUpdated(t *testing.T) {
 }
 
 func TestBuildEventFactsPersistenceKinds(t *testing.T) {
-	for typ, kind := range map[string]string{"unit_change": "unit", "setuid_change": "setuid", "new_kernel_module": "module", "ssh_key_change": "ssh_key"} {
+	for typ, kind := range map[string]string{"unit_change": "unit", "setuid_change": "setuid", "new_kernel_module": "module", "ssh_key_change": "ssh_key", "mac_denial": "mac_denial"} {
 		facts, _ := buildEventFacts(eventFactInput{
 			Type: typ, Evidence: map[string]any{"path": "/usr/bin/x", "pkg": "x"},
 			Entries: [][2]string{{kind, "k"}},
@@ -744,6 +744,26 @@ func TestEventContextConfigDiffsResolvedFallbackIgnoresLaterSameContent(t *testi
 	for _, d := range c.ConfigDiffs {
 		if d.ID != own {
 			t.Errorf("later change %s listed for resolved event", d.ID)
+		}
+	}
+}
+
+// mac_denial events get facts (they can be accepted); the other detection
+// events cannot be accepted, so they get none.
+func TestEventContextDetectionEventFacts(t *testing.T) {
+	e := newCtxDiffEnv(t)
+	id := e.event("mac_denial", `{"lsm":"apparmor","profile":"/usr/sbin/cupsd","op":"open","comm":"cupsd","count":3}`, 10, false)
+	c := e.context(id)
+	if !c.Eligible || len(c.Facts) == 0 || c.Facts[0].Text != "Accepting adds 1 entry to this host's known-good security module denial list." {
+		t.Fatalf("mac_denial facts: eligible %v %+v", c.Eligible, c.Facts)
+	}
+	for typ, ev := range map[string]string{
+		"listener_missing":      `{"key":"tcp:22","proto":"tcp","port":22,"proc":"sshd","misses":3}`,
+		"config_perm_change":    `{"path":"/etc/shadow","kind":"config","mode_before":"0640","mode":"0666"}`,
+		"sensitive_file_change": `{"path":"/etc/sudoers","exe":"/usr/bin/vi","user":"user_0a1b2c3d","op":"write","count":1}`,
+	} {
+		if c := e.context(e.event(typ, ev, 10, false)); c.Eligible || len(c.Facts) != 0 {
+			t.Errorf("%s: eligible %v facts %+v", typ, c.Eligible, c.Facts)
 		}
 	}
 }

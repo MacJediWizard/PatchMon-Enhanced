@@ -6,9 +6,14 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AUDIT_RULES } from "../../components/security/auditRules";
+import {
+	AUDIT_RULES,
+	AUDIT_RULES_VERSION,
+} from "../../components/security/auditRules";
 import SecurityTab from "../../components/security/SecurityTab";
+import { ConfirmProvider } from "../../contexts/ConfirmContext";
 import { ToastProvider } from "../../contexts/ToastContext";
 
 global.ResizeObserver = vi.fn().mockImplementation(() => ({
@@ -26,6 +31,12 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		resolveSecurityEvent: vi.fn(),
 		changeSecurityBaseline: vi.fn(),
 		installAuditRules: vi.fn(),
+		stopExpectingSecurityListener: vi.fn(),
+		getSecurityExtraPaths: vi.fn().mockResolvedValue({
+			data: { paths: [], global: [] },
+		}),
+		updateSecurityExtraPaths: vi.fn(),
+		getSecurityFiles: vi.fn().mockResolvedValue({ data: { files: [] } }),
 		auditRulesInstallStatus: vi.fn(),
 		getSecurityEventContext: vi.fn(),
 		askSecurityEventHint: vi.fn(),
@@ -44,7 +55,12 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 	},
 }));
 
-import { adminHostsAPI, aiAPI, hostHealthAPI } from "../../utils/api";
+import {
+	adminHostsAPI,
+	aiAPI,
+	formatDate,
+	hostHealthAPI,
+} from "../../utils/api";
 
 const now = new Date().toISOString();
 const RECOMMENDED = ["auth", "listeners", "configs", "processes"];
@@ -173,13 +189,17 @@ function renderTab(canManage = true, focusEventId = "") {
 	});
 	return render(
 		<QueryClientProvider client={queryClient}>
-			<ToastProvider>
-				<SecurityTab
-					hostId="host-1"
-					canManage={canManage}
-					focusEventId={focusEventId}
-				/>
-			</ToastProvider>
+			<MemoryRouter>
+				<ConfirmProvider>
+					<ToastProvider>
+						<SecurityTab
+							hostId="host-1"
+							canManage={canManage}
+							focusEventId={focusEventId}
+						/>
+					</ToastProvider>
+				</ConfirmProvider>
+			</MemoryRouter>
 		</QueryClientProvider>,
 	);
 }
@@ -426,6 +446,54 @@ describe("SecurityTab", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("offers an update when the host has older audit rules", async () => {
+		const data = overview();
+		data.overview.latest.audit_rules_version = AUDIT_RULES_VERSION - 1;
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data });
+		renderTab();
+		expect(await screen.findByText("Update audit rules")).toBeInTheDocument();
+		expect(
+			screen.getByText(
+				new RegExp(
+					`version ${AUDIT_RULES_VERSION - 1} of the audit rules; version\\s+${AUDIT_RULES_VERSION}`,
+				),
+			),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText("Install auditd and rules"),
+		).not.toBeInTheDocument();
+	});
+
+	it.each([
+		["not reported", undefined],
+		["current", AUDIT_RULES_VERSION],
+	])("does not ask for an update when the version is %s", async (_, v) => {
+		const data = overview();
+		if (v !== undefined) data.overview.latest.audit_rules_version = v;
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data });
+		renderTab();
+		expect(
+			await screen.findByText("Install auditd and rules"),
+		).toBeInTheDocument();
+		expect(screen.queryByText("Update audit rules")).not.toBeInTheDocument();
+	});
+
+	it("warns about global watch paths left out by the 50-path cap", async () => {
+		adminHostsAPI.getSecurityExtraPaths.mockResolvedValueOnce({
+			data: {
+				paths: ["/etc/a.conf"],
+				global: ["/opt/x.conf", "/opt/y.conf"],
+				effective: ["/etc/a.conf", "/opt/x.conf"],
+				dropped: ["/opt/y.conf"],
+			},
+		});
+		renderTab();
+		const alert = await screen.findByRole("alert");
+		expect(alert).toHaveTextContent("at most 50 paths");
+		expect(alert).toHaveTextContent("/opt/y.conf");
+		expect(alert).not.toHaveTextContent("/opt/x.conf");
 	});
 
 	it("hides every change button from users who cannot manage hosts", async () => {
@@ -950,5 +1018,218 @@ describe("SecurityTab what changed", () => {
 		expect(
 			text.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING,
 		).toBeTruthy();
+	});
+});
+
+describe("SecurityTab missing listeners and watched files", () => {
+	const MISSING = {
+		id: "ev-missing",
+		type: "listener_missing",
+		severity: "warning",
+		evidence: {
+			key: "tcp:22",
+			proto: "tcp",
+			port: 22,
+			proc: "sshd",
+			misses: 3,
+		},
+		first_seen: now,
+		last_seen: now,
+		count: 1,
+		resolved_at: null,
+		acceptable: false,
+	};
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: overview({ events: [MISSING] }),
+		});
+		adminHostsAPI.getSecurityExtraPaths.mockResolvedValue({
+			data: { paths: ["/opt/app/app.conf"], global: ["/etc/myapp/*.conf"] },
+		});
+		adminHostsAPI.getSecurityFiles.mockResolvedValue({
+			data: {
+				files: [
+					{
+						kind: "config",
+						path: "/etc/ssh/sshd_config",
+						sha256: "a".repeat(64),
+						mode: "0600",
+						owner: "root:root",
+						mtime: now,
+						updated_at: now,
+					},
+					{
+						kind: "unit",
+						path: "/etc/systemd/system/app.service",
+						sha256: "b".repeat(64),
+						mode: "0644",
+						owner: "root:root",
+						mtime: null,
+						updated_at: now,
+					},
+				],
+			},
+		});
+		adminHostsAPI.stopExpectingSecurityListener.mockResolvedValue({
+			data: { key: "tcp:22" },
+		});
+	});
+
+	it("shows the missing port and its program", async () => {
+		renderTab();
+		expect(
+			await screen.findByText(
+				"TCP 22 is no longer listening for 3 reports in a row, last opened by sshd",
+			),
+		).toBeInTheDocument();
+		expect(screen.getByText("Expected port not listening")).toBeInTheDocument();
+		// Not acceptable: the way out is to stop expecting the port.
+		expect(screen.queryByText("Accept as normal")).not.toBeInTheDocument();
+	});
+
+	it("asks before it stops expecting a port, and does nothing on cancel", async () => {
+		renderTab();
+		fireEvent.click(await screen.findByText("Stop expecting this port"));
+		expect(
+			await screen.findByText("Stop expecting TCP 22?"),
+		).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+		await waitFor(() =>
+			expect(
+				screen.queryByText("Stop expecting TCP 22?"),
+			).not.toBeInTheDocument(),
+		);
+		expect(adminHostsAPI.stopExpectingSecurityListener).not.toHaveBeenCalled();
+
+		fireEvent.click(screen.getByText("Stop expecting this port"));
+		fireEvent.click(
+			await screen.findByRole("button", { name: "Stop expecting" }),
+		);
+		await waitFor(() =>
+			expect(adminHostsAPI.stopExpectingSecurityListener).toHaveBeenCalledWith(
+				"host-1",
+				"ev-missing",
+			),
+		);
+	});
+
+	it("shows a refusal from the server", async () => {
+		adminHostsAPI.stopExpectingSecurityListener.mockRejectedValue(
+			Object.assign(new Error("conflict"), {
+				response: { data: { error: "event is not a missing listener" } },
+			}),
+		);
+		renderTab();
+		fireEvent.click(await screen.findByText("Stop expecting this port"));
+		fireEvent.click(
+			await screen.findByRole("button", { name: "Stop expecting" }),
+		);
+		expect(
+			await screen.findByText(/event is not a missing listener/),
+		).toBeInTheDocument();
+	});
+
+	it("hides stop expecting and path editing from users who cannot manage hosts", async () => {
+		renderTab(false);
+		expect(
+			await screen.findByText(/TCP 22 is no longer listening/),
+		).toBeInTheDocument();
+		expect(await screen.findByText("/opt/app/app.conf")).toBeInTheDocument();
+		expect(screen.getByText("/etc/myapp/*.conf")).toBeInTheDocument();
+		expect(
+			screen.queryByText("Stop expecting this port"),
+		).not.toBeInTheDocument();
+		expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+		expect(screen.queryByText("Save paths")).not.toBeInTheDocument();
+	});
+
+	it("checks host paths before saving and sends them sorted", async () => {
+		adminHostsAPI.updateSecurityExtraPaths.mockResolvedValue({
+			data: {
+				paths: ["/etc/b.conf", "/opt/app/app.conf"],
+				global: ["/etc/myapp/*.conf"],
+			},
+		});
+		renderTab();
+		const box = await screen.findByLabelText("Extra files for this host");
+		expect(box).toHaveValue("/opt/app/app.conf");
+		const save = screen.getByRole("button", { name: "Save paths" });
+		expect(save).toBeDisabled();
+
+		fireEvent.change(box, {
+			target: { value: "/opt/app/app.conf\n/tmp/evil" },
+		});
+		expect(
+			screen.getByText(/\/tmp\/evil: must be under \/etc/),
+		).toBeInTheDocument();
+		expect(save).toBeDisabled();
+
+		fireEvent.change(box, {
+			target: { value: "/opt/app/app.conf\n\n/etc/b.conf\n" },
+		});
+		expect(save).not.toBeDisabled();
+		fireEvent.click(save);
+		await waitFor(() =>
+			expect(adminHostsAPI.updateSecurityExtraPaths).toHaveBeenCalledWith(
+				"host-1",
+				["/etc/b.conf", "/opt/app/app.conf"],
+			),
+		);
+		await waitFor(() =>
+			expect(box).toHaveValue("/etc/b.conf\n/opt/app/app.conf"),
+		);
+	});
+
+	it("shows the server's reason when it refuses the paths", async () => {
+		adminHostsAPI.updateSecurityExtraPaths.mockRejectedValue(
+			Object.assign(new Error("bad"), {
+				response: {
+					status: 400,
+					data: { error: '"/etc/x" is not allowed here' },
+				},
+			}),
+		);
+		renderTab();
+		const box = await screen.findByLabelText("Extra files for this host");
+		fireEvent.change(box, { target: { value: "/etc/x" } });
+		fireEvent.click(screen.getByRole("button", { name: "Save paths" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			'Not saved: "/etc/x" is not allowed here',
+		);
+		// What was typed stays, so it can be fixed.
+		expect(box).toHaveValue("/etc/x");
+	});
+
+	it("shows the admin command split on the tab", async () => {
+		const ov = overview();
+		ov.overview.latest.privesc = { count: 5, sudo: 3, su: 2 };
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: ov });
+		renderTab();
+		expect(
+			await screen.findByText("Admin commands and file access"),
+		).toBeInTheDocument();
+		expect(screen.getByText("su").closest("div")).toHaveTextContent("2");
+	});
+
+	it("lists watched files with mode, owner and modified time without a click", async () => {
+		renderTab();
+		expect(screen.queryByText("Show watched files")).toBeNull();
+		expect(await screen.findByText("/etc/ssh/sshd_config")).toBeInTheDocument();
+		expect(adminHostsAPI.getSecurityFiles).toHaveBeenCalledWith("host-1");
+		const unitRow = screen
+			.getByText("/etc/systemd/system/app.service")
+			.closest("tr");
+		expect(unitRow).toHaveTextContent("0644");
+		expect(unitRow).toHaveTextContent("not reported");
+		const sshdRow = screen.getByText("/etc/ssh/sshd_config").closest("tr");
+		expect(sshdRow).toHaveTextContent("0600");
+		expect(sshdRow).toHaveTextContent(formatDate(now));
 	});
 });

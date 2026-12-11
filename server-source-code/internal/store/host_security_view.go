@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,16 +26,17 @@ var (
 
 // Baseline key kinds and the check that reports each one.
 var securityKeyCollector = map[string]string{
-	"listener": CollectorListeners,
-	"config":   CollectorConfigs,
-	"ip":       CollectorAuth,
-	"user":     CollectorAuth,
-	"process":  CollectorProcessTree,
-	"outbound": CollectorConnections,
-	"ssh_key":  CollectorSSHKeys,
-	"unit":     CollectorSystemdUnits,
-	"module":   CollectorKernelModules,
-	"setuid":   CollectorSetuid,
+	"mac_denial": CollectorMacDenials,
+	"listener":   CollectorListeners,
+	"config":     CollectorConfigs,
+	"ip":         CollectorAuth,
+	"user":       CollectorAuth,
+	"process":    CollectorProcessTree,
+	"outbound":   CollectorConnections,
+	"ssh_key":    CollectorSSHKeys,
+	"unit":       CollectorSystemdUnits,
+	"module":     CollectorKernelModules,
+	"setuid":     CollectorSetuid,
 }
 
 // Overview limits: enough for the tab, small enough to load fast.
@@ -90,15 +92,30 @@ type SecurityReportView struct {
 	// when the check is off, failing, or the agent does not send it.
 	Processes   *SecurityProcessesView   `json:"processes,omitempty"`
 	Connections *SecurityConnectionsView `json:"connections,omitempty"`
+	// AuditRulesVersion is the PatchMon audit rules version the agent last
+	// reported as in force; absent when it is not known (older agent,
+	// FreeBSD, no rules). The Security tab offers an update when it is
+	// below the agent's current AuditRulesVersion.
+	AuditRulesVersion *int `json:"audit_rules_version,omitempty"`
+	// Privesc, MacDenials and FileAccess are the latest detail of those
+	// checks; nil when the check is off, failing, or not sent.
+	Privesc    *SecurityPrivescView    `json:"privesc,omitempty"`
+	MacDenials *SecurityMacDenialsView `json:"mac_denials,omitempty"`
+	FileAccess *SecurityFileAccessView `json:"file_access,omitempty"`
 }
 
 // SecurityLatestDetail is stored on host_security_state.latest_detail.
 type SecurityLatestDetail struct {
 	Processes   *SecurityProcessesView   `json:"processes,omitempty"`
 	Connections *SecurityConnectionsView `json:"connections,omitempty"`
+	Privesc     *SecurityPrivescView     `json:"privesc,omitempty"`
+	MacDenials  *SecurityMacDenialsView  `json:"mac_denials,omitempty"`
+	FileAccess  *SecurityFileAccessView  `json:"file_access,omitempty"`
 	// Notes are the last full report's remarks of ok checks ("systemd is
 	// not installed"), kept while the agent reports them unchanged.
 	Notes map[string]string `json:"notes,omitempty"`
+	// AuditRulesVersion: see SecurityReportView.
+	AuditRulesVersion *int `json:"audit_rules_version,omitempty"`
 }
 
 // SecurityProcessesView is the processes check's counts and big programs.
@@ -108,14 +125,25 @@ type SecurityProcessesView struct {
 	Stuck       int                   `json:"stuck"`
 	LongRunning int                   `json:"long_running"`
 	HighMem     []SecurityHighMemView `json:"high_mem"`
+	// Threads is the host's thread total; nil when the agent does not send it.
+	Threads     *int                      `json:"threads,omitempty"`
+	HighThreads []SecurityHighThreadsView `json:"high_threads"`
 }
 
 // SecurityHighMemView is one process using 1 GiB or more of RAM.
 type SecurityHighMemView struct {
-	Comm  string `json:"comm"`
-	Exe   string `json:"exe"`
-	RssMB int    `json:"rss_mb"`
-	User  string `json:"user"`
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe"`
+	RssMB   int    `json:"rss_mb"`
+	User    string `json:"user"`
+	Threads *int   `json:"threads,omitempty"`
+}
+
+// SecurityHighThreadsView is one process over 1000 threads.
+type SecurityHighThreadsView struct {
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe"`
+	Threads int    `json:"threads"`
 }
 
 // SecurityConnectionsView is the connections check's peers.
@@ -136,10 +164,90 @@ type SecurityPeerView struct {
 	Count int    `json:"count"`
 }
 
+// SecurityPrivescView is the privesc check. Count is the total; a nil split
+// field is one the agent did not report (older agents send none), not zero.
+type SecurityPrivescView struct {
+	Count  int  `json:"count"`
+	Sudo   *int `json:"sudo,omitempty"`
+	Su     *int `json:"su,omitempty"`
+	Pkexec *int `json:"pkexec,omitempty"`
+	Doas   *int `json:"doas,omitempty"`
+}
+
+// SecurityMacDenialsView is the mac_denials check: the active security
+// module and its denial groups, most frequent first. It holds no user names;
+// the agent aliased home folders in exe and target.
+type SecurityMacDenialsView struct {
+	LSM       string                  `json:"lsm"`
+	Mode      string                  `json:"mode"`
+	Total     int                     `json:"total"`
+	Truncated bool                    `json:"truncated"`
+	Denials   []SecurityMacDenialView `json:"denials"`
+}
+
+// SecurityMacDenialView is one denial group.
+type SecurityMacDenialView struct {
+	LSM     string `json:"lsm"`
+	Profile string `json:"profile"`
+	Op      string `json:"op"`
+	Class   string `json:"class"`
+	Denied  string `json:"denied"`
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe"`
+	Target  string `json:"target"`
+	Count   int    `json:"count"`
+}
+
+// SecurityFileAccessView is the file_access check's mode and owner changes
+// (newer agents only). Users are HashUser codes.
+type SecurityFileAccessView struct {
+	PermChanges []SecurityFileHitView `json:"perm_changes"`
+}
+
+// SecurityFileHitView is one watched path and the program that changed it.
+type SecurityFileHitView struct {
+	Path  string `json:"path"`
+	Exe   string `json:"exe"`
+	User  string `json:"user"`
+	Op    string `json:"op"`
+	Count int    `json:"count"`
+}
+
+func privescView(p *secPrivescData) *SecurityPrivescView {
+	return &SecurityPrivescView{Count: p.Count, Sudo: p.Sudo, Su: p.Su, Pkexec: p.Pkexec, Doas: p.Doas}
+}
+
+func macDenialsView(d *secMacDenialsData) *SecurityMacDenialsView {
+	v := &SecurityMacDenialsView{LSM: d.LSM, Mode: d.Mode, Total: d.Total, Truncated: d.Truncated, Denials: []SecurityMacDenialView{}}
+	for _, x := range d.Denials {
+		v.Denials = append(v.Denials, SecurityMacDenialView(x))
+	}
+	slices.SortStableFunc(v.Denials, func(a, b SecurityMacDenialView) int { return cmp.Compare(b.Count, a.Count) })
+	return v
+}
+
+// fileAccessView is nil for an agent that does not send perm_changes, so
+// the tab shows nothing rather than "no changes".
+func fileAccessView(f *secFileAccessData) *SecurityFileAccessView {
+	if f.PermChanges == nil {
+		return nil
+	}
+	v := &SecurityFileAccessView{PermChanges: []SecurityFileHitView{}}
+	for _, h := range f.PermChanges {
+		v.PermChanges = append(v.PermChanges, SecurityFileHitView(h))
+	}
+	slices.SortStableFunc(v.PermChanges, func(a, b SecurityFileHitView) int { return cmp.Compare(b.Count, a.Count) })
+	return v
+}
+
 func processesView(p *secProcessData) *SecurityProcessesView {
-	v := &SecurityProcessesView{Zombies: max(p.Zombies, 0), Stuck: p.Stuck, LongRunning: p.LongRunning, HighMem: []SecurityHighMemView{}}
+	v := &SecurityProcessesView{Zombies: max(p.Zombies, 0), Stuck: p.Stuck, LongRunning: p.LongRunning, HighMem: []SecurityHighMemView{},
+		Threads: p.Threads, HighThreads: []SecurityHighThreadsView{}}
 	for _, h := range p.HighMem {
-		v.HighMem = append(v.HighMem, SecurityHighMemView{Comm: h.Comm, Exe: h.Exe, RssMB: h.RSSMB, User: h.User})
+		v.HighMem = append(v.HighMem, SecurityHighMemView{Comm: h.Comm, Exe: h.Exe, RssMB: h.RSSMB, User: h.User, Threads: h.Threads})
+	}
+	for _, h := range p.HighThreads {
+		v.HighThreads = append(v.HighThreads, SecurityHighThreadsView(h))
 	}
 	return v
 }
@@ -229,6 +337,8 @@ func (s *SecurityStore) Overview(ctx context.Context, hostID string, now time.Ti
 			return nil, fmt.Errorf("latest detail: %w", err)
 		}
 		view.Processes, view.Connections = detail.Processes, detail.Connections
+		view.AuditRulesVersion = detail.AuditRulesVersion
+		view.Privesc, view.MacDenials, view.FileAccess = detail.Privesc, detail.MacDenials, detail.FileAccess
 		out.Latest = view
 	}
 
@@ -313,7 +423,7 @@ func rawOrEmpty(b []byte) json.RawMessage {
 func acceptableEvent(typ string, evidence []byte) bool {
 	switch typ {
 	case "new_listener", "new_auth_source", "config_drift", "password_change", "new_outbound",
-		"ssh_key_change", "unit_change", "new_kernel_module", "kernel_taint", "setuid_change":
+		"ssh_key_change", "unit_change", "new_kernel_module", "kernel_taint", "setuid_change", "mac_denial":
 		return true
 	case "suspicious_process":
 		var e struct {
@@ -444,6 +554,9 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 		Boot    string `json:"boot"`
 		Caps    string `json:"caps"`
 		Link    string `json:"link"`
+		Lsm     string `json:"lsm"`
+		Profile string `json:"profile"`
+		Op      string `json:"op"`
 	}
 	if err := json.Unmarshal(ev.Evidence, &e); err != nil {
 		return "", "", ErrSecurityNotAcceptable
@@ -501,6 +614,11 @@ func baselineEntry(ev db.HostSecurityEvent) (kind, key string, err error) {
 			return "", "", ErrSecurityNotAcceptable
 		}
 		return "module", "taint:" + e.Boot + ":" + e.Bits, nil
+	case "mac_denial":
+		if !macLSMs[e.Lsm] || e.Lsm == "none" || errors.Join(checkStr("profile", e.Profile), checkStr("op", e.Op), checkStr("comm", e.Comm)) != nil {
+			return "", "", ErrSecurityNotAcceptable
+		}
+		return "mac_denial", macDenialKey(e.Lsm, e.Profile, e.Op, e.Comm), nil
 	}
 	return "", "", ErrSecurityNotAcceptable
 }
@@ -563,6 +681,10 @@ func (s *SecurityStore) ChangeBaselineKey(ctx context.Context, hostID, kind, key
 				// Forget that check's hash so its full data comes back and the
 				// removed entry is noticed if it is still there.
 				err = q.ClearHostSecurityAcceptedHash(ctx, db.ClearHostSecurityAcceptedHashParams{HostID: hostID, Collector: collector})
+			}
+			if err == nil && n > 0 && kind == "listener" {
+				// A port no longer known is no longer expected.
+				_, err = q.ResolveHostSecurityEvent(ctx, db.ResolveHostSecurityEventParams{HostID: hostID, ConditionKey: "lmiss:" + hostID + ":" + key})
 			}
 		}
 		if err != nil {

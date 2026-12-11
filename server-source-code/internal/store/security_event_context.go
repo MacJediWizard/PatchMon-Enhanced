@@ -75,10 +75,14 @@ const (
 )
 
 // factTypes are the events facts are shown for; hintTypes may also get an AI hint.
+// Facts describe what Accept would add, so only acceptable events are here:
+// of the detection events that is mac_denial. listener_missing,
+// config_perm_change and sensitive_file_change have nothing to accept.
 var (
 	factTypes = map[string]bool{
 		"new_outbound": true, "new_listener": true, "ssh_key_change": true,
 		"unit_change": true, "new_kernel_module": true, "setuid_change": true,
+		"mac_denial": true,
 	}
 	hintTypes = map[string]bool{"new_outbound": true, "new_listener": true}
 )
@@ -95,6 +99,8 @@ var persistenceKinds = map[string][2]string{
 	"unit":    {"systemd unit", "systemd units"},
 	"module":  {"kernel module", "kernel modules"},
 	"setuid":  {"setuid program", "setuid programs"},
+	// mac_denial is not persistence, but uses the same accept wording.
+	"mac_denial": {"security module denial", "security module denials"},
 }
 
 // farContainer is one running container publishing a port.

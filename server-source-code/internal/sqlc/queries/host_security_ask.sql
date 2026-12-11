@@ -61,12 +61,17 @@ ORDER BY security_updates DESC, host_name, hp.host_id
 LIMIT sqlc.arg(row_limit)::INT;
 
 -- name: AskEvents :many
--- Only the whitelisted evidence fields user (stored hashed), path and scope.
+-- Only the whitelisted evidence fields user (stored hashed), path and scope,
+-- plus the port key of listener_missing and the profile/op/program of mac_denial.
 SELECT e.id AS event_id, e.host_id, COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)::TEXT AS host_name,
        e.type, e.severity, e.first_seen, e.last_seen, e.count, e.resolved_at,
        COALESCE(e.evidence->>'user', '')::TEXT AS ev_user,
        COALESCE(e.evidence->>'path', '')::TEXT AS ev_path,
-       COALESCE(e.evidence->>'scope', '')::TEXT AS ev_scope
+       COALESCE(e.evidence->>'scope', '')::TEXT AS ev_scope,
+       (CASE e.type
+          WHEN 'listener_missing' THEN COALESCE(e.evidence->>'key', '')
+          WHEN 'mac_denial' THEN concat_ws(' ', e.evidence->>'lsm', e.evidence->>'profile', e.evidence->>'op', e.evidence->>'comm')
+          ELSE '' END)::TEXT AS ev_detail
 FROM host_security_events e
 JOIN hosts h ON h.id = e.host_id
 WHERE (sqlc.arg(all_hosts)::BOOLEAN OR e.host_id = ANY(sqlc.arg(host_ids)::TEXT[]))
@@ -201,3 +206,19 @@ FROM hosts WHERE id = ANY(sqlc.arg(ids)::TEXT[]);
 
 -- name: AskGroupsExist :many
 SELECT id, name FROM host_groups WHERE id = ANY(sqlc.arg(ids)::TEXT[]);
+
+-- name: AskMetricTotals :many
+-- Per-host sum of one report metric (su_count, mac_denials_total) over
+-- reports that carry it. Reports from agents that do not send it are skipped.
+SELECT r.host_id, COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)::TEXT AS host_name,
+       SUM((r.metrics->>sqlc.arg(metric)::TEXT)::DOUBLE PRECISION)::INT AS total,
+       MAX(r.collected_at)::TIMESTAMP AS last_seen
+FROM host_security_reports r
+JOIN hosts h ON h.id = r.host_id
+WHERE (sqlc.arg(all_hosts)::BOOLEAN OR r.host_id = ANY(sqlc.arg(host_ids)::TEXT[]))
+  AND r.collected_at >= sqlc.arg(since)::TIMESTAMP
+  AND jsonb_typeof(r.metrics->sqlc.arg(metric)::TEXT) = 'number'
+  AND (r.metrics->>sqlc.arg(metric)::TEXT)::DOUBLE PRECISION > 0
+GROUP BY r.host_id, h.friendly_name, h.hostname, h.id
+ORDER BY total DESC, r.host_id
+LIMIT sqlc.arg(row_limit)::INT;

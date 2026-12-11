@@ -4,16 +4,21 @@ package security
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/process"
+	"golang.org/x/sys/windows"
 
 	"patchmon-agent/pkg/models"
 )
@@ -37,6 +42,7 @@ var unsupportedChecks = map[string]string{
 	SystemdUnits:  "systemd units are not checked on Windows",
 	KernelModules: "kernel modules are not checked on Windows",
 	Setuid:        "setuid files do not exist on Windows",
+	MACDenials:    "SELinux and AppArmor are Linux only",
 }
 
 // windowsHost collects listeners from the TCP and UDP tables, process
@@ -180,9 +186,22 @@ func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error
 	}
 	now := time.Now()
 	ps := &ProcessStats{Total: len(procs), HighFD: []HighFD{}}
+	threads := threadCounts()
+	for _, n := range threads {
+		ps.Threads += n
+	}
 	for _, p := range procs {
 		if systemPID(p.Pid) {
 			continue
+		}
+		nt := threads[uint32(p.Pid)]
+		if nt > highThreadFloor {
+			name, _ := p.NameWithContext(ctx)
+			ht := HighThread{Comm: cleanString(name), Threads: nt}
+			if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" {
+				ht.Exe = cleanString(aliasHome(slashPath(exe, true), env.Salt))
+			}
+			ps.HighThreads = append(ps.HighThreads, ht)
 		}
 		if created, err := p.CreateTimeWithContext(ctx); err == nil &&
 			time.Duration(ageS(created, now))*time.Second >= longRunningAge {
@@ -190,7 +209,7 @@ func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error
 		}
 		if mi, err := p.MemoryInfoWithContext(ctx); err == nil && mi != nil && mi.RSS >= highMemFloor {
 			name, _ := p.NameWithContext(ctx)
-			hm := HighMem{Comm: cleanString(name), RSSMB: rssMB(mi.RSS)}
+			hm := HighMem{Comm: cleanString(name), RSSMB: rssMB(mi.RSS), Threads: nt}
 			if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" {
 				hm.Exe = cleanString(aliasHome(slashPath(exe, true), env.Salt))
 			}
@@ -206,11 +225,30 @@ func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error
 			continue
 		}
 		name, _ := p.NameWithContext(ctx)
-		ps.HighFD = append(ps.HighFD, HighFD{Name: cleanString(name), FDs: int(n)})
+		ps.HighFD = append(ps.HighFD, HighFD{Name: cleanString(name), FDs: int(n), Threads: nt})
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
 	ps.HighMem = finishHighMem(ps.HighMem)
+	ps.HighThreads = finishHighThreads(ps.HighThreads)
 	return ps, nil
+}
+
+// threadCounts maps each process ID to its thread count from one toolhelp
+// snapshot (gopsutil takes a snapshot per process). It is nil when the
+// snapshot fails, so threads are then left out.
+func threadCounts() map[uint32]int {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = windows.CloseHandle(snap) }()
+	out := map[uint32]int{}
+	var e windows.ProcessEntry32
+	e.Size = uint32(unsafe.Sizeof(e))
+	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		out[e.ProcessID] = int(e.Threads)
+	}
+	return out
 }
 
 // processTree applies the pattern table to every process. Image names come
@@ -254,4 +292,18 @@ func (windowsHost) processTree(ctx context.Context, env Env) (*ProcessTreeStats,
 	}
 	hash := func(n procNode) string { return fileSHA256Max(n.Exe, maxExeHash) }
 	return classify(nodes, env, user, hash, true), nil
+}
+
+// fileSHA256 is the sha256 of the first maxConfigLen bytes of p.
+func fileSHA256(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxConfigLen)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

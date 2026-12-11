@@ -42,11 +42,17 @@ const (
 	IncidentListener     = "listener"      // the same new listening port and program
 	IncidentSSHKey       = "ssh_key"       // the same new SSH login key (by fingerprint)
 	IncidentSetuid       = "setuid"        // the same privileged program (path and sha256)
+	IncidentPermChange   = "perm_change"   // the same file given the same mode and owner
 )
 
 // incidentEventTypes are the event types that can be shared across hosts.
+// Of the detection events only config_perm_change is: its new mode and owner
+// on one path are specific. listener_missing on several hosts is an outage
+// or maintenance, mac_denial groups repeat fleet-wide after a policy or
+// package update, and sensitive_file_change has no content hash, so the same
+// path and program on two hosts says nothing about a shared cause.
 var incidentEventTypes = []string{"brute_force", "tmp_exec", "config_drift", "new_listener", "suspicious_process",
-	"ssh_key_change", "unit_change", "setuid_change"}
+	"ssh_key_change", "unit_change", "setuid_change", "config_perm_change"}
 
 // incidentIndicator returns what an event could share with the same event on
 // another host. ok is false when the event says too little to tell two hosts
@@ -80,6 +86,11 @@ func incidentIndicator(eventType string, evidence []byte) (kind, indicator strin
 	case "setuid_change":
 		if p, sha := str("path"), str("sha256"); p != "" && sha != "" {
 			kind, indicator = IncidentSetuid, p+"@"+sha
+		}
+	case "config_perm_change":
+		// The owner may name a person, so only its hash is shared.
+		if p, mode, owner := str("path"), str("mode"), str("owner"); p != "" && (mode != "" || owner != "") {
+			kind, indicator = IncidentPermChange, p+"@"+mode+":"+h16(owner)
 		}
 	case "ssh_key_change":
 		// Users are salted per host, so the fingerprints are what hosts share.

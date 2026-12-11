@@ -25,6 +25,7 @@ func kinfoRecord(t *testing.T, pid, ppid int32, comm string, stat, flag, tdflags
 	setNum(v.FieldByName("Flag"), flag)
 	setNum(v.FieldByName("Tdflags"), tdflags)
 	setNum(v.FieldByName("Rssize"), rssPages)
+	setNum(v.FieldByName("Numthreads"), int64(pid)+1) // a distinct count per record
 	setNum(v.FieldByName("Start").FieldByName("Sec"), sec)
 	setNum(v.FieldByName("Start").FieldByName("Usec"), 250000)
 	var b bytes.Buffer
@@ -60,7 +61,7 @@ func TestParseKinfoProcs(t *testing.T) {
 	}
 	n := ps[1]
 	if n.pid != 900 || n.ppid != 1 || n.comm != "nginx" || n.uid != 1001 ||
-		n.startMS != 1_700_000_000_250 || n.rss != 4096<<20 || n.diskWait() {
+		n.startMS != 1_700_000_000_250 || n.rss != 4096<<20 || n.threads != 901 || n.diskWait() {
 		t.Errorf("nginx %+v", n)
 	}
 	if !ps[2].diskWait() || !ps[3].zombie() {

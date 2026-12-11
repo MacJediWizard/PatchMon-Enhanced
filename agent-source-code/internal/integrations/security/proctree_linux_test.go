@@ -136,10 +136,10 @@ func TestProcHostProcessesG1(t *testing.T) {
 		return res.Data.(*ProcessStats)
 	}
 	ps := run()
-	if ps.Total != 10 || ps.Zombies != 1 || ps.LongRunning != 2 || ps.Stuck != 0 {
+	if ps.Total != 10 || ps.Zombies != 1 || ps.LongRunning != 2 || ps.Stuck != 0 || ps.Threads != 10 {
 		t.Errorf("first scan %+v", ps)
 	}
-	if len(ps.HighMem) != 1 || ps.HighMem[0] != (HighMem{Comm: "nginx", Exe: "/usr/sbin/nginx", RSSMB: 2048, User: HashUser(salt, uidName(0))}) {
+	if len(ps.HighMem) != 1 || ps.HighMem[0] != (HighMem{Comm: "nginx", Exe: "/usr/sbin/nginx", RSSMB: 2048, User: HashUser(salt, uidName(0)), Threads: 1}) {
 		t.Errorf("high_mem %+v", ps.HighMem)
 	}
 	// Still in disk wait on the next scan: stuck.
@@ -175,14 +175,14 @@ func TestProcHostProcessTreeMissingProc(t *testing.T) {
 func TestParseProcStat(t *testing.T) {
 	full := statLine(42, "a ) b (c", "D", 7, pfKthread|4, 12345, 678)
 	s, ok := parseProcStat(full)
-	if !ok || s.state != "D" || s.ppid != 7 || s.flags != pfKthread|4 || s.start != 12345 || s.rss != 678 || !s.full {
+	if !ok || s.state != "D" || s.ppid != 7 || s.flags != pfKthread|4 || s.start != 12345 || s.rss != 678 || s.threads != 1 || !s.full {
 		t.Errorf("full %+v", s)
 	}
 	if !s.kernelThread(42) {
 		t.Error("PF_KTHREAD not seen")
 	}
 	s, ok = parseProcStat("100 (sshd) S 1 100 100")
-	if !ok || s.state != "S" || s.ppid != 1 || s.full {
+	if !ok || s.state != "S" || s.ppid != 1 || s.threads != 0 || s.full {
 		t.Errorf("short %+v", s)
 	}
 	if s.kernelThread(100) {
@@ -190,6 +190,14 @@ func TestParseProcStat(t *testing.T) {
 	}
 	if s, _ := parseProcStat("3 (kworker/0:0) I 2 0 0"); !s.kernelThread(3) {
 		t.Error("child of kthreadd not seen as a kernel thread")
+	}
+	// num_threads is the eighteenth field after the name; it is read even
+	// when the line stops before rss.
+	if s, _ := parseProcStat("9 (java) S 1 9 9 0 -1 0 0 0 0 0 1 1 0 0 20 0 2048 0"); s.threads != 2048 || s.full {
+		t.Errorf("threads %+v", s)
+	}
+	if s, _ := parseProcStat("9 (java) S 1 9 9 0 -1 0 0 0 0 0 1 1 0 0 20 0 x 0"); s.threads != 0 {
+		t.Errorf("bad threads %+v", s)
 	}
 	for _, bad := range []string{"", "1 sshd S", "1 (sshd)", "1 (sshd)   "} {
 		if _, ok := parseProcStat(bad); ok {

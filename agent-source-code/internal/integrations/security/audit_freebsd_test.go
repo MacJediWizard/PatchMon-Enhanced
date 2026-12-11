@@ -107,6 +107,8 @@ const (
 	evOpenRead  = 72
 	evOpenWrite = 75
 	evRename    = 42
+	evChmod     = 10
+	evFchmodW   = 999 // in fm and fw: a write
 )
 
 const testAuditEvent = `# audit_event fixture
@@ -115,6 +117,8 @@ const testAuditEvent = `# audit_event fixture
 42:AUE_RENAME:rename:fc,fd
 72:AUE_OPEN_R:open - read:fr
 75:AUE_OPEN_W:open - write:fw
+10:AUE_CHMOD:chmod(2):fm
+999:AUE_TEST_FMFW:test:fm,fw
 bogus line
 `
 
@@ -140,7 +144,7 @@ func TestParseAuditControl(t *testing.T) {
 
 func TestParseEventClasses(t *testing.T) {
 	got := parseEventClasses(strings.NewReader(testAuditEvent))
-	want := map[uint16]bool{evRename: true, evOpenWrite: true}
+	want := map[uint16]string{evRename: OpWrite, evOpenWrite: OpWrite, evChmod: OpAttr, evFchmodW: OpWrite}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -361,20 +365,30 @@ func TestBSMAuditChecks(t *testing.T) {
 		bsmRec(0x14, evOpenRead, tokPath("/etc/master.passwd"), tokSubject32(0, 0, 400), tokReturn32(0)), // a read: not counted
 		bsmRec(0x14, evOpenWrite, tokPath("/etc/hosts"), tokSubject32(0, 0, 400), tokReturn32(0)),        // not watched
 		bsmRec(0x14, evOpenWrite, tokPath("/root/.ssh/authorized_keys"), tokSubject32(1001, 1001, 400), tokReturn32(1)),
-		bsmRec(0x14, evOpenWrite, []byte{0xee}, tokPath("/etc/passwd")), // unknown token first: no subject
+		bsmRec(0x14, evOpenWrite, []byte{0xee}, tokPath("/etc/passwd")),                                          // unknown token first: no subject
+		bsmRec(0x14, evChmod, tokPath("/etc/master.passwd"), tokSubject32(0, 0, 400), tokReturn32(0)),            // a watched file's mode: attr
+		bsmRec(0x14, evChmod, tokPath("/usr/local/bin/tool"), tokSubject32(1001, 1001, 400), tokReturn32(0)),     // a perm change
+		bsmRec(0x14, evChmod, tokPath("/usr/local/bin/tool"), tokSubject32(0, 0, 400), tokReturn32(0)),           // no login user: left out
+		bsmRec(0x14, evChmod, tokPath("/usr/local/bin/tool"), tokSubject32(1001, 1001, 400), tokReturn32(1)),     // failed: left out
+		bsmRec(0x14, evOpenWrite, tokPath("/usr/local/bin/tool"), tokSubject32(1001, 1001, 400), tokReturn32(0)), // a write: not a perm change
 	)
 	f.now = f.now.Add(5 * time.Minute)
 	check := func(res map[string]Result) {
 		t.Helper()
-		if p := res[Privesc].Data.(PrivescStats); p.Count != 2 {
+		if p := res[Privesc].Data.(PrivescStats); p != (PrivescStats{Count: 2, Sudo: 1, Su: 1}) {
 			t.Errorf("privesc = %+v, want 2", p)
 		}
 		wantHits := []FileHit{
-			{Path: "/etc/master.passwd", Exe: "/usr/bin/vi", User: userHash(salt, 0), Count: 2},
-			{Path: "/root/.ssh/authorized_keys", Exe: "/usr/bin/vi", User: userHash(salt, 1001), Count: 1},
+			{Path: "/etc/master.passwd", Exe: "/usr/bin/vi", User: userHash(salt, 0), Op: OpWrite, Count: 2},
+			{Path: "/etc/master.passwd", Exe: "/usr/bin/vi", User: userHash(salt, 0), Op: OpAttr, Count: 1},
+			{Path: "/root/.ssh/authorized_keys", Exe: "/usr/bin/vi", User: userHash(salt, 1001), Op: OpWrite, Count: 1},
 		}
 		if got := res[FileAccess].Data.(FileAccessStats).Hits; !reflect.DeepEqual(got, wantHits) {
 			t.Errorf("file hits:\n got  %+v\n want %+v", got, wantHits)
+		}
+		wantPerm := []PermChange{{Path: "/usr/local/bin/tool", Exe: "/usr/bin/vi", User: userHash(salt, 1001), Op: OpAttr, Count: 1}}
+		if got := res[FileAccess].Data.(FileAccessStats).PermChanges; !reflect.DeepEqual(got, wantPerm) {
+			t.Errorf("perm changes:\n got  %+v\n want %+v", got, wantPerm)
 		}
 		sum := sha256.Sum256([]byte("#!/bin/sh\necho hi\n"))
 		wantExecs := []TmpExecHit{

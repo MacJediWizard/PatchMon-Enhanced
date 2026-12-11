@@ -9,10 +9,11 @@ import (
 // storeEventTypes mirrors every event type the store raises (the secEvent
 // literals in internal/store).
 var storeEventTypes = []string{
-	"attacker_contact", "brute_force", "config_drift", "config_world_writable", "kernel_taint",
-	"new_auth_source", "new_kernel_module", "new_listener", "new_outbound", "password_change",
-	"persistence_note", "privesc_anomaly", "salt_rotated", "setuid_change", "ssh_key_change",
-	"suspicious_process", "tmp_exec", "unit_change",
+	"attacker_contact", "brute_force", "config_drift", "config_perm_change", "config_world_writable",
+	"kernel_taint", "listener_missing", "mac_denial", "new_auth_source", "new_kernel_module",
+	"new_listener", "new_outbound", "password_change", "persistence_note", "privesc_anomaly",
+	"salt_rotated", "sensitive_file_change", "setuid_change", "ssh_key_change", "suspicious_process",
+	"tmp_exec", "unit_change",
 }
 
 func TestEventStageTable(t *testing.T) {
@@ -35,6 +36,8 @@ func TestEventStageTable(t *testing.T) {
 		"password_change": StageAccount, "new_listener": StageExposure, "new_outbound": StageOutbound,
 		"attacker_contact": StageBadContact, "config_world_writable": StageContext, "kernel_taint": StageContext,
 		"persistence_note": StageContext, "salt_rotated": StageContext, "something_new": StageContext,
+		"listener_missing": StageContext, "mac_denial": StageContext, "config_perm_change": StageContext,
+		"sensitive_file_change": StageContext,
 	}
 	for typ, s := range want {
 		if got := EventStage(typ, ""); got != s {
@@ -59,8 +62,10 @@ func TestEventStageConfigDriftByPath(t *testing.T) {
 		"/etc/pam.d/sshd":            StageLoginRules,
 	}
 	for p, s := range want {
-		if got := EventStage("config_drift", p); got != s {
-			t.Errorf("%s: %s want %s", p, got, s)
+		for _, typ := range []string{"config_drift", "config_perm_change", "sensitive_file_change"} {
+			if got := EventStage(typ, p); got != s {
+				t.Errorf("%s %s: %s want %s", typ, p, got, s)
+			}
 		}
 	}
 }

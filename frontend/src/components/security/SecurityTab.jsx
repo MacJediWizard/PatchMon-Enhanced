@@ -8,9 +8,11 @@ import {
 	RefreshCw,
 	ShieldCheck,
 	Trash2,
+	Unplug,
 	X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useConfirm } from "../../contexts/ConfirmContext";
 import { useToast } from "../../contexts/ToastContext";
 import {
 	adminHostsAPI,
@@ -18,7 +20,11 @@ import {
 	formatRelativeTime,
 } from "../../utils/api";
 import { HostAiHistory } from "./AiInsights";
-import { AUDIT_RULES, AUDIT_RULES_PATH } from "./auditRules";
+import {
+	AUDIT_RULES,
+	AUDIT_RULES_PATH,
+	AUDIT_RULES_VERSION,
+} from "./auditRules";
 import { ConfigDiff } from "./ConfigDiff";
 import { EventContext } from "./EventContext";
 import { HostHealthCard } from "./HostHealthCard";
@@ -39,6 +45,7 @@ import {
 	TONE_CLASSES,
 } from "./securityLabels";
 import { Badge, Card, ProcessChain } from "./ui";
+import { WatchedFilesCard } from "./WatchedFiles";
 
 // How often, and for how long, to ask about an auditd install still running.
 const AUDITD_POLL_MS = 3000;
@@ -337,6 +344,7 @@ const CONTEXT_TYPES = new Set([
 	"unit_change",
 	"new_kernel_module",
 	"setuid_change",
+	"mac_denial",
 ]);
 
 // Event types whose captured file change "What changed?" shows.
@@ -349,6 +357,7 @@ function EventRow({
 	busy,
 	onAccept,
 	onResolve,
+	onStopExpecting,
 	focusEventId,
 }) {
 	const open = !event.resolved_at;
@@ -436,7 +445,19 @@ function EventRow({
 				)}
 			</div>
 			{canManage && open && (
-				<div className="flex gap-2">
+				<div className="flex flex-wrap gap-2">
+					{event.type === "listener_missing" && onStopExpecting && (
+						<button
+							type="button"
+							className="btn-outline inline-flex items-center gap-1 text-xs"
+							disabled={busy}
+							title="Forget this port so a closed port no longer raises events"
+							onClick={() => onStopExpecting(event)}
+						>
+							<Unplug className="h-3 w-3" />
+							Stop expecting this port
+						</button>
+					)}
 					{event.acceptable && (
 						<button
 							type="button"
@@ -675,6 +696,12 @@ export function ActivityCard({ latest }) {
 	if (!procs && !conns) return null;
 
 	const highMem = Array.isArray(procs?.high_mem) ? procs.high_mem : [];
+	const highThreads = Array.isArray(procs?.high_threads)
+		? procs.high_threads
+		: [];
+	// Thread counts come from newer agents only; without them the column
+	// and the tile stay hidden rather than showing 0.
+	const memThreads = highMem.some((p) => num(p.threads) !== null);
 	const peers = Array.isArray(conns?.peers) ? conns.peers : [];
 	const counts = procs
 		? [
@@ -694,6 +721,16 @@ export function ActivityCard({ latest }) {
 					"Long-running programs",
 				],
 				["Using over 1 GB", highMem.length, "Programs using a lot of memory"],
+				[
+					"All threads",
+					num(procs.threads),
+					"Threads across all running programs",
+				],
+				[
+					"Over 1000 threads",
+					Array.isArray(procs.high_threads) ? highThreads.length : null,
+					"Programs running very many threads",
+				],
 			].filter(([, v]) => v !== null)
 		: [];
 
@@ -735,6 +772,9 @@ export function ActivityCard({ latest }) {
 								<tr className="text-left text-xs text-secondary-500 dark:text-secondary-400">
 									<th className="py-1 pr-4 font-medium">Program</th>
 									<th className="py-1 pr-4 font-medium">Memory</th>
+									{memThreads && (
+										<th className="py-1 pr-4 font-medium">Threads</th>
+									)}
 									<th className="py-1 font-medium">User code</th>
 								</tr>
 							</thead>
@@ -758,6 +798,13 @@ export function ActivityCard({ latest }) {
 												? `${Math.round(p.rss_mb).toLocaleString()} MB`
 												: "?"}
 										</td>
+										{memThreads && (
+											<td className="py-1 pr-4">
+												{num(p.threads) !== null
+													? p.threads.toLocaleString()
+													: "?"}
+											</td>
+										)}
 										<td className="py-1 font-mono text-xs">{p.user ?? ""}</td>
 									</tr>
 								))}
@@ -767,8 +814,55 @@ export function ActivityCard({ latest }) {
 				</div>
 			)}
 
+			{highThreads.length > 0 && (
+				<div className="mt-4">
+					<h4 className="text-sm font-medium text-secondary-900 dark:text-white">
+						Running very many threads
+					</h4>
+					<div className="mt-2 overflow-x-auto">
+						<table className="min-w-full text-sm">
+							<thead>
+								<tr className="text-left text-xs text-secondary-500 dark:text-secondary-400">
+									<th className="py-1 pr-4 font-medium">Program</th>
+									<th className="py-1 font-medium">Threads</th>
+								</tr>
+							</thead>
+							<tbody className="divide-y divide-secondary-100 dark:divide-secondary-700">
+								{highThreads.map((p, i) => (
+									<tr
+										// biome-ignore lint/suspicious/noArrayIndexKey: rows have no id
+										key={i}
+										className="text-secondary-700 dark:text-secondary-200"
+									>
+										<td className="py-1 pr-4">
+											<span className="font-mono">{p.comm ?? "?"}</span>
+											{p.exe && p.exe !== p.comm && (
+												<span className="ml-2 break-all text-xs text-secondary-500">
+													{p.exe}
+												</span>
+											)}
+										</td>
+										<td className="py-1">
+											{num(p.threads) !== null
+												? p.threads.toLocaleString()
+												: "?"}
+										</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			)}
+
 			{conns && (
-				<div className={counts.length > 0 || highMem.length > 0 ? "mt-4" : ""}>
+				<div
+					className={
+						counts.length > 0 || highMem.length > 0 || highThreads.length > 0
+							? "mt-4"
+							: ""
+					}
+				>
 					<h4 className="text-sm font-medium text-secondary-900 dark:text-white">
 						Outbound connections
 						{num(conns.total) !== null && (
@@ -829,12 +923,168 @@ export function ActivityCard({ latest }) {
 	);
 }
 
+const LSM_LABELS = { apparmor: "AppArmor", selinux: "SELinux" };
+
+function MiniTable({ title, note, headers, rows }) {
+	return (
+		<div className="mt-4">
+			<h4 className="text-sm font-medium text-secondary-900 dark:text-white">
+				{title}
+			</h4>
+			{note && (
+				<p className="mt-1 text-xs text-secondary-500 dark:text-secondary-400">
+					{note}
+				</p>
+			)}
+			{rows.length > 0 && (
+				<div className="mt-2 overflow-x-auto">
+					<table className="min-w-full text-sm">
+						<thead>
+							<tr className="text-left text-xs text-secondary-500 dark:text-secondary-400">
+								{headers.map((h) => (
+									<th key={h} className="py-1 pr-4 font-medium">
+										{h}
+									</th>
+								))}
+							</tr>
+						</thead>
+						<tbody className="divide-y divide-secondary-100 dark:divide-secondary-700">
+							{rows.map((cells, i) => (
+								<tr
+									// biome-ignore lint/suspicious/noArrayIndexKey: rows have no id
+									key={i}
+									className="text-secondary-700 dark:text-secondary-200"
+								>
+									{cells.map((c, j) => (
+										<td
+											// biome-ignore lint/suspicious/noArrayIndexKey: fixed columns
+											key={j}
+											className="py-1 pr-4 break-all font-mono text-xs"
+										>
+											{c}
+										</td>
+									))}
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</div>
+			)}
+		</div>
+	);
+}
+
+const program = (comm, exe) =>
+	[comm, exe && exe !== comm ? exe : ""].filter(Boolean).join(" ") || "?";
+
+// AuditActivityCard shows the latest report's admin command split, security
+// module denials and permission changes to sensitive files. Each part shows
+// only what the agent sent: an older agent's privesc report is a total with
+// no split, and it sends no denials or permission changes at all. No user
+// names are shown.
+export function AuditActivityCard({ latest }) {
+	const privesc =
+		latest?.privesc && typeof latest.privesc === "object"
+			? latest.privesc
+			: null;
+	const mac =
+		latest?.mac_denials && typeof latest.mac_denials === "object"
+			? latest.mac_denials
+			: null;
+	const perms = Array.isArray(latest?.file_access?.perm_changes)
+		? latest.file_access.perm_changes
+		: null;
+	if (!privesc && !mac && !perms) return null;
+
+	const tiles = privesc
+		? [
+				["All admin commands", num(privesc.count)],
+				["sudo", num(privesc.sudo)],
+				["su", num(privesc.su)],
+				["pkexec", num(privesc.pkexec)],
+				["doas", num(privesc.doas)],
+			].filter(([, v]) => v !== null)
+		: [];
+	const denials = Array.isArray(mac?.denials) ? mac.denials : [];
+	const lsm = LSM_LABELS[mac?.lsm] ?? mac?.lsm ?? "Security module";
+	const macTotal = num(mac?.total) ?? denials.length;
+
+	return (
+		<Card title="Admin commands and file access">
+			{tiles.length > 0 && (
+				<>
+					<h4 className="text-sm font-medium text-secondary-900 dark:text-white">
+						Admin commands since the last report
+					</h4>
+					<dl className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-5">
+						{tiles.map(([label, value]) => (
+							<div
+								key={label}
+								className="rounded border border-secondary-200 p-2 dark:border-secondary-600"
+							>
+								<dt className="text-xs text-secondary-500 dark:text-secondary-400">
+									{label}
+								</dt>
+								<dd className="text-lg font-semibold text-secondary-900 dark:text-white">
+									{value}
+								</dd>
+							</div>
+						))}
+					</dl>
+				</>
+			)}
+
+			{mac && (
+				<MiniTable
+					title={`${lsm} denials${mac.mode ? ` (${mac.mode})` : ""}: ${macTotal}`}
+					note={
+						denials.length === 0
+							? "No denials in the latest report."
+							: mac.truncated
+								? `Showing the ${denials.length} most frequent; the agent left out the rest.`
+								: ""
+					}
+					headers={["Profile", "Action", "Program", "Target", "Count"]}
+					rows={denials.map((d) => [
+						d.profile || "?",
+						[d.op, d.denied && `(${d.denied})`].filter(Boolean).join(" ") ||
+							"?",
+						program(d.comm, d.exe),
+						d.target || "?",
+						num(d.count) ?? "?",
+					])}
+				/>
+			)}
+
+			{perms && (
+				<MiniTable
+					title="Permission or owner changes to sensitive files"
+					note={perms.length === 0 ? "None in the latest report." : undefined}
+					headers={["File", "Program", "Count"]}
+					rows={perms.map((p) => [
+						p.path || "?",
+						p.exe || "?",
+						num(p.count) ?? "?",
+					])}
+				/>
+			)}
+		</Card>
+	);
+}
+
 function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 	const toast = useToast();
 	const { settings, latest } = overview;
 	const reasons = AUDIT_COLLECTORS.map((n) => latest?.checks?.[n])
 		.filter((c) => c && c.status !== "ok" && c.reason)
 		.map((c) => c.reason);
+	// Only a reported version below the built-in one is outdated; an agent
+	// that does not report it (older, or not Linux) is left alone.
+	const loadedVersion = latest?.audit_rules_version;
+	const outdated =
+		typeof loadedVersion === "number" &&
+		loadedVersion > 0 &&
+		loadedVersion < AUDIT_RULES_VERSION;
 	const copy = async () => {
 		try {
 			await navigator.clipboard.writeText(AUDIT_RULES);
@@ -869,7 +1119,11 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 							onClick={onInstall}
 						>
 							{installing && <RefreshCw className="h-4 w-4 animate-spin" />}
-							{installing ? "Installing…" : "Install auditd and rules"}
+							{installing
+								? "Installing…"
+								: outdated
+									? "Update audit rules"
+									: "Install auditd and rules"}
 						</button>
 					)}
 				</div>
@@ -895,6 +1149,16 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 				<code className="font-mono">lo,ex,fw,fm</code>. One-click install is
 				Linux only. Other systems do not have these checks.
 			</p>
+			{outdated && (
+				<div className="mt-3 flex items-start gap-2 text-sm text-warning-800 dark:text-warning-200">
+					<AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+					<span>
+						This host has version {loadedVersion} of the audit rules; version{" "}
+						{AUDIT_RULES_VERSION} adds newer checks. Update the rules to use
+						them.
+					</span>
+				</div>
+			)}
 			{reasons.length > 0 && (
 				<div className="mt-3 flex items-start gap-2 text-sm text-warning-800 dark:text-warning-200">
 					<AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
@@ -915,6 +1179,7 @@ function AuditRulesCard({ overview, canManage, installing, onInstall }) {
 
 export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 	const toast = useToast();
+	const confirm = useConfirm();
 	const queryClient = useQueryClient();
 	const [eventFilter, setEventFilter] = useState("");
 	const [showResolved, setShowResolved] = useState(false);
@@ -960,6 +1225,27 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 		},
 		onError,
 	});
+	const stopExpectingMutation = useMutation({
+		mutationFn: (eventId) =>
+			adminHostsAPI.stopExpectingSecurityListener(hostId, eventId),
+		onSuccess: () => {
+			toast.success("This port is no longer expected to listen");
+			refresh();
+		},
+		onError,
+	});
+	const stopExpecting = async (event) => {
+		const ev = event.evidence ?? {};
+		const port = `${String(ev.proto ?? "").toUpperCase() || "port"} ${ev.port ?? "?"}`;
+		const ok = await confirm({
+			title: `Stop expecting ${port}?`,
+			subtitle: "It is removed from this host's known-good listeners",
+			message: `${port}${ev.proc ? ` (${ev.proc})` : ""} is forgotten and this event is closed. If the port opens again, it is reported as a new listener.`,
+			confirmLabel: "Stop expecting",
+			variant: "danger",
+		});
+		if (ok) stopExpectingMutation.mutate(event.id);
+	};
 	const baselineMutation = useMutation({
 		mutationFn: (change) =>
 			adminHostsAPI.changeSecurityBaseline(hostId, change),
@@ -1037,7 +1323,10 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 
 	const { overview } = data;
 	const recommended = data.recommended ?? [];
-	const eventBusy = acceptMutation.isPending || resolveMutation.isPending;
+	const eventBusy =
+		acceptMutation.isPending ||
+		resolveMutation.isPending ||
+		stopExpectingMutation.isPending;
 
 	return (
 		<div className="space-y-6">
@@ -1092,8 +1381,11 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 						busy={eventBusy}
 						onAccept={(id) => acceptMutation.mutate(id)}
 						onResolve={(id) => resolveMutation.mutate(id)}
+						onStopExpecting={stopExpecting}
 					/>
 					<ActivityCard latest={overview.latest} />
+					<AuditActivityCard latest={overview.latest} />
+					<WatchedFilesCard hostId={hostId} canManage={canManage} />
 					<HostAiHistory hostId={hostId} />
 					<BaselineCard
 						keys={overview.baseline_keys ?? []}

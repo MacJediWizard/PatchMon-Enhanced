@@ -5,12 +5,13 @@ package askcat
 var (
 	SeverityValues  = []string{"any", "critical", "warning", "info"}
 	EventTypeValues = []string{"any",
-		"attacker_contact", "brute_force", "config_drift", "config_world_writable", "kernel_taint",
-		"new_auth_source", "new_kernel_module", "new_listener", "new_outbound", "password_change",
-		"persistence_note", "privesc_anomaly", "salt_rotated", "setuid_change", "ssh_key_change",
-		"suspicious_process", "tmp_exec", "unit_change"}
+		"attacker_contact", "brute_force", "config_drift", "config_perm_change", "config_world_writable",
+		"kernel_taint", "listener_missing", "mac_denial", "new_auth_source", "new_kernel_module",
+		"new_listener", "new_outbound", "password_change", "persistence_note", "privesc_anomaly",
+		"salt_rotated", "sensitive_file_change", "setuid_change", "ssh_key_change", "suspicious_process",
+		"tmp_exec", "unit_change"}
 	StateValues        = []string{"open", "resolved", "any"}
-	IncidentKindValues = []string{"any", "source_ip", "tmp_program", "config_change", "listener", "ssh_key", "setuid"}
+	IncidentKindValues = []string{"any", "source_ip", "tmp_program", "config_change", "listener", "ssh_key", "setuid", "perm_change"}
 	TierValues         = []string{"exposed_security", "exposed", "kernel_or_library", "local_only", "no_listener_linked", "unknown"}
 	PathKindValues     = []string{"any", "sshd", "sudoers", "pam", "cron", "preload", "unit"}
 	FlagValues         = []string{
@@ -37,6 +38,9 @@ const (
 	noteDiffs     = "Open goes to the host's Security tab, where the alert for each change shows the changed lines. At most 10 flags are recorded per change."
 	noteListening = "Listening is worked out from the program's package and linked libraries; it can miss services started by scripts."
 	noteAttackers = "Counts failed logins seen by the agent; addresses blocked earlier by a firewall do not appear."
+	noteMissing   = "A port is expected once it is accepted, pinned or learned; it is listed after 3 reports in a row without it."
+	noteMac       = "Counted from the audit log or the kernel journal. Denials while a profile is in complain or permissive mode are logged, not blocked."
+	noteSu        = "Only agents that count su apart from sudo report it; the privesc check needs auditd and the PatchMon audit rules."
 )
 
 func enum(name, label string, values []string, def string, required bool) Param {
@@ -100,6 +104,9 @@ func buildCatalogue() []Query {
 		{ID: "listeners_network_exposed", Title: "Ports open on a non-loopback address", Group: "Listening ports", Coverage: CoverSecurity, Check: CheckListeners, Note: noteListeners,
 			Words:   "Listening ports on a non-loopback address",
 			Columns: listenerCols},
+		{ID: "listeners_missing", Title: "Expected ports not listening", Group: "Listening ports", Coverage: CoverSecurity, Check: CheckListeners, Note: noteMissing,
+			Words:  "Expected ports not listening{+state} in the last {days} days",
+			Params: []Param{daysP, stateAnyP}, Columns: append([]Column{hostCol, col("port", "Port", "text")}, changeCols[1:]...)},
 		{ID: "peers_to_address", Title: "Connections to an address", Group: "Connections", Coverage: CoverSecurity, Check: CheckConnections, Note: notePeers,
 			Words:  "Connections to {address} in the last {days} days",
 			Params: []Param{req("address", "Address or network", KindAddress), peerDaysP}, Columns: peerCols},
@@ -134,6 +141,9 @@ func buildCatalogue() []Query {
 		{ID: "config_changes_to_path", Title: "Changes to a file", Group: "Config changes", Coverage: CoverSecurity, Check: CheckConfigs, Note: noteDiffs,
 			Words:  "Changes to {path} in the last {days} days",
 			Params: []Param{req("path", "Path", KindPath), daysP}, Columns: diffMetaCols},
+		{ID: "perm_changes_since", Title: "Permission or owner changes", Group: "Config changes", Coverage: CoverSecurity, Check: CheckConfigs,
+			Words:  "Watched files whose permissions or owner changed{+state} in the last {days} days",
+			Params: []Param{daysP, stateAnyP}, Columns: append([]Column{hostCol, col("path", "Path", "text")}, changeCols[1:]...)},
 		{ID: "ssh_key_changes_since", Title: "SSH key changes", Group: "SSH keys", Coverage: CoverSecurity, Check: CheckSSHKeys, Note: noteSSHKeys,
 			Words:  "SSH key changes{+state} in the last {days} days",
 			Params: []Param{daysP, stateAnyP},
@@ -159,6 +169,17 @@ func buildCatalogue() []Query {
 			Params: []Param{{Name: "path", Label: "Path", Kind: KindPath}},
 			Columns: []Column{hostCol, col("path", "Path", "text"), col("sha256", "SHA-256", "text"), col("caps", "Capabilities", "text"),
 				col("source", "Source", "text"), col("first_seen", "First seen", "time")}},
+		{ID: "mac_denials_since", Title: "New security module denials", Group: "Security module", Coverage: CoverSecurity, Check: CheckMacDenials, Note: noteMac,
+			Words:  "New SELinux or AppArmor denials{+state} in the last {days} days",
+			Params: []Param{daysP, stateAnyP}, Columns: append([]Column{hostCol, col("denial", "Denial", "text")}, changeCols[1:]...)},
+		{ID: "mac_denial_counts", Title: "Hosts with security module denials", Group: "Security module", Coverage: CoverSecurity, Check: CheckMacDenials, Note: noteMac,
+			Words:   "Hosts with SELinux or AppArmor denials in the last {days} days",
+			Params:  []Param{daysP},
+			Columns: []Column{hostCol, col("total", "Denials", "int"), col("last_seen", "Last report", "time")}},
+		{ID: "su_use", Title: "Hosts where su was used", Group: "Privilege use", Coverage: CoverSecurity, Check: CheckPrivesc, Note: noteSu,
+			Words:   "Hosts where su was used in the last {days} days",
+			Params:  []Param{daysP},
+			Columns: []Column{hostCol, col("total", "su runs", "int"), col("last_seen", "Last report", "time")}},
 		{ID: "incidents", Title: "Incidents", Group: "Incidents", Coverage: CoverSecurity,
 			Words: "Incidents{+incident_kind}{+status} seen in the last {days} days",
 			Params: []Param{enum("status", "State", StateValues, "open", false), enum("incident_kind", "Kind", IncidentKindValues, "any", false),

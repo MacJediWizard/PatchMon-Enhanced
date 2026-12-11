@@ -21,7 +21,9 @@ import (
 //     POSTs spend money, like /security/ai-brief; token responses omit AI
 //     hints, explanations, stories and incident AI titles so a script cannot
 //     act on AI text
-//   - PUT /hosts/{hostId}/security changes which checks a host runs
+//   - PUT /hosts/{hostId}/security changes which checks a host runs, and
+//     PUT /hosts/{hostId}/security/extra-paths changes which files it reads
+//   - /settings/security/extra-paths is a fleet-wide setting
 //
 // The security baseline, AI observation and compliance framework routes are
 // allowed: none of them spends money, changes a host as root, or sends data
@@ -92,6 +94,10 @@ var apiTokenRoutes = routeSet(
 	"POST /hosts/{hostId}/security/events/{eventId}/accept",
 	"POST /hosts/{hostId}/security/events/{eventId}/resolve",
 	"POST /hosts/{hostId}/security/baseline",
+	// Forgets an expected port: a baseline change plus a resolve, like the two above.
+	"POST /hosts/{hostId}/security/events/{eventId}/stop-expecting",
+	"GET /hosts/{hostId}/security/extra-paths",
+	"GET /hosts/{hostId}/security/files",
 	"GET /hosts/{hostId}/security/events/{eventId}/context",
 	"GET /hosts/{hostId}/security/patch-priority",
 	"GET /security/patch-priority",

@@ -12,7 +12,8 @@ import (
 	"testing"
 )
 
-const allKeysLoaded = "-w /usr/bin/sudo -p x -k pm_priv\n-w /etc/passwd -p wa -k pm_file\n-w /tmp -p x -k pm_tmpexec\n"
+const allKeysLoaded = "-w /usr/bin/sudo -p x -k pm_priv\n-w /usr/bin/su -p x -k pm_su\n-w /etc/passwd -p wa -k pm_file\n" +
+	"-a always,exit -S all -F dir=/etc -F perm=a -F auid>=1000 -F auid!=-1 -F key=pm_perm\n-w /tmp -p x -k pm_tmpexec\n"
 
 // fakeRun answers commands from a table keyed by the command line; a missing
 // entry is a program that is not installed.
@@ -39,8 +40,10 @@ func (f *fakeRun) run(_ context.Context, name string, args ...string) ([]byte, e
 func installHost(t *testing.T, loaded string) (*procHost, string) {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "etc/audit/rules.d"), 0o750); err != nil {
-		t.Fatal(err)
+	for _, d := range append([]string{"etc/audit/rules.d"}, auditPermDirs...) {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o750); err != nil {
+			t.Fatal(err)
+		}
 	}
 	h := newProcHost(root, nil, nil, "")
 	h.auditctl = fakeAuditctl(loaded, nil)
@@ -125,7 +128,7 @@ func TestInstallAuditRulesFailures(t *testing.T) {
 		{name: "locked old format", loaded: "No rules\n", answers: map[string]fakeAnswer{
 			"augenrules --load": {}, "auditctl -s": {out: "AUDIT_STATUS: enabled=2 flag=1 pid=412\n"}}, want: "locked until it restarts"},
 		{name: "keys missing", loaded: "-w /usr/bin/sudo -p x -k pm_priv\n", answers: map[string]fakeAnswer{
-			"augenrules --load": {}, "auditctl -s": {out: "enabled 1\n"}}, want: "these keys are not active: pm_file, pm_tmpexec"},
+			"augenrules --load": {}, "auditctl -s": {out: "enabled 1\n"}}, want: "these keys are not active: pm_su, pm_file, pm_perm, pm_tmpexec"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -148,6 +151,26 @@ func TestInstallAuditRulesFailures(t *testing.T) {
 				t.Fatalf("rules file %q", b)
 			}
 		})
+	}
+}
+
+// A missing pm_perm folder would make auditctl stop the whole load, so the
+// install refuses before writing anything and names the folder.
+func TestInstallAuditRulesMissingPermDir(t *testing.T) {
+	h, dst := installHost(t, allKeysLoaded)
+	if err := os.Remove(h.path("/boot")); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRun{answers: map[string]fakeAnswer{"augenrules --load": {}}}
+	err := h.installAuditRules(context.Background(), f.run)
+	if err == nil || !strings.Contains(err.Error(), "/boot does not exist") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("ran %v", f.calls)
+	}
+	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("rules file written")
 	}
 }
 

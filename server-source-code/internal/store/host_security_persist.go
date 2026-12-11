@@ -50,6 +50,7 @@ const (
 // security.WelfordSamples+1 counted reports, whatever the host's phase.
 var keyLearnCollectors = map[string]bool{
 	CollectorSSHKeys: true, CollectorSystemdUnits: true, CollectorKernelModules: true, CollectorSetuid: true,
+	CollectorMacDenials: true,
 }
 
 // persistMetrics are the count metrics of the persistence checks.
@@ -61,7 +62,7 @@ var persistMetrics = map[string]string{
 // their learning window, and configs for a "last confirmed" time.
 var seenCollectors = map[string]bool{
 	CollectorSSHKeys: true, CollectorSystemdUnits: true, CollectorKernelModules: true, CollectorSetuid: true,
-	CollectorConfigs: true,
+	CollectorConfigs: true, CollectorMacDenials: true,
 }
 
 // setuidSweptMetric counts reports whose setuid sweep had finished a cycle.

@@ -47,6 +47,9 @@ func TestAliasIndicator(t *testing.T) {
 	if got := a.Indicator("config_change", "/etc/sudoers.d/alice@abcd"); got != "/etc/sudoers.d/file-1@abcd" {
 		t.Error(got)
 	}
+	if got := a.Indicator("perm_change", "/etc/sudoers.d/alice@0666:0123abcd"); got != "/etc/sudoers.d/file-1@0666:0123abcd" {
+		t.Error(got)
+	}
 	if got := a.Indicator("ssh_key", "SHA256:xyz"); got != "SHA256:xyz" {
 		t.Error(got)
 	}

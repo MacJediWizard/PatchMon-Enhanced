@@ -20,7 +20,7 @@ import (
 
 // Version changes whenever any query, parameter, enum value, column or note
 // changes. Cache keys include it.
-const Version = "3"
+const Version = "4"
 
 // Row limits and the per-run time limit.
 const (
@@ -90,6 +90,8 @@ const (
 	CheckUnits       = "systemd_units"
 	CheckModules     = "kernel_modules"
 	CheckSetuid      = "setuid"
+	CheckMacDenials  = "mac_denials"
+	CheckPrivesc     = "privesc"
 )
 
 // Query is one catalogue entry.

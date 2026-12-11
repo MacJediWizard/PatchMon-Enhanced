@@ -1,12 +1,13 @@
 // The PatchMon audit rules, exactly as in docs/security-audit-rules.md and the
 // agent. A test keeps this copy and the docs in step.
 export const AUDIT_RULES = `## PatchMon security watchdog: built-in audit rules.
+## PatchMon audit rules version 2
 ## The PatchMon agent reads only events tagged with the pm_* keys below.
 
-## Privilege escalation: each run of sudo, su or pkexec
+## Privilege escalation: each run of sudo, pkexec or su
 -w /usr/bin/sudo -p x -k pm_priv
--w /usr/bin/su -p x -k pm_priv
 -w /usr/bin/pkexec -p x -k pm_priv
+-w /usr/bin/su -p x -k pm_su
 
 ## Sensitive files: writes and permission or owner changes
 -w /etc/passwd -p wa -k pm_file
@@ -20,6 +21,14 @@ export const AUDIT_RULES = `## PatchMon security watchdog: built-in audit rules.
 -w /etc/pam.d -p wa -k pm_file
 -w /root/.ssh -p wa -k pm_file
 
+## Permission, owner and extended attribute changes by logged-in users
+## under the system config and program folders
+-a always,exit -F dir=/etc -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/usr/bin -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/usr/sbin -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/usr/local/bin -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/boot -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+
 ## Programs run from temporary directories
 -w /tmp -p x -k pm_tmpexec
 -w /var/tmp -p x -k pm_tmpexec
@@ -27,3 +36,10 @@ export const AUDIT_RULES = `## PatchMon security watchdog: built-in audit rules.
 `;
 
 export const AUDIT_RULES_PATH = "/etc/audit/rules.d/patchmon.rules";
+
+// AUDIT_RULES_VERSION is the version in the rules' header, the newest the
+// agent ships. An agent reports the version it finds loaded as
+// latest.audit_rules_version; a lower number means the rules need updating.
+export const AUDIT_RULES_VERSION = Number(
+	AUDIT_RULES.match(/^## PatchMon audit rules version (\d+)$/m)?.[1] ?? 0,
+);

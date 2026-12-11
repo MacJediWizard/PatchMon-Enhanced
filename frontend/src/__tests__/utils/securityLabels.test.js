@@ -413,3 +413,161 @@ describe("describeEvent for persistence checks", () => {
 		);
 	});
 });
+
+describe("detection checks (listeners, denials, permissions)", () => {
+	it("labels the new check, events, factors and key kind", () => {
+		const macDenials = COLLECTORS.find((c) => c.name === "mac_denials");
+		expect(macDenials?.label).toBe("Security module denials");
+		expect(macDenials?.help).toMatch(/SELinux or AppArmor/);
+		expect(COLLECTORS.find((c) => c.name === "privesc")?.help).toMatch(
+			/su counted on its own/,
+		);
+		for (const t of [
+			"listener_missing",
+			"mac_denial",
+			"config_perm_change",
+			"sensitive_file_change",
+		]) {
+			expect(EVENT_TYPES[t]).toBeTruthy();
+		}
+		for (const code of [
+			"LISTENER_MISSING",
+			"MAC_DENIALS",
+			"PERM_CHANGE",
+			"SU_USE",
+		]) {
+			expect(FACTOR_LABELS[code]).toBeTruthy();
+		}
+		expect(FACTOR_EVENT_TYPE.LISTENER_MISSING).toBe("listener_missing");
+		expect(FACTOR_EVENT_TYPE.MAC_DENIALS).toBe("mac_denial");
+		expect(FACTOR_EVENT_TYPE.PERM_CHANGE).toBe("config_perm_change");
+		// su has no event of its own: the factor is the whole story.
+		expect(FACTOR_EVENT_TYPE.SU_USE).toBeUndefined();
+		expect(KEY_KINDS.map((k) => k.kind)).toContain("mac_denial");
+	});
+
+	it("labels the new alert types and their cleared forms", () => {
+		for (const [t, label] of [
+			["security_listener_missing", "Expected port not listening"],
+			["security_mac_denial", "Security module denial"],
+			["security_config_perm_change", "File permissions changed"],
+			["security_sensitive_file_change", "Sensitive file changed"],
+		]) {
+			expect(formatAlertType(t)).toBe(label);
+			expect(formatAlertType(`${t}_resolved`)).toBe(`${label} cleared`);
+		}
+	});
+
+	it("reads a denial key and leaves odd keys as sent", () => {
+		expect(keyLabel("mac_denial", "apparmor|/usr/sbin/cupsd|open|cupsd")).toBe(
+			"AppArmor · /usr/sbin/cupsd · open · cupsd",
+		);
+		expect(keyLabel("mac_denial", "selinux|httpd_t||httpd")).toBe(
+			"SELinux · httpd_t · ? · httpd",
+		);
+		expect(keyLabel("mac_denial", "h:abcdef0123")).toBe("h:abcdef0123");
+	});
+
+	it("describes a port that stopped listening", () => {
+		expect(
+			describeEvent("listener_missing", {
+				key: "tcp:22",
+				proto: "tcp",
+				port: 22,
+				proc: "sshd",
+				misses: 3,
+			}),
+		).toBe(
+			"TCP 22 is no longer listening for 3 reports in a row, last opened by sshd",
+		);
+		expect(describeEvent("listener_missing", {})).toBe(
+			"Port ? is no longer listening",
+		);
+	});
+
+	it("describes a denial, noting permissive mode", () => {
+		expect(
+			describeEvent("mac_denial", {
+				lsm: "selinux",
+				mode: "enforcing",
+				profile: "httpd_t",
+				op: "write",
+				denied: "write",
+				comm: "httpd",
+				target: "/etc/shadow",
+				count: 4,
+			}),
+		).toBe(
+			"SELinux denied httpd write (write) on /etc/shadow under profile httpd_t, 4 times",
+		);
+		expect(
+			describeEvent("mac_denial", {
+				lsm: "apparmor",
+				mode: "complain",
+				op: "open",
+				comm: "cupsd",
+				count: 1,
+			}),
+		).toBe("AppArmor denied cupsd open (complain mode: logged, not blocked)");
+		expect(describeEvent("mac_denial", {})).toBe(
+			"Security module denied a program",
+		);
+		// A summed group lists every file it covers.
+		expect(
+			describeEvent("mac_denial", {
+				lsm: "apparmor",
+				op: "open",
+				comm: "nginx",
+				target: "/etc/gshadow",
+				targets: ["/etc/shadow", "/etc/gshadow"],
+				count: 8,
+			}),
+		).toBe("AppArmor denied nginx open on /etc/shadow, /etc/gshadow, 8 times");
+	});
+
+	it("describes permission and owner changes", () => {
+		expect(
+			describeEvent("config_perm_change", {
+				path: "/etc/shadow",
+				kind: "config",
+				mode_before: "0640",
+				mode: "0666",
+				owner_before: "root:shadow",
+				owner: "root:shadow",
+				world_writable: true,
+			}),
+		).toBe("/etc/shadow became writable by everyone (mode 0666, was 0640)");
+		expect(
+			describeEvent("config_perm_change", {
+				path: "/etc/sudoers",
+				mode_before: "0440",
+				mode: "0640",
+				owner_before: "root:root",
+				owner: "user_ab12:root",
+				world_writable: false,
+			}),
+		).toBe(
+			"/etc/sudoers changed mode 0440 to 0640, owner root:root to user_ab12:root without a content change",
+		);
+	});
+
+	it("describes a sensitive file write and an attribute change", () => {
+		expect(
+			describeEvent("sensitive_file_change", {
+				path: "/etc/passwd",
+				exe: "/usr/bin/vi",
+				user: "user_ab12",
+				op: "write",
+				count: 2,
+			}),
+		).toBe(
+			"/etc/passwd was written to by /usr/bin/vi (user user_ab12), 2 times",
+		);
+		expect(
+			describeEvent("sensitive_file_change", {
+				path: "/etc/sudoers",
+				op: "attr",
+			}),
+		).toBe("/etc/sudoers had its permissions or owner changed");
+	});
+});

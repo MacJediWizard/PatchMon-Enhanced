@@ -21,14 +21,25 @@ import (
 )
 
 // configGlobs are the files watched for changes: accounts, sudo, SSH,
-// name resolution and scheduled jobs. Only hashes, modes and owners are sent.
+// PAM, mounts, name resolution, login environment, scheduled jobs and the
+// main configs of common services. Only hashes, modes, owners and times are
+// sent (plus a redacted diff for files on diffAllowGlobs).
 var configGlobs = []string{
 	"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
 	"/etc/sudoers", "/etc/sudoers.d/*",
 	"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
-	"/etc/hosts", "/etc/resolv.conf", "/etc/ld.so.preload",
+	"/etc/ssh/ssh_config", "/etc/ssh/ssh_config.d/*",
+	"/etc/hosts", "/etc/resolv.conf", "/etc/ld.so.preload", "/etc/fstab",
+	"/etc/environment", "/etc/profile", "/etc/security/limits.conf",
 	"/etc/crontab", "/etc/cron.d/*", "/var/spool/cron/crontabs/*", "/var/spool/cron/*",
-	"/etc/pam.d/sshd", "/etc/pam.d/sudo", "/etc/pam.d/common-auth", "/etc/pam.d/system-auth",
+	"/etc/pam.d/*",
+	"/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*", "/etc/nginx/sites-enabled/*",
+	"/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf",
+	"/etc/mysql/my.cnf", "/etc/mysql/conf.d/*", "/etc/my.cnf", "/etc/my.cnf.d/*",
+	"/etc/postgresql/*/*/postgresql.conf", "/etc/postgresql/*/*/pg_hba.conf",
+	"/var/lib/pgsql/data/postgresql.conf", "/var/lib/pgsql/data/pg_hba.conf",
+	"/etc/redis/redis.conf", "/etc/redis.conf",
+	"/etc/docker/daemon.json",
 }
 
 func (h *procHost) System() *models.SecuritySystem {
@@ -256,6 +267,7 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 			continue
 		}
 		ps.Total++
+		ps.Threads += st.threads
 		switch st.state {
 		case "Z":
 			ps.Zombies++
@@ -264,13 +276,20 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 			diskWait[pid+":"+strconv.FormatUint(st.start, 10)] = true
 		}
 		n, _ := strconv.ParseInt(pid, 10, 32)
+		if st.threads > highThreadFloor && !st.kernelThread(int32(n)) {
+			ht := HighThread{Comm: h.comm(pid), Threads: st.threads}
+			if exe, _ := h.exeOf(pid); exe != "" {
+				ht.Exe = cleanString(aliasHome(exe, env.Salt))
+			}
+			ps.HighThreads = append(ps.HighThreads, ht)
+		}
 		if st.full && !st.kernelThread(int32(n)) {
 			if haveUptime && time.Duration(ageS(st, uptime))*time.Second >= longRunningAge {
 				ps.LongRunning++
 			}
 			if rss := uint64(max(st.rss, 0)) * page; rss >= highMemFloor {
 				exe, _ := h.exeOf(pid)
-				hm := HighMem{Comm: h.comm(pid), RSSMB: rssMB(rss)}
+				hm := HighMem{Comm: h.comm(pid), RSSMB: rssMB(rss), Threads: st.threads}
 				if exe != "" {
 					hm.Exe = cleanString(aliasHome(exe, env.Salt))
 				}
@@ -284,7 +303,7 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 		if err != nil || len(fds) < highFDFloor {
 			continue
 		}
-		hf := HighFD{Name: h.comm(pid), FDs: len(fds)}
+		hf := HighFD{Name: h.comm(pid), FDs: len(fds), Threads: st.threads}
 		if exe, err := os.Readlink(h.path("/proc/" + pid + "/exe")); err == nil && exe != "" {
 			hf.Exe = cleanString(aliasHome(exe, env.Salt))
 		}
@@ -292,6 +311,7 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
 	ps.HighMem = finishHighMem(ps.HighMem)
+	ps.HighThreads = finishHighThreads(ps.HighThreads)
 	ps.Stuck = h.countStuck(diskWait)
 	return ps, nil
 }

@@ -164,6 +164,26 @@ export const EVENT_TYPES = [
 		value: "security_setuid_change_resolved",
 		label: "Privileged program added or changed cleared",
 	},
+	{ value: "security_listener_missing", label: "Expected port not listening" },
+	{
+		value: "security_listener_missing_resolved",
+		label: "Expected port not listening cleared",
+	},
+	{ value: "security_mac_denial", label: "Security module denial" },
+	{
+		value: "security_mac_denial_resolved",
+		label: "Security module denial cleared",
+	},
+	{ value: "security_config_perm_change", label: "File permissions changed" },
+	{
+		value: "security_config_perm_change_resolved",
+		label: "File permissions changed cleared",
+	},
+	{ value: "security_sensitive_file_change", label: "Sensitive file changed" },
+	{
+		value: "security_sensitive_file_change_resolved",
+		label: "Sensitive file changed cleared",
+	},
 	{ value: "security_report_stale", label: "Security reports stopped" },
 	{
 		value: "security_report_stale_resolved",
