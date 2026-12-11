@@ -334,7 +334,11 @@ SELECT e.id AS event_id, e.host_id, COALESCE(NULLIF(h.friendly_name, ''), h.host
        e.type, e.severity, e.first_seen, e.last_seen, e.count, e.resolved_at,
        COALESCE(e.evidence->>'user', '')::TEXT AS ev_user,
        COALESCE(e.evidence->>'path', '')::TEXT AS ev_path,
-       COALESCE(e.evidence->>'scope', '')::TEXT AS ev_scope
+       COALESCE(e.evidence->>'scope', '')::TEXT AS ev_scope,
+       (CASE e.type
+          WHEN 'listener_missing' THEN COALESCE(e.evidence->>'key', '')
+          WHEN 'mac_denial' THEN concat_ws(' ', e.evidence->>'lsm', e.evidence->>'profile', e.evidence->>'op', e.evidence->>'comm')
+          ELSE '' END)::TEXT AS ev_detail
 FROM host_security_events e
 JOIN hosts h ON h.id = e.host_id
 WHERE ($1::BOOLEAN OR e.host_id = ANY($2::TEXT[]))
@@ -371,9 +375,11 @@ type AskEventsRow struct {
 	EvUser     string           `json:"ev_user"`
 	EvPath     string           `json:"ev_path"`
 	EvScope    string           `json:"ev_scope"`
+	EvDetail   string           `json:"ev_detail"`
 }
 
-// Only the whitelisted evidence fields user (stored hashed), path and scope.
+// Only the whitelisted evidence fields user (stored hashed), path and scope,
+// plus the port key of listener_missing and the profile/op/program of mac_denial.
 func (q *Queries) AskEvents(ctx context.Context, arg AskEventsParams) ([]AskEventsRow, error) {
 	rows, err := q.db.Query(ctx, askEvents,
 		arg.AllHosts,
@@ -404,6 +410,7 @@ func (q *Queries) AskEvents(ctx context.Context, arg AskEventsParams) ([]AskEven
 			&i.EvUser,
 			&i.EvPath,
 			&i.EvScope,
+			&i.EvDetail,
 		); err != nil {
 			return nil, err
 		}
@@ -677,6 +684,69 @@ func (q *Queries) AskListeners(ctx context.Context, arg AskListenersParams) ([]A
 			&i.Port,
 			&i.Proc,
 			&i.Pkg,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const askMetricTotals = `-- name: AskMetricTotals :many
+SELECT r.host_id, COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)::TEXT AS host_name,
+       SUM((r.metrics->>$1::TEXT)::DOUBLE PRECISION)::INT AS total,
+       MAX(r.collected_at)::TIMESTAMP AS last_seen
+FROM host_security_reports r
+JOIN hosts h ON h.id = r.host_id
+WHERE ($2::BOOLEAN OR r.host_id = ANY($3::TEXT[]))
+  AND r.collected_at >= $4::TIMESTAMP
+  AND jsonb_typeof(r.metrics->$1::TEXT) = 'number'
+  AND (r.metrics->>$1::TEXT)::DOUBLE PRECISION > 0
+GROUP BY r.host_id, h.friendly_name, h.hostname, h.id
+ORDER BY total DESC, r.host_id
+LIMIT $5::INT
+`
+
+type AskMetricTotalsParams struct {
+	Metric   string           `json:"metric"`
+	AllHosts bool             `json:"all_hosts"`
+	HostIds  []string         `json:"host_ids"`
+	Since    pgtype.Timestamp `json:"since"`
+	RowLimit int32            `json:"row_limit"`
+}
+
+type AskMetricTotalsRow struct {
+	HostID   string           `json:"host_id"`
+	HostName string           `json:"host_name"`
+	Total    int32            `json:"total"`
+	LastSeen pgtype.Timestamp `json:"last_seen"`
+}
+
+// Per-host sum of one report metric (su_count, mac_denials_total) over
+// reports that carry it. Reports from agents that do not send it are skipped.
+func (q *Queries) AskMetricTotals(ctx context.Context, arg AskMetricTotalsParams) ([]AskMetricTotalsRow, error) {
+	rows, err := q.db.Query(ctx, askMetricTotals,
+		arg.Metric,
+		arg.AllHosts,
+		arg.HostIds,
+		arg.Since,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AskMetricTotalsRow
+	for rows.Next() {
+		var i AskMetricTotalsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.HostName,
+			&i.Total,
+			&i.LastSeen,
 		); err != nil {
 			return nil, err
 		}

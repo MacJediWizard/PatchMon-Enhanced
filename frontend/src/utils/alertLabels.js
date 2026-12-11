@@ -53,6 +53,14 @@ export const ALERT_LABEL_OVERRIDES = {
 	security_setuid_change: "Privileged program added or changed",
 	security_setuid_change_resolved:
 		"Privileged program added or changed cleared",
+	security_listener_missing: "Expected port not listening",
+	security_listener_missing_resolved: "Expected port not listening cleared",
+	security_mac_denial: "Security module denial",
+	security_mac_denial_resolved: "Security module denial cleared",
+	security_config_perm_change: "File permissions changed",
+	security_config_perm_change_resolved: "File permissions changed cleared",
+	security_sensitive_file_change: "Sensitive file changed",
+	security_sensitive_file_change_resolved: "Sensitive file changed cleared",
 	// Host health checks
 	host_patch_sla_breached: "Security updates waiting too long",
 	host_patch_sla_breached_resolved: "Security updates waiting too long cleared",

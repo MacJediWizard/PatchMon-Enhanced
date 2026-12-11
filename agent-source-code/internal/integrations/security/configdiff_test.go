@@ -20,12 +20,21 @@ func TestDiffAllowedAllowlist(t *testing.T) {
 		"/var/spool/cron/crontabs/alice", "/var/spool/cron/root",
 		"/var/cron/tabs/root", "/usr/local/etc/cron.d/x",
 		"/etc/ld.so.preload",
+		"/etc/ssh/ssh_config", "/etc/ssh/ssh_config.d/20-site.conf", "/etc/pam.d/other",
+		"/etc/security/limits.conf", "/etc/profile",
+		"/etc/postgresql/16/main/pg_hba.conf", "/var/lib/pgsql/data/pg_hba.conf", "/var/db/postgres/data16/pg_hba.conf",
 	} {
 		if !diffAllowed(p, false) {
 			t.Errorf("%s: not allowed", p)
 		}
 	}
-	for _, p := range []string{"/etc/pam.d/other", "/etc/ssh/ssh_config", "/etc/sudoers.d/x/y", "/etc/../etc/sudoers", "etc/sudoers", ""} {
+	// Watched but metadata only: these can hold credentials (fstab mount
+	// options, environment) or are large service configs.
+	for _, p := range []string{
+		"/etc/sudoers.d/x/y", "/etc/../etc/sudoers", "etc/sudoers", "", "/etc/pam.d/x/y",
+		"/etc/fstab", "/etc/environment", "/etc/docker/daemon.json", "/etc/nginx/nginx.conf",
+		"/etc/mysql/my.cnf", "/etc/redis/redis.conf", "/etc/postgresql/16/main/postgresql.conf",
+	} {
 		if diffAllowed(p, false) {
 			t.Errorf("%s: allowed", p)
 		}

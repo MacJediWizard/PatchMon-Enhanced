@@ -152,6 +152,62 @@ var securityChecks = []securityCheck{
 			}
 			return title, fmt.Sprintf("%s on %s changed outside a package update and runs with elevated rights.", ev.str("path"), host)
 		}),
+	eventCheck("listener_missing", "warning", "Expected port not listening", "The port is listening again or no longer expected",
+		func(host string, ev evidence) (string, string) {
+			proc := ev.opt("proc")
+			if proc == "" {
+				proc = "the program that used it"
+			}
+			return fmt.Sprintf("Expected port %s/%s not listening on %s", ev.str("proto"), ev.num("port"), host),
+				fmt.Sprintf("%s port %s on %s has not been listening for %s reports in a row (last opened by %s). The service may have stopped or been replaced.",
+					ev.str("proto"), ev.num("port"), host, ev.num("misses"), proc)
+		}),
+	eventCheck("mac_denial", "warning", "Security module denial", "No new denial for 24 hours",
+		func(host string, ev evidence) (string, string) {
+			lsm := ev.str("lsm")
+			switch lsm {
+			case "selinux":
+				lsm = "SELinux"
+			case "apparmor":
+				lsm = "AppArmor"
+			}
+			msg := fmt.Sprintf("%s on %s denied %s (%s) by %s under profile %s, %s time(s) in one report.",
+				lsm, host, ev.str("op"), ev.opt("denied"), ev.str("comm"), ev.str("profile"), ev.num("count"))
+			if t := ev.opt("target"); t != "" {
+				msg += " Target: " + t + "."
+			}
+			if m := ev.opt("mode"); m == "permissive" || m == "complain" {
+				msg += " The module is in " + m + " mode, so the action was logged but not blocked."
+			}
+			return fmt.Sprintf("%s denial on %s", lsm, host), msg
+		}),
+	eventCheck("config_perm_change", "warning", "File permissions changed", "The file is back to a known mode and owner",
+		func(host string, ev evidence) (string, string) {
+			title := fmt.Sprintf("File permissions changed on %s", host)
+			if ww, _ := ev["world_writable"].(bool); ww {
+				return title, fmt.Sprintf("%s on %s became writable by everyone (mode %s, was %s). Remove write access for others (chmod o-w).",
+					ev.str("path"), host, ev.str("mode"), ev.opt("mode_before"))
+			}
+			return title, fmt.Sprintf("%s on %s changed mode or owner without a content change: mode %s to %s, owner %s to %s.",
+				ev.str("path"), host, ev.opt("mode_before"), ev.str("mode"), ev.opt("owner_before"), ev.opt("owner"))
+		}),
+	eventCheck("sensitive_file_change", "warning", "Sensitive file changed", "No new change for 24 hours",
+		func(host string, ev evidence) (string, string) {
+			what := "was written to"
+			if ev.opt("op") == "attr" {
+				what = "had its permissions or owner changed"
+			}
+			by := ev.opt("exe")
+			if by == "" {
+				by = "an unknown program"
+			}
+			more := ""
+			if n, _ := ev["files"].(float64); n > 1 {
+				more = fmt.Sprintf(", along with %d other watched file(s)", int(n)-1)
+			}
+			return fmt.Sprintf("Sensitive file changed on %s", host),
+				fmt.Sprintf("%s on %s %s by %s (%s time(s) in one report)%s.", ev.str("path"), host, what, by, ev.num("count"), more)
+		}),
 	{
 		alertType: "security_risk_high", resolvedType: "security_risk_high_resolved",
 		label: "High security risk", defaultSeverity: "warning",
@@ -495,6 +551,17 @@ func incidentText(kind, indicator, hosts string, n int) (string, string) {
 	case store.IncidentSSHKey:
 		return fmt.Sprintf("The same new SSH key on %d hosts", n),
 			fmt.Sprintf("The same SSH login key (%s) was added on %s. A planned key rollout looks like this; an unexpected one can mean an attacker is keeping access.", indicator, hosts)
+	case store.IncidentPermChange:
+		path, mode := indicator, ""
+		if i := strings.LastIndexByte(indicator, '@'); i > 0 {
+			path = indicator[:i]
+			mode, _, _ = strings.Cut(indicator[i+1:], ":")
+		}
+		if mode == "" {
+			mode = "unchanged"
+		}
+		return fmt.Sprintf("%s got the same permissions on %d hosts", path, n),
+			fmt.Sprintf("%s changed mode (now %s) or owner the same way on %s, with its content unchanged. Fine if you rolled it out yourself.", path, mode, hosts)
 	case store.IncidentSetuid:
 		path, sha, _ := strings.Cut(indicator, "@")
 		return fmt.Sprintf("The same privileged program on %d hosts", n),

@@ -193,6 +193,10 @@ export const securityAPI = {
 			"/security/ask/interpret",
 			hostId ? { question, host_id: hostId } : { question },
 		),
+	// Extra config files every host with the configs check also watches.
+	getExtraPaths: () => api.get("/settings/security/extra-paths"),
+	updateExtraPaths: (paths) =>
+		api.put("/settings/security/extra-paths", { paths }),
 };
 
 // Host health checks: what each check finds now, for all hosts or one host.
@@ -235,6 +239,16 @@ export const adminHostsAPI = {
 		}),
 	auditRulesInstallStatus: (hostId, requestId) =>
 		api.get(`/hosts/${hostId}/security/audit-rules/install/${requestId}`),
+	// A listener_missing event's port is forgotten and the event closed.
+	stopExpectingSecurityListener: (hostId, eventId) =>
+		api.post(`/hosts/${hostId}/security/events/${eventId}/stop-expecting`),
+	// This host's own extra config paths, plus the fleet-wide ones.
+	getSecurityExtraPaths: (hostId) =>
+		api.get(`/hosts/${hostId}/security/extra-paths`),
+	updateSecurityExtraPaths: (hostId, paths) =>
+		api.put(`/hosts/${hostId}/security/extra-paths`, { paths }),
+	// Watched config files and units with mode, owner and modified time.
+	getSecurityFiles: (hostId) => api.get(`/hosts/${hostId}/security/files`),
 	list: (params = {}) => api.get("/hosts/admin/list", { params }),
 	delete: (hostId) => api.delete(`/hosts/${hostId}`),
 	deleteBulk: (hostIds) => api.delete("/hosts/bulk", { data: { hostIds } }),

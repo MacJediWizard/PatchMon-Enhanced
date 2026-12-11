@@ -35,9 +35,9 @@ func hash(b []byte) string {
 // Recorded catalogue hashes. A change to any query, param, enum, column or
 // note changes these: bump Version, then record the new hashes.
 const (
-	pinnedVersion  = "3"
-	pinnedDescribe = "fd39cbffcf9342fe56ea444d4167fa0491ac677f9efa7de9b193e4673eb16afa"
-	pinnedUI       = "30926ef49ded669c3622670e1d0012f21aeb9471a67cec4f0c7f82dfb19f4bec"
+	pinnedVersion  = "4"
+	pinnedDescribe = "abb22b4ff4e1f7baf1041c1e0ab6223de27760dedde640209d5a7ecaaf5a0c33"
+	pinnedUI       = "de6c844b4f8df35efec552f6b7e0c75cf3af8677e71ae79dffecdf460c58d410"
 )
 
 func TestCatalogueVersionPinned(t *testing.T) {
@@ -51,8 +51,8 @@ func TestCatalogueIDsUniqueAndWellFormed(t *testing.T) {
 	re := regexp.MustCompile(`^[a-z][a-z0-9_]{2,47}$`)
 	seen := map[string]bool{}
 	all := All()
-	if len(all) != 24 {
-		t.Fatalf("%d queries, want 24", len(all))
+	if len(all) != 29 {
+		t.Fatalf("%d queries, want 29", len(all))
 	}
 	for _, q := range all {
 		if !re.MatchString(q.ID) || seen[q.ID] {

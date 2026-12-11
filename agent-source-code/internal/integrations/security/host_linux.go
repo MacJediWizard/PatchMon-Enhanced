@@ -7,6 +7,7 @@ package security
 func NewHost(stateDir string) Host {
 	h := newProcHost("/", systemPkgDB{root: "/"}, systemJournal{}, stateDir)
 	h.auditctl = systemAuditctl
+	h.kernelJournal = systemKernelJournal{}
 	return h
 }
 

@@ -151,6 +151,22 @@ func (q *Queries) DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg 
 	return err
 }
 
+const deleteHostSecurityFileAttrsNotIn = `-- name: DeleteHostSecurityFileAttrsNotIn :exec
+DELETE FROM host_security_file_attrs
+WHERE host_id = $1::TEXT AND kind = $2::TEXT AND NOT (path = ANY($3::TEXT[]))
+`
+
+type DeleteHostSecurityFileAttrsNotInParams struct {
+	HostID string   `json:"host_id"`
+	Kind   string   `json:"kind"`
+	Paths  []string `json:"paths"`
+}
+
+func (q *Queries) DeleteHostSecurityFileAttrsNotIn(ctx context.Context, arg DeleteHostSecurityFileAttrsNotInParams) error {
+	_, err := q.db.Exec(ctx, deleteHostSecurityFileAttrsNotIn, arg.HostID, arg.Kind, arg.Paths)
+	return err
+}
+
 const deleteOldHostSecurityAttackIPs = `-- name: DeleteOldHostSecurityAttackIPs :execrows
 DELETE FROM host_security_attack_ips WHERE last_seen < $1
 `
@@ -249,9 +265,15 @@ func (q *Queries) DeleteStaleHostSecurityFDBaselines(ctx context.Context, update
 }
 
 const deleteStaleLearnedHostSecurityBaselineKeys = `-- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
-DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1
+DELETE FROM host_security_baseline_keys k WHERE k.source = 'learned' AND k.last_seen < $1
+  AND NOT (k.kind = 'listener' AND EXISTS (
+    SELECT 1 FROM host_security_events e
+    WHERE e.host_id = k.host_id AND e.resolved_at IS NULL AND e.type = 'listener_missing'
+      AND e.condition_key = 'lmiss:' || k.host_id || ':' || k.key))
 `
 
+// A listener key with an open listener_missing event stays: the event is
+// about that key, and "Stop expecting this port" removes it.
 func (q *Queries) DeleteStaleLearnedHostSecurityBaselineKeys(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteStaleLearnedHostSecurityBaselineKeys, lastSeen)
 	if err != nil {
@@ -448,6 +470,17 @@ func (q *Queries) GetHostSecurityEventsByIDs(ctx context.Context, ids []string) 
 	return items, nil
 }
 
+const getHostSecurityExtraPaths = `-- name: GetHostSecurityExtraPaths :one
+SELECT security_extra_paths FROM hosts WHERE id = $1
+`
+
+func (q *Queries) GetHostSecurityExtraPaths(ctx context.Context, id string) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getHostSecurityExtraPaths, id)
+	var security_extra_paths []byte
+	err := row.Scan(&security_extra_paths)
+	return security_extra_paths, err
+}
+
 const getHostSecuritySalt = `-- name: GetHostSecuritySalt :one
 
 SELECT host_id, salt_id, salt, created_at FROM host_security_salts WHERE host_id = $1
@@ -483,7 +516,7 @@ func (q *Queries) GetHostSecuritySettings(ctx context.Context, id string) (GetHo
 }
 
 const getHostSecurityState = `-- name: GetHostSecurityState :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures FROM host_security_state WHERE host_id = $1
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures, listener_misses FROM host_security_state WHERE host_id = $1
 `
 
 func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -504,12 +537,13 @@ func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (Host
 		&i.UpdatedAt,
 		&i.LatestDetail,
 		&i.ListenerFailures,
+		&i.ListenerMisses,
 	)
 	return i, err
 }
 
 const getHostSecurityStateForUpdate = `-- name: GetHostSecurityStateForUpdate :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures FROM host_security_state WHERE host_id = $1 FOR UPDATE
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures, listener_misses FROM host_security_state WHERE host_id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -530,6 +564,7 @@ func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID stri
 		&i.UpdatedAt,
 		&i.LatestDetail,
 		&i.ListenerFailures,
+		&i.ListenerMisses,
 	)
 	return i, err
 }
@@ -604,6 +639,18 @@ func (q *Queries) GetSecurityConfigDiffsEnabled(ctx context.Context) (bool, erro
 	var enabled bool
 	err := row.Scan(&enabled)
 	return enabled, err
+}
+
+const getSecurityExtraConfigPaths = `-- name: GetSecurityExtraConfigPaths :one
+SELECT COALESCE((SELECT security_extra_config_paths FROM settings LIMIT 1), '[]'::JSONB)::JSONB AS paths
+`
+
+// Fleet-wide extra watched paths. No settings row means none.
+func (q *Queries) GetSecurityExtraConfigPaths(ctx context.Context) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getSecurityExtraConfigPaths)
+	var paths []byte
+	err := row.Scan(&paths)
+	return paths, err
 }
 
 const getSecurityIncident = `-- name: GetSecurityIncident :one
@@ -1556,6 +1603,49 @@ func (q *Queries) ListHostSecurityEvents(ctx context.Context, arg ListHostSecuri
 	return items, nil
 }
 
+const listHostSecurityFileAttrs = `-- name: ListHostSecurityFileAttrs :many
+SELECT kind, path, sha256, mode, owner, mtime, updated_at FROM host_security_file_attrs
+WHERE host_id = $1 ORDER BY kind, path
+`
+
+type ListHostSecurityFileAttrsRow struct {
+	Kind      string           `json:"kind"`
+	Path      string           `json:"path"`
+	Sha256    string           `json:"sha256"`
+	Mode      string           `json:"mode"`
+	Owner     string           `json:"owner"`
+	Mtime     pgtype.Timestamp `json:"mtime"`
+	UpdatedAt pgtype.Timestamp `json:"updated_at"`
+}
+
+func (q *Queries) ListHostSecurityFileAttrs(ctx context.Context, hostID string) ([]ListHostSecurityFileAttrsRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityFileAttrs, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityFileAttrsRow
+	for rows.Next() {
+		var i ListHostSecurityFileAttrsRow
+		if err := rows.Scan(
+			&i.Kind,
+			&i.Path,
+			&i.Sha256,
+			&i.Mode,
+			&i.Owner,
+			&i.Mtime,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityHourly = `-- name: ListHostSecurityHourly :many
 SELECT host_id, hour, max_risk, risk_sum, reports, auth_failures, events, coverage_ok, coverage_total
 FROM host_security_hourly
@@ -1709,7 +1799,7 @@ func (q *Queries) ListHostSecurityReports(ctx context.Context, arg ListHostSecur
 }
 
 const listHostSecurityStates = `-- name: ListHostSecurityStates :many
-SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, s.listener_failures, h.friendly_name, h.hostname
+SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, s.listener_failures, s.listener_misses, h.friendly_name, h.hostname
 FROM host_security_state s
 JOIN hosts h ON h.id = s.host_id
 WHERE h.security_enabled
@@ -1731,6 +1821,7 @@ type ListHostSecurityStatesRow struct {
 	UpdatedAt        pgtype.Timestamp `json:"updated_at"`
 	LatestDetail     []byte           `json:"latest_detail"`
 	ListenerFailures int32            `json:"listener_failures"`
+	ListenerMisses   []byte           `json:"listener_misses"`
 	FriendlyName     string           `json:"friendly_name"`
 	Hostname         *string          `json:"hostname"`
 }
@@ -1759,6 +1850,7 @@ func (q *Queries) ListHostSecurityStates(ctx context.Context) ([]ListHostSecurit
 			&i.UpdatedAt,
 			&i.LatestDetail,
 			&i.ListenerFailures,
+			&i.ListenerMisses,
 			&i.FriendlyName,
 			&i.Hostname,
 		); err != nil {
@@ -2281,6 +2373,23 @@ func (q *Queries) SetHostSecurityBaselineKeySource(ctx context.Context, arg SetH
 	return err
 }
 
+const setHostSecurityExtraPaths = `-- name: SetHostSecurityExtraPaths :execrows
+UPDATE hosts SET security_extra_paths = $1::JSONB, updated_at = CURRENT_TIMESTAMP WHERE id = $2::TEXT
+`
+
+type SetHostSecurityExtraPathsParams struct {
+	Paths []byte `json:"paths"`
+	ID    string `json:"id"`
+}
+
+func (q *Queries) SetHostSecurityExtraPaths(ctx context.Context, arg SetHostSecurityExtraPathsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setHostSecurityExtraPaths, arg.Paths, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setHostSecurityLatestDetail = `-- name: SetHostSecurityLatestDetail :exec
 UPDATE host_security_state SET latest_detail = $2 WHERE host_id = $1
 `
@@ -2293,6 +2402,33 @@ type SetHostSecurityLatestDetailParams struct {
 func (q *Queries) SetHostSecurityLatestDetail(ctx context.Context, arg SetHostSecurityLatestDetailParams) error {
 	_, err := q.db.Exec(ctx, setHostSecurityLatestDetail, arg.HostID, arg.LatestDetail)
 	return err
+}
+
+const setHostSecurityListenerMisses = `-- name: SetHostSecurityListenerMisses :exec
+UPDATE host_security_state SET listener_misses = $1::JSONB WHERE host_id = $2::TEXT
+`
+
+type SetHostSecurityListenerMissesParams struct {
+	Misses []byte `json:"misses"`
+	HostID string `json:"host_id"`
+}
+
+// Expected listener key -> reports in a row it was missing.
+func (q *Queries) SetHostSecurityListenerMisses(ctx context.Context, arg SetHostSecurityListenerMissesParams) error {
+	_, err := q.db.Exec(ctx, setHostSecurityListenerMisses, arg.Misses, arg.HostID)
+	return err
+}
+
+const setSecurityExtraConfigPaths = `-- name: SetSecurityExtraConfigPaths :execrows
+UPDATE settings SET security_extra_config_paths = $1::JSONB, updated_at = NOW()
+`
+
+func (q *Queries) SetSecurityExtraConfigPaths(ctx context.Context, paths []byte) (int64, error) {
+	result, err := q.db.Exec(ctx, setSecurityExtraConfigPaths, paths)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const touchHostSecurityBaselineKey = `-- name: TouchHostSecurityBaselineKey :exec
@@ -2502,6 +2638,26 @@ func (q *Queries) UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSec
 	var i UpsertHostSecurityEventRow
 	err := row.Scan(&i.ID, &i.Inserted)
 	return i, err
+}
+
+const upsertHostSecurityFileAttrs = `-- name: UpsertHostSecurityFileAttrs :exec
+INSERT INTO host_security_file_attrs (host_id, kind, path, sha256, mode, owner, mtime, updated_at)
+SELECT $1::TEXT, $2::TEXT, i.path, COALESCE(i.sha256, ''), COALESCE(i.mode, ''), COALESCE(i.owner, ''), i.mtime, CURRENT_TIMESTAMP
+FROM jsonb_to_recordset($3::JSONB) AS i(path TEXT, sha256 TEXT, mode TEXT, owner TEXT, mtime TIMESTAMP(3))
+ON CONFLICT (host_id, kind, path) DO UPDATE SET
+    sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, owner = EXCLUDED.owner, mtime = EXCLUDED.mtime, updated_at = EXCLUDED.updated_at
+`
+
+type UpsertHostSecurityFileAttrsParams struct {
+	HostID string `json:"host_id"`
+	Kind   string `json:"kind"`
+	Attrs  []byte `json:"attrs"`
+}
+
+// attrs: [{path, sha256, mode, owner, mtime}].
+func (q *Queries) UpsertHostSecurityFileAttrs(ctx context.Context, arg UpsertHostSecurityFileAttrsParams) error {
+	_, err := q.db.Exec(ctx, upsertHostSecurityFileAttrs, arg.HostID, arg.Kind, arg.Attrs)
+	return err
 }
 
 const upsertHostSecurityHourly = `-- name: UpsertHostSecurityHourly :exec

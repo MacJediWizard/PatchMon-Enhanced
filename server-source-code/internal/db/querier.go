@@ -35,7 +35,8 @@ type Querier interface {
 	// migration 78 a host has neither until it resends. An empty check equals
 	// security_checked.
 	AskCoverage(ctx context.Context, arg AskCoverageParams) (AskCoverageRow, error)
-	// Only the whitelisted evidence fields user (stored hashed), path and scope.
+	// Only the whitelisted evidence fields user (stored hashed), path and scope,
+	// plus the port key of listener_missing and the profile/op/program of mac_denial.
 	AskEvents(ctx context.Context, arg AskEventsParams) ([]AskEventsRow, error)
 	// A group's member host ids; no row when the group does not exist.
 	AskGroupHosts(ctx context.Context, id string) ([]string, error)
@@ -48,6 +49,9 @@ type Querier interface {
 	// query is scoped by all_hosts/host_ids and limited by row_limit (filtered
 	// in SQL, called with limit+1) or input_cap (filtered in Go).
 	AskListeners(ctx context.Context, arg AskListenersParams) ([]AskListenersRow, error)
+	// Per-host sum of one report metric (su_count, mac_denials_total) over
+	// reports that carry it. Reports from agents that do not send it are skipped.
+	AskMetricTotals(ctx context.Context, arg AskMetricTotalsParams) ([]AskMetricTotalsRow, error)
 	// program_like is the program with LIKE characters escaped.
 	AskPeers(ctx context.Context, arg AskPeersParams) ([]AskPeersRow, error)
 	// listen_addrs are the addresses of listeners whose program package or
@@ -263,6 +267,7 @@ type Querier interface {
 	DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg DeleteHostSecurityBaselineKeysByKindParams) error
 	// Drops config files the host no longer reports.
 	DeleteHostSecurityConfigsNotIn(ctx context.Context, arg DeleteHostSecurityConfigsNotInParams) error
+	DeleteHostSecurityFileAttrsNotIn(ctx context.Context, arg DeleteHostSecurityFileAttrsNotInParams) error
 	DeleteHostSecurityListeners(ctx context.Context, hostID string) error
 	// Drops listeners the host no longer reports. ids are proto|addr|port.
 	DeleteHostSecurityListenersNotIn(ctx context.Context, arg DeleteHostSecurityListenersNotInParams) error
@@ -316,6 +321,8 @@ type Querier interface {
 	// Per-program open-file baselines of programs no report has shown lately,
 	// so retired or attacker-chosen names free their slot.
 	DeleteStaleHostSecurityFDBaselines(ctx context.Context, updatedAt pgtype.Timestamp) (int64, error)
+	// A listener key with an open listener_missing event stays: the event is
+	// about that key, and "Stop expecting this port" removes it.
 	DeleteStaleLearnedHostSecurityBaselineKeys(ctx context.Context, lastSeen pgtype.Timestamp) (int64, error)
 	DeleteStaleNetworks(ctx context.Context, arg DeleteStaleNetworksParams) error
 	DeleteStaleVolumes(ctx context.Context, arg DeleteStaleVolumesParams) error
@@ -450,6 +457,7 @@ type Querier interface {
 	GetHostSecurityConfigDiffByAfter(ctx context.Context, arg GetHostSecurityConfigDiffByAfterParams) (GetHostSecurityConfigDiffByAfterRow, error)
 	GetHostSecurityEvent(ctx context.Context, arg GetHostSecurityEventParams) (HostSecurityEvent, error)
 	GetHostSecurityEventsByIDs(ctx context.Context, ids []string) ([]HostSecurityEvent, error)
+	GetHostSecurityExtraPaths(ctx context.Context, id string) ([]byte, error)
 	// Host security watchdog (000067).
 	GetHostSecuritySalt(ctx context.Context, hostID string) (HostSecuritySalt, error)
 	GetHostSecuritySettings(ctx context.Context, id string) (GetHostSecuritySettingsRow, error)
@@ -543,6 +551,8 @@ type Querier interface {
 	GetScheduledReportByID(ctx context.Context, id string) (ScheduledReport, error)
 	// Whether agents may send redacted config content. No settings row means off.
 	GetSecurityConfigDiffsEnabled(ctx context.Context) (bool, error)
+	// Fleet-wide extra watched paths. No settings row means none.
+	GetSecurityExtraConfigPaths(ctx context.Context) ([]byte, error)
 	GetSecurityIncident(ctx context.Context, id string) (GetSecurityIncidentRow, error)
 	GetSessionAuthState(ctx context.Context, arg GetSessionAuthStateParams) (GetSessionAuthStateRow, error)
 	GetSessionByID(ctx context.Context, arg GetSessionByIDParams) (UserSession, error)
@@ -700,6 +710,7 @@ type Querier interface {
 	// created_at of each diff in the window, used to anchor config_drift and unit_change entries.
 	ListHostSecurityConfigDiffsInWindow(ctx context.Context, arg ListHostSecurityConfigDiffsInWindowParams) ([]ListHostSecurityConfigDiffsInWindowRow, error)
 	ListHostSecurityEvents(ctx context.Context, arg ListHostSecurityEventsParams) ([]HostSecurityEvent, error)
+	ListHostSecurityFileAttrs(ctx context.Context, hostID string) ([]ListHostSecurityFileAttrsRow, error)
 	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
 	ListHostSecurityListeners(ctx context.Context, hostID string) ([]ListHostSecurityListenersRow, error)
 	ListHostSecurityListenersOnPort(ctx context.Context, arg ListHostSecurityListenersOnPortParams) ([]ListHostSecurityListenersOnPortRow, error)
@@ -852,11 +863,15 @@ type Querier interface {
 	SetHostPatchRebootPending(ctx context.Context, arg SetHostPatchRebootPendingParams) error
 	// Accepting never downgrades a pinned key.
 	SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error
+	SetHostSecurityExtraPaths(ctx context.Context, arg SetHostSecurityExtraPathsParams) (int64, error)
 	SetHostSecurityLatestDetail(ctx context.Context, arg SetHostSecurityLatestDetailParams) error
 	SetHostSecurityListenerFailures(ctx context.Context, arg SetHostSecurityListenerFailuresParams) (int32, error)
+	// Expected listener key -> reports in a row it was missing.
+	SetHostSecurityListenerMisses(ctx context.Context, arg SetHostSecurityListenerMissesParams) error
 	SetNewsletterSubscribed(ctx context.Context, id string) error
 	SetPatchRunPolicySnapshot(ctx context.Context, arg SetPatchRunPolicySnapshotParams) error
 	SetPatchRunRebootRequired(ctx context.Context, arg SetPatchRunRebootRequiredParams) error
+	SetSecurityExtraConfigPaths(ctx context.Context, paths []byte) (int64, error)
 	// Records the naming run. Title and summary stay NULL when the run gave no
 	// usable answer, so the incident is not sent again.
 	SetSecurityIncidentAI(ctx context.Context, arg SetSecurityIncidentAIParams) (int64, error)
@@ -1016,6 +1031,8 @@ type Querier interface {
 	// so a bump keeps the stored flag and may only add it while first_seen is
 	// still inside the package window (pkg_slack_secs before now).
 	UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error)
+	// attrs: [{path, sha256, mode, owner, mtime}].
+	UpsertHostSecurityFileAttrs(ctx context.Context, arg UpsertHostSecurityFileAttrsParams) error
 	UpsertHostSecurityHourly(ctx context.Context, arg UpsertHostSecurityHourlyParams) error
 	// Records the host's current listening set (listeners: [{proto, addr, port,
 	// proc, pkg, lib_pkgs}]). updated_at moves only when the owner changed.

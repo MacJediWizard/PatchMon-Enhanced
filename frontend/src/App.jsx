@@ -72,6 +72,9 @@ const SettingsServerConfig = lazy(
 	() => import("./pages/settings/SettingsServerConfig"),
 );
 const SettingsMetrics = lazy(() => import("./pages/settings/SettingsMetrics"));
+const SecuritySettings = lazy(
+	() => import("./pages/settings/SecuritySettings"),
+);
 const ApiTokensSettings = lazy(
 	() => import("./pages/settings/ApiTokensSettings"),
 );
@@ -525,6 +528,14 @@ function AppRoutes() {
 							element={
 								<ProtectedRoute requirePermission="can_manage_settings">
 									<SettingsAgentConfig />
+								</ProtectedRoute>
+							}
+						/>
+						<Route
+							path="security"
+							element={
+								<ProtectedRoute requirePermission="can_manage_settings">
+									<SecuritySettings />
 								</ProtectedRoute>
 							}
 						/>

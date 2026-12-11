@@ -143,7 +143,8 @@ CREATE TABLE IF NOT EXISTS settings (
     ai_config_explain_enabled BOOLEAN NOT NULL DEFAULT false,
     ai_incident_story_enabled BOOLEAN NOT NULL DEFAULT false,
     security_config_diffs_enabled BOOLEAN NOT NULL DEFAULT true,
-    ai_security_ask_enabled BOOLEAN NOT NULL DEFAULT false
+    ai_security_ask_enabled BOOLEAN NOT NULL DEFAULT false,
+    security_extra_config_paths JSONB NOT NULL DEFAULT '[]'
 );
 
 -- host_groups
@@ -286,7 +287,8 @@ CREATE TABLE IF NOT EXISTS hosts (
     identity_conflict_at TIMESTAMP(3),
     enrolment_machine_id TEXT,
     security_enabled BOOLEAN NOT NULL DEFAULT false,
-    security_collectors JSONB NOT NULL DEFAULT '{}'
+    security_collectors JSONB NOT NULL DEFAULT '{}',
+    security_extra_paths JSONB NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_hosts_machine_id
@@ -844,7 +846,8 @@ CREATE TABLE IF NOT EXISTS host_security_state (
     last_factors JSONB NOT NULL DEFAULT '[]',
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     latest_detail JSONB,
-    listener_failures INTEGER NOT NULL DEFAULT 0
+    listener_failures INTEGER NOT NULL DEFAULT 0,
+    listener_misses JSONB NOT NULL DEFAULT '{}'
 );
 
 -- Welford (n <= 50) then EWMA running statistics per numeric metric.
@@ -861,11 +864,11 @@ CREATE TABLE IF NOT EXISTS host_security_baselines (
 );
 
 -- Known-good set members. kind: listener, config, process, ip, user,
--- outbound, ssh_key, unit, module, setuid.
+-- outbound, ssh_key, unit, module, setuid, mac_denial.
 -- source: learned (auto, only while calibrating), accepted, pinned.
 CREATE TABLE IF NOT EXISTS host_security_baseline_keys (
     host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('listener', 'config', 'process', 'ip', 'user', 'outbound', 'ssh_key', 'unit', 'module', 'setuid')),
+    kind TEXT NOT NULL CHECK (kind IN ('listener', 'config', 'process', 'ip', 'user', 'outbound', 'ssh_key', 'unit', 'module', 'setuid', 'mac_denial')),
     key TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'learned' CHECK (source IN ('learned', 'accepted', 'pinned')),
     first_seen TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -919,7 +922,7 @@ CREATE INDEX IF NOT EXISTS idx_host_security_attack_ips_last ON host_security_at
 -- The same indicator seen on two or more hosts within 30 minutes.
 CREATE TABLE IF NOT EXISTS security_incidents (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('source_ip', 'tmp_program', 'config_change', 'listener', 'ssh_key', 'setuid')),
+    kind TEXT NOT NULL CHECK (kind IN ('source_ip', 'tmp_program', 'config_change', 'listener', 'ssh_key', 'setuid', 'perm_change')),
     indicator TEXT NOT NULL,
     host_ids TEXT[] NOT NULL DEFAULT '{}',
     event_ids TEXT[] NOT NULL DEFAULT '{}',
@@ -1271,3 +1274,17 @@ CREATE TABLE IF NOT EXISTS mobile_devices (
 );
 CREATE INDEX IF NOT EXISTS idx_mobile_devices_user ON mobile_devices (user_id);
 CREATE INDEX IF NOT EXISTS idx_mobile_devices_bundle ON mobile_devices (bundle_id);
+
+-- Last reported mode, owner and modified time of watched config files and
+-- systemd units, to tell a permission change from a content change.
+CREATE TABLE IF NOT EXISTS host_security_file_attrs (
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('config', 'unit')),
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    mtime TIMESTAMP(3),
+    updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (host_id, kind, path)
+);

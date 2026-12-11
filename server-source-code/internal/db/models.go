@@ -383,6 +383,7 @@ type Host struct {
 	EnrolmentMachineID           *string            `json:"enrolment_machine_id"`
 	SecurityEnabled              bool               `json:"security_enabled"`
 	SecurityCollectors           []byte             `json:"security_collectors"`
+	SecurityExtraPaths           []byte             `json:"security_extra_paths"`
 }
 
 type HostDiskSample struct {
@@ -525,6 +526,17 @@ type HostSecurityEvent struct {
 	ResolvedAt   pgtype.Timestamp `json:"resolved_at"`
 }
 
+type HostSecurityFileAttr struct {
+	HostID    string           `json:"host_id"`
+	Kind      string           `json:"kind"`
+	Path      string           `json:"path"`
+	Sha256    string           `json:"sha256"`
+	Mode      string           `json:"mode"`
+	Owner     string           `json:"owner"`
+	Mtime     pgtype.Timestamp `json:"mtime"`
+	UpdatedAt pgtype.Timestamp `json:"updated_at"`
+}
+
 type HostSecurityHourly struct {
 	HostID        string           `json:"host_id"`
 	Hour          pgtype.Timestamp `json:"hour"`
@@ -596,6 +608,7 @@ type HostSecurityState struct {
 	UpdatedAt        pgtype.Timestamp `json:"updated_at"`
 	LatestDetail     []byte           `json:"latest_detail"`
 	ListenerFailures int32            `json:"listener_failures"`
+	ListenerMisses   []byte           `json:"listener_misses"`
 }
 
 type InstallState struct {
@@ -986,6 +999,7 @@ type Setting struct {
 	AiIncidentStoryEnabled          bool             `json:"ai_incident_story_enabled"`
 	SecurityConfigDiffsEnabled      bool             `json:"security_config_diffs_enabled"`
 	AiSecurityAskEnabled            bool             `json:"ai_security_ask_enabled"`
+	SecurityExtraConfigPaths        []byte           `json:"security_extra_config_paths"`
 }
 
 type SystemStatistic struct {

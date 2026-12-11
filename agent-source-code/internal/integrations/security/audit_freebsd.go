@@ -112,7 +112,7 @@ func (h *procHost) audit(ctx context.Context, check string, env Env) Result {
 		return Result{Status: StatusError, Reason: "read " + bsmControlFile + ": " + ctlErr.Error()}
 	}
 	running := h.auditdRunning()
-	b := h.auditRead(ctx, check, ctl.dir, env.Salt)
+	b := h.auditRead(ctx, check, ctl.dir, env.Salt, ctl.has("fm"))
 	missing := errors.Is(b.err, fs.ErrNotExist)
 	if b.err != nil && !missing {
 		return Result{Status: StatusError, Reason: b.err.Error()}
@@ -168,7 +168,9 @@ func (h *procHost) auditdRunning() bool {
 
 // auditRead returns this report's read of the trail, reading it when check
 // has already used the last one or the saved position has moved since.
-func (h *procHost) auditRead(_ context.Context, check, dir string, salt []byte) *bsmBatch {
+// permTracked says whether the fm class is recorded, so perm_changes can be
+// told apart from "not recorded".
+func (h *procHost) auditRead(_ context.Context, check, dir string, salt []byte, permTracked bool) *bsmBatch {
 	h.bsmMu.Lock()
 	defer h.bsmMu.Unlock()
 	if h.bsmPos == nil {
@@ -182,6 +184,7 @@ func (h *procHost) auditRead(_ context.Context, check, dir string, salt []byte) 
 		return b
 	}
 	b := &bsmBatch{from: saved, taken: map[string]bool{check: true}, tally: newBSMTally(h, salt, readEventClasses(h.path(bsmEventFile)))}
+	b.tally.permTracked = permTracked
 	h.bsmBatch = b
 	b.next, b.err = h.readTrail(saved, dir, b.tally)
 	return b
@@ -634,9 +637,11 @@ func (ctl auditControl) covers(check string) bool {
 	return ctl.has("ex")
 }
 
-// readEventClasses lists the events in audit_event that belong to a file
-// change class. nil (an unreadable file) counts every event.
-func readEventClasses(p string) map[uint16]bool {
+// readEventClasses maps the events in audit_event that belong to a file
+// change class to their operation: OpAttr for the fm (attribute change)
+// class, else OpWrite. nil (an unreadable file) counts every event as a
+// write.
+func readEventClasses(p string) map[uint16]string {
 	f, err := os.Open(p)
 	if err != nil {
 		return nil
@@ -646,8 +651,8 @@ func readEventClasses(p string) map[uint16]bool {
 }
 
 // parseEventClasses reads audit_event lines: "number:name:description:classes".
-func parseEventClasses(r io.Reader) map[uint16]bool {
-	out := map[uint16]bool{}
+func parseEventClasses(r io.Reader) map[uint16]string {
+	out := map[uint16]string{}
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		f := strings.Split(sc.Text(), ":")
@@ -658,12 +663,18 @@ func parseEventClasses(r io.Reader) map[uint16]bool {
 		if err != nil {
 			continue
 		}
+		var classes []string
 		for _, c := range strings.Split(f[3], ",") {
-			if slices.Contains(bsmFileClasses, strings.TrimSpace(c)) {
-				out[uint16(n)] = true
-				break
-			}
+			classes = append(classes, strings.TrimSpace(c))
 		}
+		if !slices.ContainsFunc(classes, func(c string) bool { return slices.Contains(bsmFileClasses, c) }) {
+			continue
+		}
+		op := OpWrite
+		if slices.Contains(classes, "fm") && !slices.Contains(classes, "fw") {
+			op = OpAttr
+		}
+		out[uint16(n)] = op
 	}
 	return out
 }
@@ -672,17 +683,22 @@ func parseEventClasses(r io.Reader) map[uint16]bool {
 type bsmTally struct {
 	h        *procHost
 	salt     []byte
-	fileEvts map[uint16]bool // nil = all
+	fileEvts map[uint16]string // event -> OpWrite or OpAttr; nil = all are writes
+	// permTracked: the fm class is recorded, so perm_changes is a list
+	// (maybe empty) rather than null.
+	permTracked bool
 
-	privesc  int
+	privesc  PrivescStats
 	pidExe   map[uint32]string // exec path per process seen in this read
 	files    []bsmFileHit
+	perms    []bsmFileHit // fm changes by logged-in users under auditPermDirs
 	tmpExecs []bsmTmpExec
 	users    map[uint32]string // uid -> name
 }
 
 type bsmFileHit struct {
 	path string
+	op   string
 	pid  uint32
 	exe  string // from an earlier exec record in this read; "" = look up
 	user string
@@ -692,7 +708,7 @@ type bsmTmpExec struct {
 	path, user string
 }
 
-func newBSMTally(h *procHost, salt []byte, fileEvts map[uint16]bool) *bsmTally {
+func newBSMTally(h *procHost, salt []byte, fileEvts map[uint16]string) *bsmTally {
 	return &bsmTally{h: h, salt: salt, fileEvts: fileEvts, pidExe: map[uint32]string{}, users: map[uint32]string{}}
 }
 
@@ -711,7 +727,7 @@ func (t *bsmTally) record(rec []byte) {
 			t.pidExe[r.pid] = prog
 		}
 		if slices.Contains(bsmPrivesc, prog) {
-			t.privesc++
+			t.privesc.add(privescProgram(prog))
 		}
 		for _, p := range r.paths {
 			if p = path.Clean(p); bsmInTmp(p) && len(t.tmpExecs) < bsmMaxRuns {
@@ -721,14 +737,32 @@ func (t *bsmTally) record(rec []byte) {
 		}
 		return
 	}
-	if t.fileEvts != nil && !t.fileEvts[r.event] {
-		return
+	op := OpWrite
+	if t.fileEvts != nil {
+		var ok bool
+		if op, ok = t.fileEvts[r.event]; !ok {
+			return
+		}
 	}
 	for _, p := range r.paths {
 		p = path.Clean(p)
 		for _, w := range bsmWatched {
 			if p == w || strings.HasPrefix(p, w+"/") {
-				t.files = append(t.files, bsmFileHit{path: cleanString(p), pid: r.pid, exe: t.pidExe[r.pid], user: t.userOf(r)})
+				t.files = append(t.files, bsmFileHit{path: cleanString(p), op: op, pid: r.pid, exe: t.pidExe[r.pid], user: t.userOf(r)})
+				return
+			}
+		}
+	}
+	// Like the Linux pm_perm rules: attribute changes by logged-in users
+	// (audit user 1000 and up) under the system folders.
+	if op != OpAttr || !r.returned || !r.success || r.auid < 1000 || r.auid == bsmUnsetAUID || len(t.perms) >= bsmMaxRuns {
+		return
+	}
+	for _, p := range r.paths {
+		p = path.Clean(p)
+		for _, d := range auditPermDirs {
+			if strings.HasPrefix(p, d+"/") {
+				t.perms = append(t.perms, bsmFileHit{path: cleanString(p), op: op, pid: r.pid, exe: t.pidExe[r.pid], user: t.userOf(r)})
 				return
 			}
 		}
@@ -754,7 +788,7 @@ func (t *bsmTally) userOf(r bsmRecord) string {
 func (t *bsmTally) count(check string) int {
 	switch check {
 	case Privesc:
-		return t.privesc
+		return t.privesc.Count
 	case FileAccess:
 		return len(t.files)
 	}
@@ -773,17 +807,26 @@ func (t *bsmTally) hash(name string) string {
 func (t *bsmTally) data(check string) any {
 	switch check {
 	case Privesc:
-		return PrivescStats{Count: t.privesc}
+		return t.privesc
 	case FileAccess:
-		return FileAccessStats{Hits: t.fileHits()}
+		st := FileAccessStats{Hits: t.fileHits(t.files)}
+		if t.permTracked {
+			perms := t.fileHits(t.perms)
+			st.PermChanges = make([]PermChange, len(perms))
+			for i, h := range perms {
+				st.PermChanges[i] = PermChange(h)
+			}
+		}
+		return st
 	}
 	return TmpExecStats{Execs: t.tmpExecHits()}
 }
 
-func (t *bsmTally) fileHits() []FileHit {
+// fileHits groups file changes by path, operation, program and user.
+func (t *bsmTally) fileHits(files []bsmFileHit) []FileHit {
 	counts := map[FileHit]int{}
 	live := map[uint32]string{}
-	for _, f := range t.files {
+	for _, f := range files {
 		exe := f.exe
 		if exe == "" {
 			// No exec of this process in the read: ask the kernel, if it
@@ -798,7 +841,7 @@ func (t *bsmTally) fileHits() []FileHit {
 		if exe != "" {
 			exe = cleanString(aliasHome(exe, t.salt))
 		}
-		counts[FileHit{Path: f.path, Exe: exe, User: t.hash(f.user)}]++
+		counts[FileHit{Path: f.path, Exe: exe, User: t.hash(f.user), Op: f.op}]++
 	}
 	out := make([]FileHit, 0, len(counts))
 	for h, n := range counts {
@@ -806,7 +849,8 @@ func (t *bsmTally) fileHits() []FileHit {
 		out = append(out, h)
 	}
 	slices.SortFunc(out, func(a, b FileHit) int {
-		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User))
+		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Op, b.Op),
+			cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User))
 	})
 	if len(out) > bsmMaxHits {
 		out = out[:bsmMaxHits]
@@ -906,4 +950,10 @@ func (h *procHost) hashTmpProgram(p string) string {
 		return hex.EncodeToString(sum.Sum(nil))
 	}
 	return ""
+}
+
+// macDenials: FreeBSD has no SELinux or AppArmor (unsupportedChecks stops
+// the call before it gets here).
+func (h *procHost) macDenials(context.Context, Env) Result {
+	return unsupported(unsupportedChecks[MACDenials])
 }

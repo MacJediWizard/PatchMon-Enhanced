@@ -188,6 +188,10 @@ describe("new security alert types", () => {
 		"security_new_kernel_module",
 		"security_kernel_taint",
 		"security_setuid_change",
+		"security_listener_missing",
+		"security_mac_denial",
+		"security_config_perm_change",
+		"security_sensitive_file_change",
 	];
 
 	it("can be routed, with their cleared events", () => {

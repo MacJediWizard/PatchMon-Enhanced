@@ -38,8 +38,8 @@ var StageLabels = map[string]string{
 	StageContext:    "Background",
 }
 
-// EventStage returns the stage of an event type; config_drift depends on
-// the file that changed.
+// EventStage returns the stage of an event type; config_drift and the other
+// file events depend on the file that changed.
 func EventStage(eventType, path string) string {
 	switch eventType {
 	case "brute_force":
@@ -52,7 +52,7 @@ func EventStage(eventType, path string) string {
 		return StagePrivEsc
 	case "ssh_key_change", "unit_change", "new_kernel_module":
 		return StageStartup
-	case "config_drift":
+	case "config_drift", "config_perm_change", "sensitive_file_change":
 		switch PathKind(path, false) {
 		case KindCron, KindPreload:
 			return StageStartup

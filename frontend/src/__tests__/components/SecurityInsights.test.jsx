@@ -330,6 +330,39 @@ describe("SecurityInsights", () => {
 		expect(suidBadge.className).toMatch(/bg-red-50/);
 	});
 
+	it("describes a shared permission change by path and mode, never the owner", async () => {
+		securityAPI.getSummary.mockResolvedValue({
+			data: summary({
+				incidents: [
+					{
+						id: "inc-perm",
+						kind: "perm_change",
+						indicator: "/etc/sudoers.d/app@0666:0123abcd",
+						host_ids: ["h-high", "h-stale"],
+						host_names: ["web-1", "db-1"],
+						event_count: 2,
+						first_seen: now,
+						last_seen: now,
+						status: "open",
+						resolved_at: null,
+					},
+				],
+			}),
+		});
+		renderWith(<SecurityInsights />);
+		expect(
+			await screen.findByText(
+				"/etc/sudoers.d/app got the same permissions on 2 hosts",
+			),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(
+				"The mode (now 0666) or owner changed the same way, with the content unchanged. Fine if you rolled it out yourself.",
+			),
+		).toBeInTheDocument();
+		expect(screen.queryByText(/0123abcd/)).toBeNull();
+	});
+
 	it("incident Show timeline toggle", async () => {
 		securityAPI.getSummary.mockResolvedValue({
 			data: summary({

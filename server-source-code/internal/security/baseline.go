@@ -119,3 +119,14 @@ func (s Stats) Excess(x float64) int {
 	}
 	return int(math.Ceil(x - t))
 }
+
+// SuExcess returns how many su runs are above the usual for the host, or 0
+// while su_count is still learning. Unlike Excess it has no sigma floor: a
+// host that never runs su counts its first one, while a host whose jobs run
+// su every interval counts only runs beyond one learned deviation.
+func (s Stats) SuExcess(x int) int {
+	if x <= 0 || PhaseFor(s.N) != PhaseLearned {
+		return 0
+	}
+	return max(x-int(math.Ceil(s.Mu()+s.Sigma())), 0)
+}

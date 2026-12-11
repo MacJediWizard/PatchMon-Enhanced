@@ -41,9 +41,11 @@ const (
 	maxSecurityExecs     = 500
 	maxSecurityProcs     = 500
 	maxSecurityHighMem   = 20
-	maxSecurityPeers     = 200
-	maxSecurityString    = 4096
-	maxClockSkew         = 10 * time.Minute
+	// maxSecurityHighThreads matches the agent's maxHighThreads.
+	maxSecurityHighThreads = 50
+	maxSecurityPeers       = 200
+	maxSecurityString      = 4096
+	maxClockSkew           = 10 * time.Minute
 )
 
 // Collector names. Only these may be enabled or reported.
@@ -64,6 +66,7 @@ var SecurityCollectors = []string{
 	CollectorAuth, CollectorPrivesc, CollectorFileAccess, CollectorTmpExec,
 	CollectorListeners, CollectorConfigs, CollectorProcesses, CollectorProcessTree,
 	CollectorConnections, CollectorSSHKeys, CollectorSystemdUnits, CollectorKernelModules, CollectorSetuid,
+	CollectorMacDenials,
 }
 
 // RecommendedSecurityCollectors are the collectors that need nothing extra on
@@ -73,6 +76,7 @@ var SecurityCollectors = []string{
 var RecommendedSecurityCollectors = []string{
 	CollectorAuth, CollectorListeners, CollectorConfigs, CollectorProcesses, CollectorProcessTree,
 	CollectorConnections, CollectorSSHKeys, CollectorSystemdUnits, CollectorKernelModules, CollectorSetuid,
+	CollectorMacDenials,
 }
 
 // securityLateCollectors are checks added after the first agents shipped. An
@@ -86,6 +90,7 @@ var securityLateCollectors = map[string]string{
 	CollectorSystemdUnits:  "update the PatchMon agent to use this check",
 	CollectorKernelModules: "update the PatchMon agent to use this check",
 	CollectorSetuid:        "update the PatchMon agent to use this check",
+	CollectorMacDenials:    "update the PatchMon agent to use this check",
 }
 
 // ErrSecurityDisabled means the host has security monitoring turned off.
@@ -131,17 +136,36 @@ type secAuthData struct {
 	} `json:"by_source"`
 }
 
+// secPrivescData is the privesc check. Count is the total; newer agents also
+// split it by program, and a missing split means "not reported", not zero.
 type secPrivescData struct {
-	Count int `json:"count"`
+	Count  int  `json:"count"`
+	Sudo   *int `json:"sudo,omitempty"`
+	Su     *int `json:"su,omitempty"`
+	Pkexec *int `json:"pkexec,omitempty"`
+	Doas   *int `json:"doas,omitempty"`
+	// RulesVersion is the PatchMon audit rules version in force on the host
+	// (Linux agents from rules version 2 on); nil means not reported.
+	RulesVersion *int `json:"rules_version,omitempty"`
 }
 
 type secFileAccessData struct {
-	Hits []struct {
-		Path  string `json:"path"`
-		Exe   string `json:"exe"`
-		User  string `json:"user"`
-		Count int    `json:"count"`
-	} `json:"hits"`
+	Hits []secFileHit `json:"hits"`
+	// PermChanges are chmod/chown-family calls on watched folders (newer
+	// agents only).
+	PermChanges []secFileHit `json:"perm_changes"`
+	// RulesVersion: see secPrivescData.
+	RulesVersion *int `json:"rules_version,omitempty"`
+}
+
+// secFileHit is one watched file and the program that changed it. User is
+// HashUser output. Op is "write" or "attr"; older agents leave it empty.
+type secFileHit struct {
+	Path  string `json:"path"`
+	Exe   string `json:"exe"`
+	User  string `json:"user"`
+	Op    string `json:"op"`
+	Count int    `json:"count"`
 }
 
 type secTmpExecData struct {
@@ -173,6 +197,9 @@ type secConfig struct {
 	// Diff is the redacted change since the agent's last accepted copy, sent
 	// only when change capture is on. Older agents never send it.
 	Diff *security.ConfigDiff `json:"diff"`
+	// Mtime is the file's modified time (RFC 3339), shown but never part of
+	// the baseline key. Older agents leave it empty.
+	Mtime string `json:"mtime"`
 }
 
 type secProcessData struct {
@@ -183,24 +210,37 @@ type secProcessData struct {
 	Stuck       int              `json:"stuck"`
 	LongRunning int              `json:"long_running"`
 	HighMem     []secHighMemProc `json:"high_mem"`
+	// Threads is the host's thread total and HighThreads the processes over
+	// 1000 threads; shown, not scored. nil from older agents.
+	Threads     *int             `json:"threads,omitempty"`
+	HighThreads []secHighThreads `json:"high_threads"`
+}
+
+// secHighThreads is a process with more than 1000 threads.
+type secHighThreads struct {
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe"`
+	Threads int    `json:"threads"`
 }
 
 // secHighFD is a process with many open files. Exe is /proc/<pid>/exe with
 // home folders aliased, and the kernel's " (deleted)" suffix kept; older
 // agents and FreeBSD leave it empty.
 type secHighFD struct {
-	Name string `json:"name"`
-	FDs  int    `json:"fds"`
-	Exe  string `json:"exe"`
+	Name    string `json:"name"`
+	FDs     int    `json:"fds"`
+	Exe     string `json:"exe"`
+	Threads *int   `json:"threads,omitempty"`
 }
 
 // secHighMemProc is a process using 1 GiB or more of RAM. Exe has home
 // folder names replaced by the agent; User is HashUser output.
 type secHighMemProc struct {
-	Comm  string `json:"comm"`
-	Exe   string `json:"exe"`
-	RSSMB int    `json:"rss_mb"`
-	User  string `json:"user"`
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe"`
+	RSSMB   int    `json:"rss_mb"`
+	User    string `json:"user"`
+	Threads *int   `json:"threads,omitempty"`
 }
 
 // secConnectionsData is the connections check: established TCP connections
@@ -276,6 +316,9 @@ type SecurityAgentConfig struct {
 	// ConfigDiffs lets the agent read watched files and send redacted
 	// changes. Older agents ignore it.
 	ConfigDiffs bool `json:"config_diffs"`
+	// ExtraPaths are admin-chosen files the configs check also watches: the
+	// global list and this host's, merged. Older agents ignore it.
+	ExtraPaths []string `json:"extra_paths"`
 }
 
 // SecurityStore persists host security watchdog data.
@@ -361,7 +404,12 @@ func (s *SecurityStore) AgentConfig(ctx context.Context, hostID string) (*Securi
 	if err != nil {
 		return nil, err
 	}
+	extra, err := agentExtraPaths(ctx, d.Queries, hostID)
+	if err != nil {
+		return nil, err
+	}
 	return &SecurityAgentConfig{
+		ExtraPaths:  extra,
 		Collectors:  names,
 		Salt:        base64.StdEncoding.EncodeToString(salt.Salt),
 		SaltID:      salt.SaltID,
@@ -696,6 +744,27 @@ func processEvidence(m secProcessMatch, key string) map[string]any {
 	return ev
 }
 
+// maxAuditRulesVersion bounds the audit rules version an agent may report.
+const maxAuditRulesVersion = 1000
+
+// auditRulesSeen collects the audit rules version the privesc and
+// file_access checks report. reported is set once either check sent data.
+type auditRulesSeen struct {
+	reported bool
+	version  *int
+}
+
+func (a *auditRulesSeen) see(v *int) error {
+	if v != nil && (*v < 0 || *v > maxAuditRulesVersion) {
+		return invalidf("audit rules_version out of range")
+	}
+	a.reported = true
+	if v != nil && *v > 0 && (a.version == nil || *v > *a.version) {
+		a.version = v
+	}
+	return nil
+}
+
 // validateProcesses checks the processes check fields added for stuck and
 // large processes.
 func validateProcesses(p *secProcessData) error {
@@ -719,6 +788,33 @@ func validateProcesses(p *secProcessData) error {
 		}
 		if h.User != "" && !isHashedUser(h.User) {
 			return invalidf("high_mem user must be a hashed user name")
+		}
+		if h.Threads != nil && *h.Threads < 0 {
+			return invalidf("collector processes: threads must not be negative")
+		}
+	}
+	for _, h := range p.HighFD {
+		if h.Threads != nil && *h.Threads < 0 {
+			return invalidf("collector processes: threads must not be negative")
+		}
+	}
+	if p.Threads != nil && *p.Threads < 0 {
+		return invalidf("collector processes: threads must not be negative")
+	}
+	if len(p.HighThreads) > maxSecurityHighThreads {
+		return invalidf("collector processes: too many high_threads entries")
+	}
+	for _, h := range p.HighThreads {
+		if h.Threads < 0 {
+			return invalidf("collector processes: threads must not be negative")
+		}
+		if err := checkStr("high_threads comm", h.Comm); err != nil {
+			return err
+		}
+		if h.Exe != "" {
+			if err := checkPath("high_threads exe", h.Exe); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -987,14 +1083,16 @@ type secEvent struct {
 // securityEventSources maps each collector to the event types it opens.
 var securityEventSources = map[string][]string{
 	CollectorAuth:          {"brute_force", "new_auth_source"},
-	CollectorListeners:     {"new_listener"},
-	CollectorConfigs:       {"config_drift", "password_change", "config_world_writable"},
+	CollectorListeners:     {"new_listener", "listener_missing"},
+	CollectorConfigs:       {"config_drift", "password_change", "config_world_writable", "config_perm_change"},
 	CollectorPrivesc:       {"privesc_anomaly"},
 	CollectorTmpExec:       {"tmp_exec"},
+	CollectorFileAccess:    {"sensitive_file_change"},
+	CollectorMacDenials:    {"mac_denial"},
 	CollectorProcessTree:   {"suspicious_process"},
 	CollectorConnections:   {"attacker_contact", "new_outbound"},
 	CollectorSSHKeys:       {"ssh_key_change", "persistence_note"},
-	CollectorSystemdUnits:  {"unit_change", "persistence_note"},
+	CollectorSystemdUnits:  {"unit_change", "persistence_note", "config_perm_change"},
 	CollectorKernelModules: {"new_kernel_module", "kernel_taint", "persistence_note"},
 	CollectorSetuid:        {"setuid_change", "persistence_note"},
 }
@@ -1004,7 +1102,7 @@ var securityEventSources = map[string][]string{
 // the alert is seen; every other event is a condition that closes once
 // reports stop repeating it for securityQuietIntervals report intervals.
 var securityOneShotEvents = map[string]bool{"tmp_exec": true, "password_change": true, "salt_rotated": true, "suspicious_process": true,
-	"persistence_note": true}
+	"persistence_note": true, "config_perm_change": true, "sensitive_file_change": true, "mac_denial": true}
 
 const (
 	securityQuietIntervals = 3
@@ -1169,6 +1267,22 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	}
 	accepted := map[string]string{}
 	_ = json.Unmarshal(state.AcceptedHashes, &accepted)
+	misses := parseListenerMisses(state.ListenerMisses)
+	newMisses := misses // changed only by a full listeners report
+	var prevAttrs map[string]db.ListHostSecurityFileAttrsRow
+	loadAttrs := func() (map[string]db.ListHostSecurityFileAttrsRow, error) {
+		if prevAttrs == nil {
+			rows, err := q.ListHostSecurityFileAttrs(ctx, hostID)
+			if err != nil {
+				return nil, err
+			}
+			prevAttrs = map[string]db.ListHostSecurityFileAttrsRow{}
+			for _, r := range rows {
+				prevAttrs[r.Kind+"\x00"+r.Path] = r
+			}
+		}
+		return prevAttrs, nil
+	}
 	listenerFailures := -1 // set when this report changes the count
 	portRows, err := q.ListHostContainerPorts(ctx, hostID)
 	if err != nil {
@@ -1278,6 +1392,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	// The previous detail stays when a check reports "unchanged" (no data).
 	var detail SecurityLatestDetail
 	_ = unmarshalIfSet(state.LatestDetail, &detail)
+	var auditRules auditRulesSeen
 	// baselineOnly samples are learned like metrics but kept out of the
 	// report's Metrics: "seen:<check>" counters and per-program fd counts.
 	baselineOnly := map[string]float64{}
@@ -1382,26 +1497,49 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			if err := decode(name, c.Data, &p); err != nil {
 				return nil, err
 			}
-			in.PrivescEvents = float64(max(p.Count, 0))
+			if p.Count < 0 || slices.ContainsFunc([]*int{p.Sudo, p.Su, p.Pkexec, p.Doas}, func(v *int) bool { return v != nil && *v < 0 }) {
+				return nil, invalidf("collector privesc: negative counts")
+			}
+			if err := auditRules.see(p.RulesVersion); err != nil {
+				return nil, err
+			}
+			in.PrivescEvents = float64(p.Count)
+			detail.Privesc = privescView(&p)
 			in.PrivescStats = stats["privesc_count"]
 			metrics["privesc_count"] = in.PrivescEvents
+			if p.Su != nil {
+				// Only a newer agent counts su apart; an older one sends no
+				// split, which must not read as "no su".
+				in.SuUses = *p.Su
+				in.SuStats = stats["su_count"]
+				metrics["su_count"] = float64(*p.Su)
+			}
 		case CollectorFileAccess:
 			var f secFileAccessData
 			if err := decode(name, c.Data, &f); err != nil {
 				return nil, err
 			}
-			if len(f.Hits) > maxSecurityHits {
-				return nil, invalidf("collector file_access: too many hits")
+			if err := errors.Join(validateFileHits("file_access hit", f.Hits), validateFileHits("perm_change", f.PermChanges)); err != nil {
+				return nil, err
+			}
+			if err := auditRules.see(f.RulesVersion); err != nil {
+				return nil, err
 			}
 			total := 0
 			for _, h := range f.Hits {
-				if err := checkPath("file_access path", h.Path); err != nil {
-					return nil, err
-				}
 				in.SensitiveFiles = append(in.SensitiveFiles, h.Path)
 				total += max(h.Count, 1)
 			}
 			metrics["file_access_count"] = float64(total)
+			if f.PermChanges != nil {
+				permTotal := 0
+				for _, h := range f.PermChanges {
+					permTotal += max(h.Count, 1)
+				}
+				metrics["perm_change_count"] = float64(permTotal)
+			}
+			events = append(events, sensitiveFileEvents(hostID, f.Hits)...)
+			detail.FileAccess = fileAccessView(&f)
 		case CollectorTmpExec:
 			var t secTmpExecData
 			if err := decode(name, c.Data, &t); err != nil {
@@ -1435,6 +1573,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				return nil, invalidf("collector listeners: too many entries")
 			}
 			listenerSeen := map[string]bool{} // baseline keys sorted in this report
+			present := map[string]bool{}      // numbered keys listening now
 			var current []listenerRow         // the full set, stored after the loop
 			currentSeen := map[string]bool{}
 			for _, l := range ls {
@@ -1453,6 +1592,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					current = append(current, row)
 				}
 				sl := security.Listener{Proto: l.Proto, Port: l.Port, Proc: l.Proc, Pkg: l.Pkg, Addr: l.Addr, LibPkgs: libs}
+				present[sl.Key()] = true
 				if l.Proto == "tcp" {
 					listening[l.Port] = true
 				}
@@ -1489,6 +1629,23 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				}
 			}
 			metrics["listener_count"] = float64(len(ls))
+			miss, err := listenerMisses(ctx, q, hostID, keySource["listener"], autoLearn, present, misses)
+			if err != nil {
+				return nil, err
+			}
+			newMisses = miss.misses
+			if len(newMisses) > 0 {
+				// Keep full sets coming while an expected port is away, so
+				// the streak counts every report.
+				clean = false
+			}
+			events = append(events, miss.events...)
+			in.MissingListeners = append(in.MissingListeners, miss.labels...)
+			for _, k := range miss.resolve {
+				if _, err := q.ResolveHostSecurityEvent(ctx, db.ResolveHostSecurityEventParams{HostID: hostID, ConditionKey: k}); err != nil {
+					return nil, err
+				}
+			}
 			if err := syncHostSecurityListeners(ctx, q, hostID, current); err != nil {
 				return nil, err
 			}
@@ -1501,11 +1658,24 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			if len(cs) > maxSecurityConfigs {
 				return nil, invalidf("collector configs: too many entries")
 			}
+			prev, err := loadAttrs()
+			if err != nil {
+				return nil, err
+			}
+			prevConfigAttrs := map[string]bool{}
+			for k := range prev {
+				if kind, p, ok := strings.Cut(k, "\x00"); ok && kind == "config" {
+					prevConfigAttrs[p] = true
+				}
+			}
+			attrs := make([]fileAttr, 0, len(cs))
 			for _, cf := range cs {
 				if err := errors.Join(checkPath("config path", cf.Path), checkSHA("config sha256", cf.SHA256), checkStr("config pkg", cf.Pkg),
 					checkStr("config mode", cf.Mode), checkStr("config owner", cf.Owner)); err != nil {
 					return nil, err
 				}
+				attr := newFileAttr(cf.Path, cf.SHA256, cf.Mode, cf.Owner, cf.Mtime)
+				attrs = append(attrs, attr)
 				if worldWritable(cf.Mode) {
 					// Not a baseline question: a file anyone can change is a risk
 					// even if it was always like that. Keep the agent sending the
@@ -1524,7 +1694,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					refresh = append(refresh, [2]string{"config", key})
 					continue
 				}
-				if autoLearn {
+				if autoLearn || firstSightLearn(cf.Path, lastSeenByPath["config"], prevConfigAttrs) {
 					touch = append(touch, [2]string{"config", key})
 					continue
 				}
@@ -1534,8 +1704,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					continue
 				}
 				clean = false
-				events = append(events, secEvent{"config_drift", "warning", "cfg:" + hostID + ":" + cf.Path,
-					map[string]any{"path": cf.Path, "sha256": cf.SHA256, "mode": cf.Mode, "owner": cf.Owner, "pkg": cf.Pkg}})
+				drift := map[string]any{"path": cf.Path, "sha256": cf.SHA256, "mode": cf.Mode, "owner": cf.Owner, "pkg": cf.Pkg}
+				if attr.mtime != "" {
+					drift["mtime"] = attr.mtime
+				}
+				events = append(events, secEvent{"config_drift", "warning", "cfg:" + hostID + ":" + cf.Path, drift})
 				if cf.Diff != nil {
 					diffs = append(diffs, secConfigDiff{Source: "config", Path: cf.Path, SHA256Before: cf.Diff.FromSHA256,
 						SHA256After: cf.SHA256, Diff: cf.Diff, EventKey: "cfg:" + hostID + ":" + cf.Path})
@@ -1546,6 +1719,34 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			}
 			if err := syncHostSecurityConfigs(ctx, q, hostID, cs); err != nil {
 				return nil, err
+			}
+			if !autoLearn {
+				events = append(events, checkPermChanges(hostID, "config", prev, attrs, &in)...)
+			}
+			if err := syncFileAttrs(ctx, q, hostID, "config", attrs, false); err != nil {
+				return nil, err
+			}
+		case CollectorMacDenials:
+			var d secMacDenialsData
+			if err := decode(name, c.Data, &d); err != nil {
+				return nil, err
+			}
+			if err := validateMacDenials(&d); err != nil {
+				return nil, err
+			}
+			learning := autoLearn || security.AutoLearnKeys(stats["seen:"+name].N)
+			macEvents, macClean := checkMacDenials(hostID, &d, learning, observe, &in)
+			events = append(events, macEvents...)
+			clean = clean && macClean
+			metrics["mac_denials_total"] = float64(d.Total)
+			detail.MacDenials = macDenialsView(&d)
+			if note := macDenialsNote(&d); note != "" {
+				if detail.Notes == nil {
+					detail.Notes = map[string]string{}
+				}
+				detail.Notes[name] = note
+			} else {
+				delete(detail.Notes, name)
 			}
 		case CollectorProcesses:
 			var p secProcessData
@@ -1627,6 +1828,13 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			pr, err := ingestPersist(name, hostID, c.Data, known, keySource, learning, relearn, stats[setuidSweptMetric].N > 0, win, &in)
 			if err != nil {
 				return nil, err
+			}
+			if name == CollectorSystemdUnits {
+				permEvents, err := unitPermChanges(ctx, q, hostID, c.Data, learning, loadAttrs, &in)
+				if err != nil {
+					return nil, err
+				}
+				events = append(events, permEvents...)
 			}
 			if pr.swept {
 				baselineOnly[setuidSweptMetric] = 1
@@ -1755,8 +1963,17 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		if err := syncHostSecurityConfigs(ctx, q, hostID, nil); err != nil {
 			return nil, err
 		}
+		if err := syncFileAttrs(ctx, q, hostID, "config", nil, false); err != nil {
+			return nil, err
+		}
+	}
+	if !enabled[CollectorSystemdUnits] {
+		if err := syncFileAttrs(ctx, q, hostID, "unit", nil, false); err != nil {
+			return nil, err
+		}
 	}
 	if !enabled[CollectorListeners] {
+		newMisses = map[string]listenerMiss{}
 		// Without the listeners check the stored set goes stale, so patch
 		// priority stops ranking by it.
 		if err := q.DeleteHostSecurityListeners(ctx, hostID); err != nil {
@@ -1841,6 +2058,15 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	}); err != nil {
 		return nil, err
 	}
+	if !maps.Equal(newMisses, misses) {
+		b, err := json.Marshal(newMisses)
+		if err != nil {
+			return nil, err
+		}
+		if err := q.SetHostSecurityListenerMisses(ctx, db.SetHostSecurityListenerMissesParams{Misses: b, HostID: hostID}); err != nil {
+			return nil, err
+		}
+	}
 	if listenerFailures >= 0 && listenerFailures != int(state.ListenerFailures) {
 		if _, err := q.SetHostSecurityListenerFailures(ctx, db.SetHostSecurityListenerFailuresParams{
 			N: int32(min(listenerFailures, 1<<20)), HostID: hostID,
@@ -1854,13 +2080,31 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if in.Collectors[CollectorConnections] != security.CollectorOK {
 		detail.Connections = nil
 	}
+	if in.Collectors[CollectorPrivesc] != security.CollectorOK {
+		detail.Privesc = nil
+	}
+	if in.Collectors[CollectorMacDenials] != security.CollectorOK {
+		detail.MacDenials = nil
+	}
+	if in.Collectors[CollectorFileAccess] != security.CollectorOK {
+		detail.FileAccess = nil
+	}
 	for name, note := range detail.Notes {
 		if in.Collectors[name] != security.CollectorOK || note == "" {
 			delete(detail.Notes, name)
 		}
 	}
+	switch {
+	case auditRules.reported:
+		// A check with data this time: its version, or nil from an agent
+		// that does not report one.
+		detail.AuditRulesVersion = auditRules.version
+	case in.Collectors[CollectorPrivesc] != security.CollectorOK && in.Collectors[CollectorFileAccess] != security.CollectorOK:
+		detail.AuditRulesVersion = nil
+	}
 	var detailJSON []byte
-	if detail.Processes != nil || detail.Connections != nil || len(detail.Notes) > 0 {
+	if detail.Processes != nil || detail.Connections != nil || len(detail.Notes) > 0 || detail.AuditRulesVersion != nil ||
+		detail.Privesc != nil || detail.MacDenials != nil || detail.FileAccess != nil {
 		if detailJSON, err = json.Marshal(detail); err != nil {
 			return nil, err
 		}

@@ -18,7 +18,7 @@ RUN npm ci --workspace=frontend --include=dev --include-workspace-root --ignore-
 COPY frontend/ frontend/
 RUN npm run build --workspace=frontend
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine3.24 AS gobuild
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24 AS gobuild
 ARG PATCHMON_VERSION
 ARG TARGETARCH
 RUN apk add --no-cache make \

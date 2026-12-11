@@ -4,8 +4,8 @@ Three of the security checks read the Linux audit log, which auditd writes:
 
 | Check | What it reports | Example |
 |---|---|---|
-| Privilege escalation (`privesc`) | How many times sudo, su or pkexec was run since the last report | "sudo was used 4 times" |
-| Sensitive file changes (`file_access`) | Which watched file changed, which program changed it, and a coded name for the user | "/etc/shadow changed by /usr/sbin/vipw, user_3fa1c2d9" |
+| Privilege escalation (`privesc`) | How many times sudo, su, pkexec (and doas on FreeBSD) were run since the last report, in total and per program | "sudo was used 4 times, su once" |
+| Sensitive file changes (`file_access`) | Which watched file changed, whether its content (`write`) or its mode, owner or extended attributes (`attr`) changed, which program changed it, and a coded name for the user. Also permission and owner changes by logged-in users anywhere under /etc, /usr/bin, /usr/sbin, /usr/local/bin and /boot | "/etc/shadow changed (write) by /usr/sbin/vipw, user_3fa1c2d9" |
 | Programs run from temp folders (`tmp_exec`) | A program started from /tmp, /var/tmp or /dev/shm, with its sha256 when the file still exists | "/tmp/x/run.sh ran, sha256 9f2c..." |
 
 auditd only records what its rules ask for. Without the PatchMon rules these
@@ -43,8 +43,8 @@ FreeBSD and Windows too:
 
 ## What the agent sends, and what it never sends
 
-- It reads only events tagged with the keys `pm_priv`, `pm_file` and
-  `pm_tmpexec`. Everything else in the audit log is skipped.
+- It reads only events tagged with the keys `pm_priv`, `pm_su`, `pm_file`,
+  `pm_perm` and `pm_tmpexec`. Everything else in the audit log is skipped.
 - It never reads command arguments. The audit records that hold them
   (EXECVE and PROCTITLE) are skipped without being parsed, so a password
   typed on a command line never leaves the host.
@@ -74,7 +74,7 @@ whose security watchdog is on. The agent then:
    is given up to four minutes.
 2. Enables auditd at boot and starts it (systemd, or OpenRC on Alpine).
 3. Writes the rules below to `/etc/audit/rules.d/patchmon.rules`, loads them,
-   and checks that all three keys are active.
+   and checks that all five keys are active.
 
 PatchMon shows the result, for example "Audit rules installed and loaded" or
 the package manager's own error. While the package installs, the button reads
@@ -108,12 +108,13 @@ The rules:
 
 ```
 ## PatchMon security watchdog: built-in audit rules.
+## PatchMon audit rules version 2
 ## The PatchMon agent reads only events tagged with the pm_* keys below.
 
-## Privilege escalation: each run of sudo, su or pkexec
+## Privilege escalation: each run of sudo, pkexec or su
 -w /usr/bin/sudo -p x -k pm_priv
--w /usr/bin/su -p x -k pm_priv
 -w /usr/bin/pkexec -p x -k pm_priv
+-w /usr/bin/su -p x -k pm_su
 
 ## Sensitive files: writes and permission or owner changes
 -w /etc/passwd -p wa -k pm_file
@@ -126,6 +127,14 @@ The rules:
 -w /etc/ld.so.preload -p wa -k pm_file
 -w /etc/pam.d -p wa -k pm_file
 -w /root/.ssh -p wa -k pm_file
+
+## Permission, owner and extended attribute changes by logged-in users
+## under the system config and program folders
+-a always,exit -F dir=/etc -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/usr/bin -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/usr/sbin -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/usr/local/bin -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
+-a always,exit -F dir=/boot -F perm=a -F auid>=1000 -F auid!=4294967295 -k pm_perm
 
 ## Programs run from temporary directories
 -w /tmp -p x -k pm_tmpexec
@@ -140,7 +149,31 @@ Notes:
 - A watch on a file that does not exist yet (such as `/etc/ld.so.preload`) is
   fine as long as its folder exists. The watch starts working when the file
   is created.
+- The `pm_perm` rules need every folder they name (/etc, /usr/bin, /usr/sbin,
+  /usr/local/bin, /boot) to exist: auditctl rejects a rule on a missing
+  folder. The one-click install checks this first and says which folder is
+  missing.
+- The `pm_perm` rules list no system calls on purpose: `-F perm=a` lets the
+  kernel pick its attribute-change calls for each architecture (aarch64 has
+  no `chmod` call, so a named list would fail to load there).
 - To remove the rules, delete the file and run `sudo augenrules --load` again.
+
+## Rules versions
+
+The second header line holds the rules version. The agent reads it from the
+installed file and reports it, so PatchMon can offer to update the rules
+when a host runs older rules. A PatchMon rules file without the line is
+version 1.
+
+- Version 1: su was tagged `pm_priv`, and there were no `pm_perm` rules.
+- Version 2: su has its own key, `pm_su`, so the privesc check can split
+  the count by program, and the `pm_perm` rules record permission, owner and
+  extended attribute changes by logged-in users (login uid 1000 and up)
+  under the system config and program folders.
+
+Hosts with version 1 rules keep working: su is still counted, and
+permission changes outside the watched files are simply not reported until
+the rules are updated.
 
 These are the only rules PatchMon uses. The agent has the same text built in,
 and a test keeps this page and the agent in step.

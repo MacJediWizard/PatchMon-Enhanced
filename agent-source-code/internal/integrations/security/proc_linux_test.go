@@ -396,3 +396,102 @@ func TestListenerLibPkgs(t *testing.T) {
 		t.Errorf("parseMapsLibs = %v, want %v", paths, want)
 	}
 }
+
+func TestProcHostConfigsMtimeAndExtraPaths(t *testing.T) {
+	root := fixtureRoot(t)
+	mtime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(root, "/etc/ssh/sshd_config"), mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	write(t, root, "/etc/myapp/a.conf", "a=1\n", 0o644)
+	write(t, root, "/etc/myapp/b.conf", "b=1\n", 0o600)
+	write(t, root, "/etc/myapp/notes.txt", "x\n", 0o644)
+	write(t, root, "/etc/myapp/big.conf", strings.Repeat("x", maxExtraFileSize+1), 0o644)
+	if err := os.MkdirAll(filepath.Join(root, "/etc/myapp/dir.conf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link(t, root, "/etc/myapp/link.conf", filepath.Join(root, "/etc/myapp/a.conf"))
+	write(t, root, "/opt/app/config.yml", "k: v\n", 0o644)
+	// A folder link under an allowed root that leads into /proc or a home.
+	write(t, root, "/proc/1/environ", "SECRET=1\n", 0o400)
+	write(t, root, "/home/alice/.app.conf", "x\n", 0o644)
+	link(t, root, "/opt/evil", filepath.Join(root, "/proc/1"))
+	link(t, root, "/srv/home", filepath.Join(root, "/home/alice"))
+
+	h := newProcHost(root, nil, nil, "")
+	res := h.Collect(context.Background(), Configs, Env{ExtraPaths: []string{
+		"/etc/myapp/*.conf", "/opt/app/config.yml", "/opt/evil/environ", "/srv/home/.app.conf",
+		"/etc/passwd",       // built in already: listed once
+		"/root/.ssh/id_rsa", // outside the allowed folders
+		"/etc/../root/x",    // not clean
+		"/opt/missing/file", // no match
+	}})
+	if res.Status != StatusOK {
+		t.Fatalf("%+v", res)
+	}
+	var got []string
+	byPath := map[string]Config{}
+	for _, c := range res.Data.([]Config) {
+		got = append(got, c.Path)
+		byPath[c.Path] = c
+	}
+	want := []string{"/etc/myapp/a.conf", "/etc/myapp/b.conf", "/etc/passwd", "/etc/shadow",
+		"/etc/ssh/sshd_config", "/etc/sudoers.d/admins", "/opt/app/config.yml"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("paths %v\nwant  %v", got, want)
+	}
+	if c := byPath["/etc/ssh/sshd_config"]; c.Mtime != "2026-01-02T03:04:05Z" {
+		t.Errorf("mtime %q", c.Mtime)
+	}
+	if c := byPath["/etc/myapp/b.conf"]; c.Mode != "0600" || len(c.SHA256) != 64 || c.Mtime == "" {
+		t.Errorf("extra file %+v", c)
+	}
+	// Extra files are not on the diff allowlist: metadata only.
+	res = h.Collect(context.Background(), Configs, Env{ConfigDiffs: true, ExtraPaths: []string{"/etc/myapp/*.conf"}})
+	for _, c := range res.Data.([]Config) {
+		if strings.HasPrefix(c.Path, "/etc/myapp/") && c.Diff != nil {
+			t.Errorf("%s: diff sent for an extra path", c.Path)
+		}
+	}
+}
+
+func TestProcHostProcessThreads(t *testing.T) {
+	root := fixtureRoot(t)
+	writeProc := func(pid int, comm string, threads int, exe string) {
+		p := "/proc/" + strconv.Itoa(pid)
+		write(t, root, p+"/comm", comm+"\n", 0o444)
+		write(t, root, p+"/stat", strings.Replace(statLine(pid, comm, "S", 1, 0, 100, 10), " 20 0 1 0 ", " 20 0 "+strconv.Itoa(threads)+" 0 ", 1), 0o444)
+		if exe != "" {
+			link(t, root, p+"/exe", exe)
+		}
+	}
+	writeProc(500, "java", 1500, "/home/alice/jdk/bin/java")
+	writeProc(501, "chrome", 1001, "/opt/chrome/chrome")
+	writeProc(502, "nginx", 1000, "/usr/sbin/nginx") // not over the floor
+	writeProc(503, "app", 8, "/usr/bin/app")
+	for i := range highFDFloor {
+		link(t, root, "/proc/503/fd/"+strconv.Itoa(i), "/dev/null")
+	}
+	salt := []byte("salt")
+	ps := newProcHost(root, nil, nil, "").Collect(context.Background(), Processes, Env{Salt: salt}).Data.(*ProcessStats)
+	// The fixture's short stat lines carry no thread count.
+	if ps.Threads != 1500+1001+1000+8 {
+		t.Errorf("threads %d", ps.Threads)
+	}
+	want := []HighThread{
+		{Comm: "java", Exe: "/home/" + HashUser(salt, "alice") + "/jdk/bin/java", Threads: 1500},
+		{Comm: "chrome", Exe: "/opt/chrome/chrome", Threads: 1001},
+	}
+	if !reflect.DeepEqual(ps.HighThreads, want) {
+		t.Errorf("high_threads %+v", ps.HighThreads)
+	}
+	var app *HighFD
+	for i := range ps.HighFD {
+		if ps.HighFD[i].Name == "app" {
+			app = &ps.HighFD[i]
+		}
+	}
+	if app == nil || app.Threads != 8 {
+		t.Errorf("high_fd %+v", ps.HighFD)
+	}
+}

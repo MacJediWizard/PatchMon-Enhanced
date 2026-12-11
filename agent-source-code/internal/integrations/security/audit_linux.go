@@ -37,6 +37,7 @@ const (
 	auditMaxBytes   = 32 << 20
 	auditMaxHits    = 1000 // the server's file_access limit
 	auditMaxExecs   = 500  // the server's tmp_exec limit
+	auditMaxPerm    = 500  // perm_changes groups per report
 	// auditMaxHash: larger programs are reported without a sha256.
 	auditMaxHash   = 256 << 20
 	auditctlLimit  = 10 * time.Second
@@ -59,6 +60,12 @@ type auditState struct {
 	auditMu    sync.Mutex
 	auditPos   *auditPos   // nil until loaded from stateDir
 	auditBatch *auditBatch // this report's shared read of the audit log
+
+	// mac_denials: kernel messages from journald (nil = none) and the
+	// check's own read position.
+	kernelJournal kernelJournal
+	macMu         sync.Mutex
+	macPos        *macPos // nil until loaded from stateDir
 }
 
 // auditPos is where the audit checks resume reading.
@@ -100,7 +107,7 @@ func (h *procHost) audit(ctx context.Context, check string, env Env) Result {
 		next := b.next
 		res.Commit = func() error { return h.saveAuditPos(next) }
 	}
-	if b.tally != nil && b.tally.count(key) > 0 {
+	if b.tally != nil && (b.tally.count(key) > 0 || (check == Privesc && b.tally.count(AuditKeySu) > 0)) {
 		return res
 	}
 	switch {
@@ -134,6 +141,8 @@ func (h *procHost) auditRead(ctx context.Context, check, logPath string, salt []
 	b := &auditBatch{from: saved.logPos, taken: map[string]bool{check: true}, tally: h.newAuditTally(salt)}
 	h.auditBatch = b
 	b.loaded, b.known = h.auditKeysLoaded(ctx)
+	b.tally.rulesVersion = h.auditRulesVersion(b.loaded, b.known)
+	b.tally.permTracked = b.loaded[AuditKeyPerm] || (!b.known && b.tally.rulesVersion >= 2)
 	var next logPos
 	if saved.Path != logPath || h.now().Sub(saved.SavedAt) > authStaleAfter {
 		// First run, a moved log or a long pause: start from the end.
@@ -180,6 +189,27 @@ func (h *procHost) auditLogPath() string {
 		}
 	}
 	return auditDefaultLog
+}
+
+// auditRulesVersion is the version of the PatchMon audit rules in force:
+// the installed rules file's header version, lowered to 1 when the loaded
+// rules lack the version 2 keys (the file was replaced but not loaded yet).
+// Without a rules file, the loaded keys decide. 0 means unknown.
+func (h *procHost) auditRulesVersion(loaded map[string]bool, known bool) int {
+	v := 0
+	if b, err := os.ReadFile(h.path(AuditRulesFile)); err == nil {
+		v = auditRulesFileVersion(string(b))
+	}
+	if !known {
+		return v
+	}
+	switch {
+	case loaded[AuditKeySu] && loaded[AuditKeyPerm]:
+		return max(v, 2)
+	case loaded[AuditKeyPrivesc] || loaded[AuditKeyFile] || loaded[AuditKeyTmpExec]:
+		return 1
+	}
+	return v
 }
 
 // auditdRunning reports whether an auditd process exists.
@@ -249,11 +279,16 @@ func auditWatches(key string) []string {
 
 // auditTally assembles keyed audit events from log lines and counts them.
 type auditTally struct {
-	h       *procHost
-	salt    []byte
-	pending map[string]*auditEvent // serial -> event awaiting its closing PROCTITLE or EOE record
-	done    []*auditEvent
-	users   map[string]string // uid -> name
+	h    *procHost
+	salt []byte
+	// rulesVersion is reported with the privesc and file_access payloads;
+	// permTracked says whether pm_perm events are recorded at all (version
+	// 1 rules have none, so perm_changes is null rather than empty).
+	rulesVersion int
+	permTracked  bool
+	pending      map[string]*auditEvent // serial -> event awaiting its closing PROCTITLE or EOE record
+	done         []*auditEvent
+	users        map[string]string // uid -> name
 }
 
 // auditEvent is one keyed syscall event. Only the fields below are kept.
@@ -262,6 +297,9 @@ type auditEvent struct {
 	old     bool  // read from the rotated file
 	keys    []string
 	success bool
+	arch    string // arch= code
+	syscall string // syscall= number
+	sysName string // SYSCALL= name in enriched logs
 	exe     string
 	user    string // login (auid) or real (uid) user name
 	cwd     string
@@ -286,6 +324,7 @@ func (t *auditTally) line(s string, off int64, old bool) {
 			return
 		}
 		t.pending[serial] = &auditEvent{start: off, old: old, keys: keys, success: f["success"] == "yes",
+			arch: f["arch"], syscall: f["syscall"], sysName: auditString(f["SYSCALL"]),
 			exe: auditString(f["exe"]), user: t.userOf(f)}
 	case "CWD":
 		if e := t.pending[serial]; e != nil {
@@ -350,15 +389,19 @@ func (t *auditTally) count(key string) int {
 func (t *auditTally) data(check string) any {
 	switch check {
 	case Privesc:
-		n := 0
+		st := PrivescStats{RulesVersion: t.rulesVersion}
 		for _, e := range t.done {
-			if e.success && slices.Contains(e.keys, AuditKeyPrivesc) {
-				n++
+			if e.success && (slices.Contains(e.keys, AuditKeyPrivesc) || slices.Contains(e.keys, AuditKeySu)) {
+				st.add(e.privescProgram())
 			}
 		}
-		return PrivescStats{Count: n}
+		return st
 	case FileAccess:
-		return FileAccessStats{Hits: t.fileHits()}
+		st := FileAccessStats{Hits: t.fileHits(), RulesVersion: t.rulesVersion}
+		if t.permTracked {
+			st.PermChanges = t.permChanges()
+		}
+		return st
 	default:
 		return TmpExecStats{Execs: t.tmpExecs()}
 	}
@@ -371,11 +414,13 @@ func (t *auditTally) fileHits() []FileHit {
 		if !slices.Contains(e.keys, AuditKeyFile) {
 			continue
 		}
-		p := e.watchedPath(watched)
+		// The fallback (no path under a watch) can be a name the caller
+		// used, such as a link in a home folder: alias it like exe.
+		p := aliasHome(e.watchedPath(watched), t.salt)
 		if p == "" {
 			continue
 		}
-		counts[FileHit{Path: p, Exe: cleanString(e.exe), User: t.hash(e.user)}]++
+		counts[FileHit{Path: p, Exe: cleanString(aliasHome(e.exe, t.salt)), User: t.hash(e.user), Op: syscallOp(e.arch, e.syscall, e.sysName)}]++
 	}
 	out := make([]FileHit, 0, len(counts))
 	for h, n := range counts {
@@ -383,12 +428,57 @@ func (t *auditTally) fileHits() []FileHit {
 		out = append(out, h)
 	}
 	slices.SortFunc(out, func(a, b FileHit) int {
-		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User))
+		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Op, b.Op),
+			cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User))
 	})
 	if len(out) > auditMaxHits {
 		out = out[:auditMaxHits]
 	}
 	return out
+}
+
+// permChanges groups the pm_perm events: mode, owner and extended
+// attribute changes by logged-in users under auditPermDirs. A change
+// through a file descriptor (fchmod) has no path in the log and is left
+// out.
+func (t *auditTally) permChanges() []PermChange {
+	counts := map[PermChange]int{}
+	for _, e := range t.done {
+		if !e.success || !slices.Contains(e.keys, AuditKeyPerm) {
+			continue
+		}
+		p := e.watchedPathStrict(auditPermDirs)
+		if p == "" {
+			continue
+		}
+		counts[PermChange{Path: p, Exe: cleanString(aliasHome(e.exe, t.salt)), User: t.hash(e.user), Op: OpAttr}]++
+	}
+	out := make([]PermChange, 0, len(counts))
+	for c, n := range counts {
+		c.Count = n
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b PermChange) int {
+		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User))
+	})
+	if len(out) > auditMaxPerm {
+		out = out[:auditMaxPerm]
+	}
+	return out
+}
+
+// privescProgram names the program a privesc event ran. The pm_su key
+// always means su; otherwise the executed path, or the program, decides.
+func (e *auditEvent) privescProgram() string {
+	if slices.Contains(e.keys, AuditKeySu) {
+		return "su"
+	}
+	if len(e.paths) > 0 {
+		if p := privescProgram(e.abs(e.paths[0])); p != "" {
+			return p
+		}
+	}
+	return privescProgram(e.exe)
 }
 
 func (t *auditTally) tmpExecs() []TmpExecHit {
@@ -423,6 +513,20 @@ func (t *auditTally) tmpExecs() []TmpExecHit {
 // watchedPath is the event's path that a watch covers: a watched file or a
 // file inside a watched directory, else the first path.
 func (e *auditEvent) watchedPath(watched []string) string {
+	if p := e.watchedPathStrict(watched); p != "" {
+		return p
+	}
+	if len(e.paths) > 0 {
+		return e.abs(e.paths[0])
+	}
+	return ""
+}
+
+// watchedPathStrict is watchedPath without the fallback: "" when no path of
+// the event is a watched file or inside a watched directory. Inode-based
+// rules (-F dir=) log the name the caller used, which can be a link in a
+// home folder, so such a path is never sent.
+func (e *auditEvent) watchedPathStrict(watched []string) string {
 	for _, p := range e.paths {
 		p = e.abs(p)
 		for _, w := range watched {
@@ -430,9 +534,6 @@ func (e *auditEvent) watchedPath(watched []string) string {
 				return p
 			}
 		}
-	}
-	if len(e.paths) > 0 {
-		return e.abs(e.paths[0])
 	}
 	return ""
 }
@@ -553,98 +654,4 @@ func (h *procHost) inRealTmpDir(resolved string) bool {
 		}
 	}
 	return false
-}
-
-// ourKeys returns the PatchMon keys in an audit key field. Several keys are
-// joined with \x01.
-func ourKeys(v string) []string {
-	var out []string
-	for _, k := range strings.Split(v, "\x01") {
-		if k == AuditKeyPrivesc || k == AuditKeyFile || k == AuditKeyTmpExec {
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
-// splitAuditLine splits "[node=N ]type=T msg=audit(TIME:SERIAL): BODY".
-func splitAuditLine(s string) (typ, serial, body string, ok bool) {
-	if strings.HasPrefix(s, "node=") {
-		if _, rest, found := strings.Cut(s, " "); found {
-			s = rest
-		}
-	}
-	rest, found := strings.CutPrefix(s, "type=")
-	if !found {
-		return "", "", "", false
-	}
-	typ, rest, found = strings.Cut(rest, " msg=audit(")
-	if !found {
-		return "", "", "", false
-	}
-	stamp, body, found := strings.Cut(rest, "):")
-	if !found {
-		return "", "", "", false
-	}
-	_, serial, found = strings.Cut(stamp, ":")
-	if !found || serial == "" {
-		return "", "", "", false
-	}
-	return typ, serial, strings.TrimPrefix(body, " "), true
-}
-
-// auditFields parses "k=v k2="v2" ..." pairs. In enriched logs the fields
-// after \x1d repeat ids as names, with upper-case keys. Values keep their
-// quotes so auditString can tell quoted text from hex.
-func auditFields(body string) map[string]string {
-	out := map[string]string{}
-	body = strings.ReplaceAll(body, "\x1d", " ")
-	for len(body) > 0 {
-		body = strings.TrimLeft(body, " ")
-		eq := strings.IndexByte(body, '=')
-		if eq <= 0 {
-			break
-		}
-		k := body[:eq]
-		if strings.IndexByte(k, ' ') >= 0 {
-			// A bare word without a value: skip it.
-			body = body[strings.IndexByte(k, ' ')+1:]
-			continue
-		}
-		body = body[eq+1:]
-		var v string
-		if len(body) > 0 && (body[0] == '"' || body[0] == '\'') {
-			end := strings.IndexByte(body[1:], body[0])
-			if end < 0 {
-				v, body = body, ""
-			} else {
-				v, body = body[:end+2], body[end+2:]
-			}
-		} else if sp := strings.IndexByte(body, ' '); sp >= 0 {
-			v, body = body[:sp], body[sp:]
-		} else {
-			v, body = body, ""
-		}
-		if _, dup := out[k]; !dup {
-			out[k] = v
-		}
-	}
-	return out
-}
-
-// auditString decodes an audit text value: "quoted", hex for text with
-// spaces or control characters, or (null).
-func auditString(v string) string {
-	switch {
-	case v == "" || v == "(null)" || v == "(none)":
-		return ""
-	case len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0]:
-		return v[1 : len(v)-1]
-	}
-	if len(v)%2 == 0 {
-		if b, err := hex.DecodeString(v); err == nil {
-			return string(b)
-		}
-	}
-	return v
 }

@@ -120,7 +120,7 @@ func TestSecurityIngestProcessTreeOpensEvent(t *testing.T) {
 	}
 	var status map[string]string
 	_ = json.Unmarshal(reps[0].CollectorStatus, &status)
-	if status[CollectorProcessTree] != "ok" || reps[0].CoverageTotal != 13 || reps[0].CoverageOk != 12 {
+	if status[CollectorProcessTree] != "ok" || reps[0].CoverageTotal != 14 || reps[0].CoverageOk != 12 {
 		t.Fatalf("coverage %d/%d %v", reps[0].CoverageOk, reps[0].CoverageTotal, status)
 	}
 

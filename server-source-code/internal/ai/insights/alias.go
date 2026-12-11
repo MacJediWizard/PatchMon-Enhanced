@@ -723,7 +723,7 @@ func (a *Aliaser) Indicator(kind, ind string) string {
 			return a.IP(ind)
 		}
 		return a.Text(ind)
-	case "config_change", "setuid":
+	case "config_change", "setuid", "perm_change":
 		if i := strings.LastIndexByte(ind, '@'); i > 0 {
 			return a.Path(ind[:i]) + ind[i:]
 		}

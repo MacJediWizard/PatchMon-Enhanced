@@ -13,6 +13,10 @@ type SecurityConfig struct {
 	// ConfigDiffs lets the agent send redacted diffs of changed config and
 	// unit files. Older servers never send it, so they never get content.
 	ConfigDiffs bool `json:"config_diffs"`
+	// ExtraPaths are admin-chosen files for the configs check to hash, as
+	// absolute paths or one-level globs. The server validates them and the
+	// agent checks them again. Older servers never send it.
+	ExtraPaths []string `json:"extra_paths,omitempty"`
 }
 
 // SecurityReport is the body of POST /api/v1/hosts/security/report (schema 1).

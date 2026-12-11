@@ -375,3 +375,44 @@ func TestCorrelateSameSSHKeyOnThreeHosts(t *testing.T) {
 		t.Fatalf("ssh key incident: %+v", inc)
 	}
 }
+
+func TestIncidentIndicatorPermChange(t *testing.T) {
+	kind, ind, ok := incidentIndicator("config_perm_change", []byte(`{"path":"/etc/shadow","kind":"config","mode":"0666","owner":"root:shadow"}`))
+	if !ok || kind != IncidentPermChange || ind != "/etc/shadow@0666:"+h16("root:shadow") {
+		t.Fatalf("%s %s %v", kind, ind, ok)
+	}
+	if strings.Contains(ind, "root") {
+		t.Fatalf("owner name leaked into the indicator: %s", ind)
+	}
+	if _, _, ok := incidentIndicator("config_perm_change", []byte(`{"path":"/etc/shadow"}`)); ok {
+		t.Fatal("no mode or owner, no indicator")
+	}
+	// Not shared across hosts: outages, fleet-wide policy noise, no hash.
+	for _, typ := range []string{"listener_missing", "mac_denial", "sensitive_file_change"} {
+		if _, _, ok := incidentIndicator(typ, []byte(`{"path":"/etc/shadow","exe":"/usr/bin/vi","key":"tcp:22","proto":"tcp","port":22,"lsm":"apparmor","profile":"p","op":"open","comm":"x"}`)); ok {
+			t.Errorf("%s produced an indicator", typ)
+		}
+	}
+	if !slices.Contains(incidentEventTypes, "config_perm_change") {
+		t.Fatal("config_perm_change is not correlated")
+	}
+}
+
+func TestCorrelateSamePermChangeOnTwoHosts(t *testing.T) {
+	ctx, d, _, a := newIngestHost(t)
+	_, _, _, b := newIngestHost(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	path := "/etc/x-" + uuid.NewString()
+	for _, h := range []string{a, b} {
+		addEvent(t, d, h, "config_perm_change", fmt.Sprintf(`{"path":%q,"kind":"config","mode_before":"0644","mode":"0666","owner":"root:root","world_writable":true}`, path), now)
+	}
+	if _, err := CorrelateSecurityIncidents(ctx, d.Queries, now); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{a, b}
+	slices.Sort(want)
+	inc := incidentFor(t, d, IncidentPermChange, path+"@0666:"+h16("root:root"))
+	if len(inc) != 1 || !slices.Equal(inc[0].hosts, want) || inc[0].events != 2 {
+		t.Fatalf("perm change incident: %+v", inc)
+	}
+}

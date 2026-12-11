@@ -24,6 +24,7 @@ import (
 // read the BSM trail (audit_freebsd.go).
 var unsupportedChecks = map[string]string{
 	SystemdUnits: "FreeBSD does not use systemd",
+	MACDenials:   "SELinux and AppArmor are Linux only",
 }
 
 // setuidSystemRoots are checked every report, before setuidWritableRoots so
@@ -42,10 +43,16 @@ var configGlobs = []string{
 	"/etc/master.passwd", "/etc/passwd", "/etc/group",
 	"/usr/local/etc/sudoers", "/usr/local/etc/sudoers.d/*", "/usr/local/etc/doas.conf",
 	"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*",
-	"/etc/hosts", "/etc/resolv.conf",
+	"/etc/ssh/ssh_config", "/etc/ssh/ssh_config.d/*",
+	"/etc/hosts", "/etc/resolv.conf", "/etc/fstab", "/etc/profile",
 	"/etc/crontab", "/etc/cron.d/*", "/usr/local/etc/cron.d/*", "/var/cron/tabs/*",
-	"/etc/pam.d/sshd", "/etc/pam.d/su", "/etc/pam.d/system", "/etc/pam.d/login",
+	"/etc/pam.d/*",
 	"/etc/login.conf", "/etc/rc.conf",
+	"/usr/local/etc/nginx/nginx.conf", "/usr/local/etc/nginx/conf.d/*", "/usr/local/etc/nginx/sites-enabled/*",
+	"/usr/local/etc/apache24/httpd.conf",
+	"/usr/local/etc/mysql/my.cnf", "/usr/local/etc/mysql/conf.d/*",
+	"/var/db/postgres/data*/postgresql.conf", "/var/db/postgres/data*/pg_hba.conf",
+	"/usr/local/etc/redis.conf",
 }
 
 // pkgBin is pkg(8) itself. /usr/sbin/pkg is only a bootstrap stub that offers
@@ -114,6 +121,7 @@ type kproc struct {
 	tdflags   int64
 	startMS   int64 // wall-clock start, milliseconds since the epoch
 	rss       uint64
+	threads   int
 }
 
 func (k kproc) kernel() bool   { return k.flag&(pSystem|pKproc) != 0 }
@@ -168,6 +176,7 @@ func parseKinfoProcs(b []byte, page int) ([]kproc, error) {
 			stat: int64(k.Stat), flag: int64(k.Flag), tdflags: int64(k.Tdflags),
 			startMS: int64(k.Start.Sec)*1000 + int64(k.Start.Usec)/1000,
 			rss:     uint64(max(int64(k.Rssize), 0)) * uint64(page),
+			threads: int(max(k.Numthreads, 0)),
 		})
 	}
 	return out, nil
@@ -192,6 +201,7 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 	diskWait := map[string]bool{}
 	for _, k := range procs {
 		ps.Total++
+		ps.Threads += k.threads
 		if k.zombie() {
 			ps.Zombies++
 			continue
@@ -204,8 +214,15 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 			if time.Duration(k.ageS(now))*time.Second >= longRunningAge {
 				ps.LongRunning++
 			}
+			if k.threads > highThreadFloor {
+				ht := HighThread{Comm: k.comm, Threads: k.threads}
+				if exe := exePath(k.pid); exe != "" {
+					ht.Exe = cleanString(aliasHome(exe, env.Salt))
+				}
+				ps.HighThreads = append(ps.HighThreads, ht)
+			}
 			if k.rss >= highMemFloor {
-				hm := HighMem{Comm: k.comm, RSSMB: rssMB(k.rss)}
+				hm := HighMem{Comm: k.comm, RSSMB: rssMB(k.rss), Threads: k.threads}
 				if exe := exePath(k.pid); exe != "" {
 					hm.Exe = cleanString(aliasHome(exe, env.Salt))
 				}
@@ -219,10 +236,11 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 		if !ok || n < highFDFloor {
 			continue
 		}
-		ps.HighFD = append(ps.HighFD, HighFD{Name: k.comm, FDs: n})
+		ps.HighFD = append(ps.HighFD, HighFD{Name: k.comm, FDs: n, Threads: k.threads})
 	}
 	ps.HighFD = finishHighFD(ps.HighFD)
 	ps.HighMem = finishHighMem(ps.HighMem)
+	ps.HighThreads = finishHighThreads(ps.HighThreads)
 	ps.Stuck = h.countStuck(diskWait)
 	return ps, nil
 }

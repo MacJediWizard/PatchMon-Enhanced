@@ -17,25 +17,32 @@ import (
 
 var errNotRegular = errors.New("not a regular file")
 
-// readCapped opens p once without following a final symlink, checks the open
-// file is regular, and returns its sha256 and content. A file over
-// maxDiffFileLen is hashed in full but its content is not kept (nil). The
-// hash and the content come from the same open file, so a symlink swapped
-// in after lstat cannot redirect the read.
-func readCapped(p string) (sha string, content []byte, err error) {
+// openRegular opens p read-only without following a final symlink and
+// without blocking on a FIFO, and returns the open file with its fstat
+// result. It fails unless the opened file is regular, so a file swapped for
+// a FIFO, device or symlink after an lstat is never read. Callers take mode,
+// owner and modified time from the returned info, which describes the same
+// file the data comes from.
+func openRegular(p string) (*os.File, fs.FileInfo, error) {
 	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), p)
-	defer func() { _ = f.Close() }()
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		return "", nil, err
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return "", nil, errNotRegular
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errNotRegular
 	}
+	return f, fi, nil
+}
+
+// readCappedFile is readCapped on an already open file.
+func readCappedFile(f *os.File) (sha string, content []byte, err error) {
 	h := sha256.New()
 	b, err := io.ReadAll(io.LimitReader(f, maxDiffFileLen+1))
 	if err != nil {
@@ -52,6 +59,15 @@ func readCapped(p string) (sha string, content []byte, err error) {
 		b = []byte{}
 	}
 	return hex.EncodeToString(h.Sum(nil)), b, nil
+}
+
+// hashOpenFile is the sha256 of an open file's first maxConfigLen bytes.
+func hashOpenFile(f *os.File) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxConfigLen)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func logWarn(msg string) { logrus.Warn(msg) }

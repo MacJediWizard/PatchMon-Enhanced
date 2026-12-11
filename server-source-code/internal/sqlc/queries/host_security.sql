@@ -263,7 +263,13 @@ DELETE FROM host_security_events WHERE resolved_at IS NOT NULL AND resolved_at <
 DELETE FROM host_security_hourly WHERE hour < $1;
 
 -- name: DeleteStaleLearnedHostSecurityBaselineKeys :execrows
-DELETE FROM host_security_baseline_keys WHERE source = 'learned' AND last_seen < $1;
+-- A listener key with an open listener_missing event stays: the event is
+-- about that key, and "Stop expecting this port" removes it.
+DELETE FROM host_security_baseline_keys k WHERE k.source = 'learned' AND k.last_seen < $1
+  AND NOT (k.kind = 'listener' AND EXISTS (
+    SELECT 1 FROM host_security_events e
+    WHERE e.host_id = k.host_id AND e.resolved_at IS NULL AND e.type = 'listener_missing'
+      AND e.condition_key = 'lmiss:' || k.host_id || ':' || k.key));
 
 -- name: DeleteStaleHostSecurityFDBaselines :execrows
 -- Per-program open-file baselines of programs no report has shown lately,
@@ -573,3 +579,36 @@ DELETE FROM host_security_config_diffs d WHERE d.created_at < $1 AND NOT EXISTS 
 -- name: GetSecurityConfigDiffsEnabled :one
 -- Whether agents may send redacted config content. No settings row means off.
 SELECT COALESCE((SELECT security_config_diffs_enabled FROM settings LIMIT 1), false)::BOOLEAN AS enabled;
+
+-- name: SetHostSecurityListenerMisses :exec
+-- Expected listener key -> reports in a row it was missing.
+UPDATE host_security_state SET listener_misses = sqlc.arg(misses)::JSONB WHERE host_id = sqlc.arg(host_id)::TEXT;
+
+-- name: ListHostSecurityFileAttrs :many
+SELECT kind, path, sha256, mode, owner, mtime, updated_at FROM host_security_file_attrs
+WHERE host_id = $1 ORDER BY kind, path;
+
+-- name: DeleteHostSecurityFileAttrsNotIn :exec
+DELETE FROM host_security_file_attrs
+WHERE host_id = sqlc.arg(host_id)::TEXT AND kind = sqlc.arg(kind)::TEXT AND NOT (path = ANY(sqlc.arg(paths)::TEXT[]));
+
+-- name: UpsertHostSecurityFileAttrs :exec
+-- attrs: [{path, sha256, mode, owner, mtime}].
+INSERT INTO host_security_file_attrs (host_id, kind, path, sha256, mode, owner, mtime, updated_at)
+SELECT sqlc.arg(host_id)::TEXT, sqlc.arg(kind)::TEXT, i.path, COALESCE(i.sha256, ''), COALESCE(i.mode, ''), COALESCE(i.owner, ''), i.mtime, CURRENT_TIMESTAMP
+FROM jsonb_to_recordset(sqlc.arg(attrs)::JSONB) AS i(path TEXT, sha256 TEXT, mode TEXT, owner TEXT, mtime TIMESTAMP(3))
+ON CONFLICT (host_id, kind, path) DO UPDATE SET
+    sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, owner = EXCLUDED.owner, mtime = EXCLUDED.mtime, updated_at = EXCLUDED.updated_at;
+
+-- name: GetHostSecurityExtraPaths :one
+SELECT security_extra_paths FROM hosts WHERE id = $1;
+
+-- name: SetHostSecurityExtraPaths :execrows
+UPDATE hosts SET security_extra_paths = sqlc.arg(paths)::JSONB, updated_at = CURRENT_TIMESTAMP WHERE id = sqlc.arg(id)::TEXT;
+
+-- name: GetSecurityExtraConfigPaths :one
+-- Fleet-wide extra watched paths. No settings row means none.
+SELECT COALESCE((SELECT security_extra_config_paths FROM settings LIMIT 1), '[]'::JSONB)::JSONB AS paths;
+
+-- name: SetSecurityExtraConfigPaths :execrows
+UPDATE settings SET security_extra_config_paths = sqlc.arg(paths)::JSONB, updated_at = NOW();

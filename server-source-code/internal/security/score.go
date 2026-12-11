@@ -40,6 +40,10 @@ const (
 	CodeHiddenKernelTaint = "HIDDEN_KERNEL_TAINT"
 	CodeSetuidChange      = "SETUID_CHANGE"
 	CodeCheckTruncated    = "CHECK_TRUNCATED"
+	CodeListenerMissing   = "LISTENER_MISSING"
+	CodeMacDenials        = "MAC_DENIALS"
+	CodePermChange        = "PERM_CHANGE"
+	CodeSuUse             = "SU_USE"
 	OriginCSentinel       = "c-sentinel"
 	OriginPatchMon        = "patchmon"
 	MaxRisk               = 100
@@ -175,6 +179,21 @@ type Input struct {
 
 	// WorldWritable lists watched config files anyone on the host can change.
 	WorldWritable []string
+	// PermChanges lists watched files whose mode or owner changed while the
+	// content stayed the same.
+	PermChanges []string
+	// MissingListeners are expected listening ports absent from several
+	// reports in a row: "<proto>/<port> <program>".
+	MissingListeners []string
+	// MacDenials are SELinux/AppArmor denial groups not in the baseline:
+	// "<lsm> <profile> <op> <program>".
+	MacDenials []string
+	// SuUses is how many times su ran this interval; 0 when the agent does
+	// not count su apart from sudo.
+	SuUses int
+	// SuStats is the learned su_count baseline. Hosts whose jobs run su
+	// routinely learn that, so SU_USE scores only su above the usual.
+	SuStats Stats
 	// AttackerContacts lists outbound connections to addresses that failed
 	// logins on a watched host: "<ip>:<port> <program>".
 	AttackerContacts []string
@@ -350,6 +369,26 @@ func Score(in Input) (risk int, factors []Factor) {
 	if ww := dedup(in.WorldWritable); len(ww) > 0 {
 		add(CodeWorldWritable, OriginCSentinel, min(10*len(ww), 20),
 			plural(len(ww), "watched config file")+" anyone can change", ww...)
+	}
+
+	if perms := dedup(in.PermChanges); len(perms) > 0 {
+		add(CodePermChange, OriginCSentinel, min(3*len(perms), 15),
+			plural(len(perms), "watched file")+" changed permissions or owner", perms...)
+	}
+	if missing := dedup(in.MissingListeners); len(missing) > 0 {
+		add(CodeListenerMissing, OriginPatchMon, min(3*len(missing), 9),
+			plural(len(missing), "expected port")+" not listening", missing...)
+	}
+	if denials := dedup(in.MacDenials); len(denials) > 0 {
+		add(CodeMacDenials, OriginCSentinel, min(len(denials), 10),
+			plural(len(denials), "new security module denial"), denials...)
+	}
+	if n := in.SuStats.SuExcess(in.SuUses); n > 0 {
+		label := "su used " + plural(in.SuUses, "time")
+		if mu := in.SuStats.Mu(); mu >= 0.5 {
+			label += fmt.Sprintf(" (normal is about %.0f)", mu)
+		}
+		add(CodeSuUse, OriginCSentinel, min(2*n, 10), label)
 	}
 
 	// Persistence checks learn per check, so these are empty while a check

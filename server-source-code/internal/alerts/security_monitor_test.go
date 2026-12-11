@@ -734,6 +734,10 @@ func TestGapChecksRegistered(t *testing.T) {
 		"new_kernel_module":     "warning",
 		"kernel_taint":          "warning",
 		"setuid_change":         "critical",
+		"listener_missing":      "warning",
+		"mac_denial":            "warning",
+		"config_perm_change":    "warning",
+		"sensitive_file_change": "warning",
 	}
 	types := SecurityAlertTypes()
 	for ev, sev := range want {
@@ -858,6 +862,24 @@ func TestSecurityPersistenceAlertTexts(t *testing.T) {
 			"Privileged program changed on web1", "/tmp/.x on web1 is a new program that runs with elevated rights (mode 4755, capabilities cap_setuid=ep)."},
 		{"setuid changed", "setuid_change", `{"path":"/usr/bin/passwd","new":false}`,
 			"Privileged program changed on web1", "/usr/bin/passwd on web1 changed outside a package update and runs with elevated rights."},
+		{"listener missing", "listener_missing", `{"key":"tcp:443","proto":"tcp","port":443,"proc":"nginx","misses":3}`,
+			"Expected port tcp/443 not listening on web1", "tcp port 443 on web1 has not been listening for 3 reports in a row (last opened by nginx). The service may have stopped or been replaced."},
+		{"listener missing no proc", "listener_missing", `{"key":"udp:53","proto":"udp","port":53,"misses":4}`,
+			"Expected port udp/53 not listening on web1", "udp port 53 on web1 has not been listening for 4 reports in a row (last opened by the program that used it). The service may have stopped or been replaced."},
+		{"mac denial", "mac_denial", `{"lsm":"apparmor","mode":"complain","profile":"/usr/sbin/nginx","op":"open","denied":"r","comm":"nginx","target":"/etc/shadow","count":2}`,
+			"AppArmor denial on web1", "AppArmor on web1 denied open (r) by nginx under profile /usr/sbin/nginx, 2 time(s) in one report. Target: /etc/shadow. The module is in complain mode, so the action was logged but not blocked."},
+		{"selinux denial", "mac_denial", `{"lsm":"selinux","mode":"enforcing","profile":"httpd_t","op":"avc","denied":"write","comm":"httpd","count":1}`,
+			"SELinux denial on web1", "SELinux on web1 denied avc (write) by httpd under profile httpd_t, 1 time(s) in one report."},
+		{"perm world writable", "config_perm_change", `{"path":"/etc/sudoers","mode":"0666","mode_before":"0440","owner":"root:root","owner_before":"root:root","world_writable":true}`,
+			"File permissions changed on web1", "/etc/sudoers on web1 became writable by everyone (mode 0666, was 0440). Remove write access for others (chmod o-w)."},
+		{"perm owner", "config_perm_change", `{"path":"/etc/ssh/sshd_config","mode":"0644","mode_before":"0600","owner":"bob:root","owner_before":"root:root","world_writable":false}`,
+			"File permissions changed on web1", "/etc/ssh/sshd_config on web1 changed mode or owner without a content change: mode 0600 to 0644, owner root:root to bob:root."},
+		{"sensitive write", "sensitive_file_change", `{"path":"/etc/shadow","exe":"/usr/bin/vim","op":"write","count":1}`,
+			"Sensitive file changed on web1", "/etc/shadow on web1 was written to by /usr/bin/vim (1 time(s) in one report)."},
+		{"sensitive many", "sensitive_file_change", `{"path":"/etc/pam.d/sshd","exe":"/usr/bin/cp","op":"write","count":4,"files":3,"paths":["/etc/pam.d/sshd","/etc/pam.d/su","/etc/sudoers"]}`,
+			"Sensitive file changed on web1", "/etc/pam.d/sshd on web1 was written to by /usr/bin/cp (4 time(s) in one report), along with 2 other watched file(s)."},
+		{"sensitive attr", "sensitive_file_change", `{"path":"/etc/passwd","op":"attr","count":2}`,
+			"Sensitive file changed on web1", "/etc/passwd on web1 had its permissions or owner changed by an unknown program (2 time(s) in one report)."},
 	}
 	for _, c := range cases {
 		title, msg := checkText(t, c.typ, c.evidence)
@@ -893,5 +915,13 @@ func TestPersistenceNoteNeverAlerts(t *testing.T) {
 		if got := chk.conditions(data, nil); len(got) != 0 {
 			t.Fatalf("%s raised %+v from a note", chk.alertType, got)
 		}
+	}
+}
+
+func TestSecurityIncidentKindPermChange(t *testing.T) {
+	title, msg := incidentText(store.IncidentPermChange, "/etc/shadow@0666:0123abcd", "web1, web2", 2)
+	if title != "/etc/shadow got the same permissions on 2 hosts" ||
+		msg != "/etc/shadow changed mode (now 0666) or owner the same way on web1, web2, with its content unchanged. Fine if you rolled it out yourself." {
+		t.Fatalf("perm: %q / %q", title, msg)
 	}
 }

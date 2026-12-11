@@ -109,6 +109,11 @@ var askRunners = map[string]askRunner{
 	"setuid_programs_on_host":   askSetuid,
 	"incidents":                 askIncidents,
 	"attackers_recent":          askAttackers,
+	"listeners_missing":         askEvents("listener_missing", ""),
+	"perm_changes_since":        askEvents("config_perm_change", ""),
+	"mac_denials_since":         askEvents("mac_denial", ""),
+	"mac_denial_counts":         askMetricTotals("mac_denials_total"),
+	"su_use":                    askMetricTotals("su_count"),
 }
 
 // RunAskQuery runs one catalogue query in a read-only transaction. scope is
@@ -545,6 +550,12 @@ func askEvents(typ, state string) askRunner {
 			switch {
 			case typ == "ssh_key_change":
 				r["account"], r["key_file"], r["state"] = e.EvUser, e.EvPath, st
+			case typ == "listener_missing":
+				r["port"], r["state"] = e.EvDetail, st
+			case typ == "config_perm_change":
+				r["path"], r["state"] = e.EvPath, st
+			case typ == "mac_denial":
+				r["denial"], r["state"] = e.EvDetail, st
 			case typ != "":
 				r["state"] = st
 			default:
@@ -553,6 +564,27 @@ func askEvents(typ, state string) askRunner {
 					r["resolved_at"] = pgTimePtr(e.ResolvedAt)
 				}
 			}
+			rows = append(rows, r)
+		}
+		rows, more := cut(rows, limit)
+		return askOut{Rows: rows, Truncated: more}, nil
+	}
+}
+
+// askMetricTotals sums one report metric per host over the last {days}
+// days. Reports from agents that do not send the metric are skipped.
+func askMetricTotals(metric string) askRunner {
+	return func(ctx context.Context, q *db.Queries, p askcat.Params, hosts hostSel, now time.Time, limit int) (askOut, error) {
+		got, err := q.AskMetricTotals(ctx, db.AskMetricTotalsParams{
+			Metric: metric, AllHosts: hosts.All, HostIds: hosts.ids(), Since: daysAgo(now, askInt(p, "days")), RowLimit: int32(limit + 1),
+		})
+		if err != nil {
+			return askOut{}, err
+		}
+		rows := make([]map[string]any, 0, len(got))
+		for _, m := range got {
+			r := hostRow(m.HostID, m.HostName)
+			r["total"], r["last_seen"] = int(m.Total), pgTimePtr(m.LastSeen)
 			rows = append(rows, r)
 		}
 		rows, more := cut(rows, limit)

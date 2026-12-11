@@ -47,6 +47,13 @@ func (h *procHost) installAuditRules(ctx context.Context, run runCommand) error 
 	if st, err := os.Stat(filepath.Dir(dst)); err != nil || !st.IsDir() {
 		return errAuditdMissing
 	}
+	// A dir= rule on a missing folder makes auditctl stop loading, which
+	// would also drop every rules file after ours. Say which one instead.
+	for _, d := range auditPermDirs {
+		if st, err := os.Stat(h.path(d)); err != nil || !st.IsDir() {
+			return fmt.Errorf("the folder %s does not exist on this host, and the PatchMon audit rules watch it for permission changes. Create it (mkdir -p %s) and try again", d, d)
+		}
+	}
 	if err := writeIfChanged(dst, []byte(AuditRules)); err != nil {
 		return fmt.Errorf("could not write %s: %w", AuditRulesFile, err)
 	}
@@ -69,7 +76,7 @@ func (h *procHost) installAuditRules(ctx context.Context, run runCommand) error 
 		return errors.New("the rules file is in place, but the loaded rules could not be listed (auditctl -l failed)")
 	}
 	var missing []string
-	for _, k := range []string{AuditKeyPrivesc, AuditKeyFile, AuditKeyTmpExec} {
+	for _, k := range auditOurKeys {
 		if !loaded[k] {
 			missing = append(missing, k)
 		}

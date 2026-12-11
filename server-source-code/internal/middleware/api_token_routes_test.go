@@ -17,6 +17,9 @@ func TestApiTokenAllowsMobileRoutes(t *testing.T) {
 		"GET /compliance/frameworks/{frameworkId}",
 		"GET /compliance/frameworks/{frameworkId}/controls/{controlId}",
 		"GET /alerts",
+		"GET /hosts/{hostId}/security/extra-paths",
+		"GET /hosts/{hostId}/security/files",
+		"POST /hosts/{hostId}/security/events/{eventId}/stop-expecting",
 	} {
 		method, pattern, _ := strings.Cut(r, " ")
 		if !ApiTokenRouteAllowed(method, pattern) {
@@ -35,6 +38,9 @@ func TestApiTokenStillRefusesSensitiveRoutes(t *testing.T) {
 		"POST /ai/assist",
 		"POST /hosts/{hostId}/security/audit-rules/install",
 		"PUT /hosts/{hostId}/security",
+		"PUT /hosts/{hostId}/security/extra-paths",
+		"GET /settings/security/extra-paths",
+		"PUT /settings/security/extra-paths",
 		// A read route must not open its write methods.
 		"POST /compliance/frameworks",
 		"DELETE /security/ai-reviews/{id}/dismiss",

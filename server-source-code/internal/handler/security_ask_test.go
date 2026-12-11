@@ -98,7 +98,7 @@ func TestAskCatalogueWorksWithAIOff(t *testing.T) {
 		AIAvailable bool              `json:"ai_available"`
 		Queries     []json.RawMessage `json:"queries"`
 	}](t, rec)
-	if rec.Code != http.StatusOK || v.AIAvailable || len(v.Queries) != 24 || v.Version != askcat.Version {
+	if rec.Code != http.StatusOK || v.AIAvailable || len(v.Queries) != 29 || v.Version != askcat.Version {
 		t.Fatalf("%d %+v", rec.Code, v)
 	}
 }

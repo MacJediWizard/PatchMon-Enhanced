@@ -97,9 +97,9 @@ func scriptSum() string {
 func wantFileHits() []FileHit {
 	root := HashUser(testSalt, "root")
 	return []FileHit{
-		{Path: "/etc/passwd", Exe: "/usr/bin/bash", User: root, Count: 1},
-		{Path: "/etc/shadow", Exe: "/usr/sbin/vipw", User: root, Count: 1},
-		{Path: "/etc/sudoers.d/admins", Exe: "/usr/sbin/visudo", User: root, Count: 1},
+		{Path: "/etc/passwd", Exe: "/usr/bin/bash", User: root, Op: OpWrite, Count: 1},
+		{Path: "/etc/shadow", Exe: "/usr/sbin/vipw", User: root, Op: OpWrite, Count: 1},
+		{Path: "/etc/sudoers.d/admins", Exe: "/usr/sbin/visudo", User: root, Op: OpWrite, Count: 1},
 	}
 }
 
@@ -121,8 +121,8 @@ func TestAuditTally(t *testing.T) {
 	if _, rewind := tl.finish(-1); rewind {
 		t.Fatal("complete events must not rewind")
 	}
-	if got := tl.data(Privesc).(PrivescStats); got.Count != 1 {
-		t.Errorf("privesc = %d, want 1 (failed su not counted)", got.Count)
+	if got := tl.data(Privesc).(PrivescStats); got != (PrivescStats{Count: 1, Sudo: 1}) {
+		t.Errorf("privesc = %+v, want 1 sudo (failed su not counted)", got)
 	}
 	if n := tl.count(AuditKeyPrivesc); n != 2 {
 		t.Errorf("privesc events = %d, want 2", n)
@@ -284,7 +284,7 @@ func TestAuditCollectWaitsForIncompleteEvent(t *testing.T) {
 	}
 	appendFile(t, log, strings.Join(parts[2:], ""))
 	p, f, _ = collectAll(t, h)
-	want := []FileHit{{Path: "/etc/passwd", Exe: "/usr/bin/vi", User: HashUser(testSalt, "root"), Count: 1}}
+	want := []FileHit{{Path: "/etc/passwd", Exe: "/usr/bin/vi", User: HashUser(testSalt, "root"), Op: OpWrite, Count: 1}}
 	if p.Count != 0 || !reflect.DeepEqual(f.Hits, want) {
 		t.Fatalf("after completion: privesc %d hits %+v", p.Count, f.Hits)
 	}
@@ -337,7 +337,7 @@ func TestAuditCollectLogWithoutEOE(t *testing.T) {
 
 	p, f, x := collectAll(t, h)
 	root0 := HashUser(testSalt, "root")
-	wantF := []FileHit{{Path: "/etc/sudoers.d/README", Exe: "/usr/bin/touch", User: root0, Count: 1}}
+	wantF := []FileHit{{Path: "/etc/sudoers.d/README", Exe: "/usr/bin/touch", User: root0, Op: OpWrite, Count: 1}}
 	wantX := []TmpExecHit{{Path: "/tmp/x/run.sh", SHA256: scriptSum(), User: HashUser(testSalt, "alice")}}
 	if p.Count != 1 || !reflect.DeepEqual(f.Hits, wantF) || !reflect.DeepEqual(x.Execs, wantX) {
 		t.Fatalf("privesc %d\nfile %+v\ntmp %+v", p.Count, f.Hits, x.Execs)
@@ -490,5 +490,141 @@ func TestAuditKeysLoaded(t *testing.T) {
 	keys, _ := h.auditKeysLoaded(context.Background())
 	if !keys[AuditKeyPrivesc] || !keys[AuditKeyTmpExec] || keys[AuditKeyFile] {
 		t.Fatalf("keys %v", keys)
+	}
+}
+
+// Version 2 rules: su has its own key, pm_file events say whether content
+// or attributes changed, and pm_perm events become perm_changes.
+func TestAuditTallyOpsPermAndSu(t *testing.T) {
+	h := newProcHost(t.TempDir(), nil, nil, "")
+	tl := h.newAuditTally(testSalt)
+	tl.permTracked = true
+	tl.rulesVersion = 2
+	log := auditEv(401, // su, new key
+		rec{"SYSCALL", `arch=c000003e syscall=59 success=yes auid=1000 uid=1000 exe="/usr/bin/su" key="pm_su"`},
+		rec{"PATH", `item=0 name="/usr/bin/su" nametype=NORMAL`},
+	) + auditEv(402, // su under version 1 rules: told apart by its path
+		rec{"SYSCALL", `arch=c000003e syscall=59 success=yes auid=1000 uid=1000 exe="/usr/bin/su" key="pm_priv"`},
+		rec{"PATH", `item=0 name="/usr/bin/su" nametype=NORMAL`},
+	) + auditEv(403, // pkexec
+		rec{"SYSCALL", `arch=c00000b7 syscall=221 success=yes auid=1000 uid=1000 exe="/usr/bin/pkexec" key="pm_priv"`},
+		rec{"PATH", `item=0 name="/usr/bin/pkexec" nametype=NORMAL`},
+	) + auditEv(404, // sudoedit counts as sudo
+		rec{"SYSCALL", `arch=c000003e syscall=59 success=yes auid=1000 uid=1000 exe="/usr/bin/sudo" key="pm_priv"`},
+		rec{"PATH", `item=0 name="/usr/bin/sudoedit" nametype=NORMAL`},
+	) + auditEv(405, // failed su: not counted
+		rec{"SYSCALL", `arch=c000003e syscall=59 success=no auid=1000 uid=1000 exe="/usr/bin/su" key="pm_su"`},
+	) + auditEv(410, // chmod of /etc/shadow on x86_64: attr
+		rec{"SYSCALL", `arch=c000003e syscall=90 success=yes auid=0 uid=0 exe="/usr/bin/chmod" key="pm_file"`},
+		rec{"PATH", `item=0 name="/etc/shadow" nametype=NORMAL`},
+	) + auditEv(411, // fchmodat on aarch64: attr
+		rec{"SYSCALL", `arch=c00000b7 syscall=53 success=yes auid=0 uid=0 exe="/usr/bin/chmod" key="pm_file"`},
+		rec{"PATH", `item=0 name="/etc/shadow" nametype=NORMAL`},
+	) + auditEv(412, // openat on aarch64 (56): write
+		rec{"SYSCALL", `arch=c00000b7 syscall=56 success=yes auid=0 uid=0 exe="/usr/bin/vi" key="pm_file"`},
+		rec{"PATH", `item=0 name="/etc/shadow" nametype=NORMAL`},
+	) + auditEv(413, // enriched name wins over the number
+		rec{"SYSCALL", `arch=c000003e syscall=999 success=yes auid=0 uid=0 exe="/usr/bin/setfacl" key="pm_file"` + "\x1d" + `ARCH=x86_64 SYSCALL=setxattr AUID="unset" UID="root"`},
+		rec{"PATH", `item=0 name="/etc/shadow" nametype=NORMAL`},
+	) + auditEv(420, // chmod by alice, with a program in her home folder
+		rec{"SYSCALL", `arch=c000003e syscall=268 success=yes auid=1000 uid=0 exe="/home/alice/bin/fix" key="pm_perm"` + "\x1d" + `AUID="alice" UID="root"`},
+		rec{"CWD", `cwd="/usr/bin"`},
+		rec{"PATH", `item=0 name="/usr/bin/" nametype=PARENT`},
+		rec{"PATH", `item=1 name="tool" nametype=NORMAL`},
+	) + auditEv(421, // the same again
+		rec{"SYSCALL", `arch=c000003e syscall=268 success=yes auid=1000 uid=0 exe="/home/alice/bin/fix" key="pm_perm"` + "\x1d" + `AUID="alice" UID="root"`},
+		rec{"PATH", `item=0 name="/usr/bin/tool" nametype=NORMAL`},
+	) + auditEv(422, // fchown through a descriptor: no path, left out
+		rec{"SYSCALL", `arch=c000003e syscall=93 success=yes auid=1000 uid=0 exe="/usr/bin/chown" key="pm_perm"`},
+		rec{"PATH", `item=0 nametype=UNKNOWN`},
+	) + auditEv(423, // failed: left out
+		rec{"SYSCALL", `arch=c000003e syscall=90 success=no auid=1000 uid=1000 exe="/usr/bin/chmod" key="pm_perm"`},
+		rec{"PATH", `item=0 name="/etc/hosts" nametype=NORMAL`},
+	) + auditEv(424, // chmod through a link in a home folder (dir= matches the inode): no watched path, left out
+		rec{"SYSCALL", `arch=c000003e syscall=90 success=yes auid=1000 uid=0 exe="/usr/bin/chmod" key="pm_perm"` + "\x1d" + `AUID="alice" UID="root"`},
+		rec{"PATH", `item=0 name="/home/alice/link-to-etc-file" nametype=NORMAL`},
+	) + auditEv(425, // pm_file write logged under a home-folder name: the fallback path is aliased
+		rec{"SYSCALL", `arch=c000003e syscall=257 success=yes auid=0 uid=0 exe="/usr/bin/vi" key="pm_file"`},
+		rec{"PATH", `item=0 name="/home/alice/shadow-link" nametype=NORMAL`},
+	) + auditEv(426, // pm_file write by a program in a home folder: exe is aliased
+		rec{"SYSCALL", `arch=c000003e syscall=257 success=yes auid=0 uid=0 exe="/home/alice/bin/edit" key="pm_file"`},
+		rec{"PATH", `item=0 name="/etc/sudoers" nametype=NORMAL`},
+	)
+	for i, l := range strings.Split(log, "\n") {
+		tl.line(l, int64(i), false)
+	}
+	tl.finish(-1)
+
+	if got, want := tl.data(Privesc).(PrivescStats), (PrivescStats{Count: 4, Sudo: 1, Su: 2, Pkexec: 1, RulesVersion: 2}); got != want {
+		t.Errorf("privesc %+v, want %+v", got, want)
+	}
+	fa := tl.data(FileAccess).(FileAccessStats)
+	root := HashUser(testSalt, "root")
+	wantHits := []FileHit{
+		{Path: "/etc/shadow", Exe: "/usr/bin/chmod", User: root, Op: OpAttr, Count: 2},
+		{Path: "/etc/shadow", Exe: "/usr/bin/setfacl", User: root, Op: OpAttr, Count: 1},
+		{Path: "/etc/shadow", Exe: "/usr/bin/vi", User: root, Op: OpWrite, Count: 1},
+		{Path: "/etc/sudoers", Exe: "/home/" + HashUser(testSalt, "alice") + "/bin/edit", User: root, Op: OpWrite, Count: 1},
+		{Path: "/home/" + HashUser(testSalt, "alice") + "/shadow-link", Exe: "/usr/bin/vi", User: root, Op: OpWrite, Count: 1},
+	}
+	if !reflect.DeepEqual(fa.Hits, wantHits) {
+		t.Errorf("hits\n got %+v\nwant %+v", fa.Hits, wantHits)
+	}
+	alice := HashUser(testSalt, "alice")
+	wantPerm := []PermChange{{Path: "/usr/bin/tool", Exe: "/home/" + alice + "/bin/fix", User: alice, Op: OpAttr, Count: 2}}
+	if !reflect.DeepEqual(fa.PermChanges, wantPerm) || fa.RulesVersion != 2 {
+		t.Errorf("perm changes %+v (rules %d), want %+v", fa.PermChanges, fa.RulesVersion, wantPerm)
+	}
+	b, _ := json.Marshal(fa)
+	if strings.Contains(string(b), "alice") {
+		t.Errorf("payload names the user: %s", b)
+	}
+
+	// Version 1 rules record no pm_perm events: perm_changes is null, not [].
+	tl.permTracked = false
+	if b, _ := json.Marshal(tl.data(FileAccess)); !strings.Contains(string(b), `"perm_changes":null`) {
+		t.Errorf("untracked perm changes: %s", b)
+	}
+}
+
+func TestAuditRulesVersionReported(t *testing.T) {
+	ctx := context.Background()
+	v2 := "-w /usr/bin/sudo -p x -k pm_priv\n-w /usr/bin/su -p x -k pm_su\n-a always,exit -S all -F dir=/etc -F perm=a -F key=pm_perm\n"
+	cases := []struct {
+		name    string
+		file    string // "" = no rules file
+		loaded  string
+		listErr bool
+		want    int
+		perm    bool
+	}{
+		{name: "current", file: AuditRules, loaded: v2, want: 2, perm: true},
+		{name: "old file", file: "-w /usr/bin/su -p x -k pm_priv\n", loaded: "-w /usr/bin/su -p x -k pm_priv\n", want: 1},
+		{name: "new file not loaded yet", file: AuditRules, loaded: "-w /usr/bin/su -p x -k pm_priv\n", want: 1},
+		{name: "rules loaded by hand", loaded: v2, want: 2, perm: true},
+		{name: "nothing loaded", loaded: "No rules\n", want: 0},
+		{name: "cannot list, new file", file: AuditRules, listErr: true, want: 2, perm: true},
+		{name: "cannot list, no file", listErr: true, want: 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h, root, _ := auditHost(t)
+			if c.file != "" {
+				write(t, root, AuditRulesFile, c.file, 0o640)
+			}
+			var err error
+			if c.listErr {
+				err = errors.New("no auditctl")
+			}
+			h.auditctl = fakeAuditctl(c.loaded, err)
+			loaded, known := h.auditKeysLoaded(ctx)
+			if got := h.auditRulesVersion(loaded, known); got != c.want {
+				t.Fatalf("version %d, want %d", got, c.want)
+			}
+			b := h.auditRead(ctx, FileAccess, h.auditLogPath(), testSalt)
+			if b.tally.rulesVersion != c.want || b.tally.permTracked != c.perm {
+				t.Fatalf("tally version %d perm %v", b.tally.rulesVersion, b.tally.permTracked)
+			}
+		})
 	}
 }

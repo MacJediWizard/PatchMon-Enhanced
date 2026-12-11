@@ -292,3 +292,17 @@ func TestConfigDiffsOffThenRestartReseeds(t *testing.T) {
 		t.Errorf("restart after an off period sent %d diffs", n)
 	}
 }
+
+// readCapped opens p once without following a final symlink, checks the open
+// file is regular, and returns its sha256 and content. A file over
+// maxDiffFileLen is hashed in full but its content is not kept (nil). The
+// hash and the content come from the same open file, so a symlink swapped
+// in after lstat cannot redirect the read.
+func readCapped(p string) (sha string, content []byte, err error) {
+	f, _, err := openRegular(p)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return readCappedFile(f)
+}

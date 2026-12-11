@@ -45,6 +45,7 @@ const (
 	SystemdUnits  = "systemd_units"
 	KernelModules = "kernel_modules"
 	Setuid        = "setuid"
+	MACDenials    = "mac_denials"
 )
 
 // Check statuses, matching the server.
@@ -91,6 +92,9 @@ type Env struct {
 	// ConfigDiffs is the server's switch for sending redacted diffs of
 	// changed config and unit files. Off, no file content is read.
 	ConfigDiffs bool
+	// ExtraPaths are the server's extra config paths that passed
+	// validExtraPaths. The configs check hashes them like its own list.
+	ExtraPaths []string
 }
 
 // HashUser returns the pseudonym sent in place of a username:
@@ -232,7 +236,7 @@ type collected struct {
 
 func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[string]collected {
 	out := make(map[string]collected, len(cfg.Collectors))
-	env := Env{ConfigDiffs: cfg.ConfigDiffs}
+	env := Env{ConfigDiffs: cfg.ConfigDiffs, ExtraPaths: validExtraPaths(cfg.ExtraPaths)}
 	if salt, err := base64.StdEncoding.DecodeString(cfg.Salt); err == nil && len(salt) > 0 {
 		env.Salt = salt
 	} else if cfg.Salt != "" {
@@ -256,7 +260,7 @@ func (r *Runner) collect(ctx context.Context, cfg *models.SecurityConfig) map[st
 	return out
 }
 
-var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes, ProcessTree, Connections, SSHKeys, SystemdUnits, KernelModules, Setuid}
+var allChecks = []string{Auth, Privesc, FileAccess, TmpExec, Listeners, Configs, Processes, ProcessTree, Connections, SSHKeys, SystemdUnits, KernelModules, Setuid, MACDenials}
 
 func (r *Runner) send(ctx context.Context, cfg *models.SecurityConfig, results map[string]collected, full bool) (*models.SecurityReportResponse, error) {
 	rep := r.buildReport(cfg, results, full)
@@ -333,6 +337,9 @@ type Config struct {
 	Owner        string     `json:"owner"`
 	Pkg          string     `json:"pkg"`
 	PkgChangedAt *time.Time `json:"pkg_changed_at"`
+	// Mtime is the file's last modification time (RFC 3339, UTC). The
+	// configs check sets it; it is shown, not part of the baseline.
+	Mtime string `json:"mtime,omitempty"`
 	// Diff is the redacted change since the last accepted report, sent once.
 	Diff *ConfigDiff `json:"diff,omitempty"`
 }
@@ -368,6 +375,20 @@ type ProcessStats struct {
 	LongRunning int `json:"long_running,omitempty"`
 	// HighMem lists processes using 1 GiB or more of RAM, largest first.
 	HighMem []HighMem `json:"high_mem,omitempty"`
+	// Threads is the total thread count of all processes. It is left out
+	// where the OS cannot report it, so 0 never means "no threads".
+	Threads int `json:"threads,omitempty"`
+	// HighThreads lists processes with more than highThreadsFloor threads,
+	// most first. Left out when there are none.
+	HighThreads []HighThread `json:"high_threads,omitempty"`
+}
+
+// HighThread is a process with very many threads. Exe has home folders
+// aliased.
+type HighThread struct {
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe,omitempty"`
+	Threads int    `json:"threads"`
 }
 
 // HighFD is a process with many open files.
@@ -378,6 +399,8 @@ type HighFD struct {
 	// kernel's " (deleted)" suffix. The server learns open-file counts per
 	// executable, because the name is settable by the process itself.
 	Exe string `json:"exe,omitempty"`
+	// Threads is the process's thread count, where the OS reports it.
+	Threads int `json:"threads,omitempty"`
 }
 
 // HighMem is a process with a large resident set. Exe has home-directory
@@ -387,6 +410,8 @@ type HighMem struct {
 	Exe   string `json:"exe,omitempty"`
 	RSSMB int    `json:"rss_mb"`
 	User  string `json:"user,omitempty"`
+	// Threads is the process's thread count, where the OS reports it.
+	Threads int `json:"threads,omitempty"`
 }
 
 // ProcessTreeStats is the process_tree check payload: processes whose name,
@@ -438,22 +463,80 @@ type ConnectionPeer struct {
 	Count int    `json:"count"`
 }
 
-// PrivescStats is the privesc check payload.
+// PrivescStats is the privesc check payload. Count is the total successful
+// runs, as before; the per-program counts split it (a run of a program the
+// agent cannot name counts only in Count).
 type PrivescStats struct {
-	Count int `json:"count"`
+	Count  int `json:"count"`
+	Sudo   int `json:"sudo"`
+	Su     int `json:"su"`
+	Pkexec int `json:"pkexec"`
+	Doas   int `json:"doas"`
+	// RulesVersion is the PatchMon audit rules version active on the host
+	// (AuditRulesVersion is the newest); 0 (left out) = unknown. Linux only.
+	RulesVersion int `json:"rules_version,omitempty"`
 }
 
 // FileAccessStats is the file_access check payload.
 type FileAccessStats struct {
 	Hits []FileHit `json:"hits"`
+	// PermChanges are mode, owner and extended attribute changes by login
+	// users under the system program and config folders (audit key pm_perm
+	// on Linux, the fm class on FreeBSD).
+	// It is null when the host does not record them (older audit rules,
+	// or FreeBSD without the fm class), and [] when there were none.
+	PermChanges []PermChange `json:"perm_changes"`
+	// RulesVersion: see PrivescStats.
+	RulesVersion int `json:"rules_version,omitempty"`
 }
+
+// File change operations.
+const (
+	OpWrite = "write" // content written, created, renamed or deleted
+	OpAttr  = "attr"  // mode, owner or extended attributes changed
+)
 
 // FileHit counts changes to one watched file by one program and user.
 type FileHit struct {
 	Path  string `json:"path"`
 	Exe   string `json:"exe"`
 	User  string `json:"user"`
+	Op    string `json:"op"` // OpWrite or OpAttr
 	Count int    `json:"count"`
+}
+
+// PermChange counts permission or owner changes to one file by one program
+// and user. Exe has home folders aliased; User is a HashUser pseudonym.
+type PermChange struct {
+	Path  string `json:"path"`
+	Exe   string `json:"exe"`
+	User  string `json:"user"`
+	Op    string `json:"op"` // always OpAttr today
+	Count int    `json:"count"`
+}
+
+// MACDenialStats is the mac_denials check payload: SELinux or AppArmor
+// denials since the last accepted report, grouped. No user names are sent,
+// and exe and target have home folders aliased.
+type MACDenialStats struct {
+	LSM       string      `json:"lsm"`  // apparmor, selinux or none
+	Mode      string      `json:"mode"` // enforcing, permissive, complain, disabled or "" (unknown)
+	Total     int         `json:"total"`
+	Denials   []MACDenial `json:"denials"` // at most maxMACGroups, most frequent first
+	Truncated bool        `json:"truncated"`
+}
+
+// MACDenial is one group of identical denials.
+type MACDenial struct {
+	LSM     string `json:"lsm"`
+	Profile string `json:"profile"` // AppArmor profile, or the SELinux source type
+	Op      string `json:"op"`      // AppArmor operation, or the SELinux permissions
+	Class   string `json:"class"`   // object class: file, net, cap, ...
+	Denied  string `json:"denied"`  // denied mask, permissions or capability
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe"`
+	Target  string `json:"target"` // absolute path, peer, or SELinux target type
+	Count   int    `json:"count"`
 }
 
 // TmpExecStats is the tmp_exec check payload.

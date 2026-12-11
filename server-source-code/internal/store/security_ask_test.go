@@ -171,8 +171,8 @@ func TestEnumsMatchSources(t *testing.T) {
 		types = append(types, ts...)
 	}
 	sameSet(t, "event types", askcat.EventTypeValues[1:], types)
-	if n := len(askcat.EventTypeValues) - 1; n != 18 {
-		t.Errorf("%d event types, want 18", n)
+	if n := len(askcat.EventTypeValues) - 1; n != 22 {
+		t.Errorf("%d event types, want 22", n)
 	}
 	sameSet(t, "flags", askcat.FlagValues, security.ConfigFlagCodes())
 	tiers := []security.Exposure{security.TierExposedSecurity, security.TierExposed, security.TierKernelOrLibrary,

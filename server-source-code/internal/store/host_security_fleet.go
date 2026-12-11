@@ -62,7 +62,7 @@ type FleetSecurityEvent struct {
 // SecurityIncident is the same problem seen on several hosts at once.
 type SecurityIncident struct {
 	ID         string     `json:"id"`
-	Kind       string     `json:"kind"`      // source_ip, tmp_program, config_change or listener
+	Kind       string     `json:"kind"`      // see the Incident* kinds
 	Indicator  string     `json:"indicator"` // what the hosts share
 	HostIDs    []string   `json:"host_ids"`
 	HostNames  []string   `json:"host_names"` // line up with host_ids
