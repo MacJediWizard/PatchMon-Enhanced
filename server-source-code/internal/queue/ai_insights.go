@@ -423,6 +423,12 @@ func buildHostContext(ctx context.Context, q *db.Queries, hostID, skipEventID, p
 		if err != nil {
 			return hc, err
 		}
+		// The threshold shown is the one scoring uses, so the admin's tuning
+		// applies here too.
+		tuning, err := store.LoadSecurityScoring(ctx, q)
+		if err != nil {
+			return hc, err
+		}
 		base := make(map[string]security.Stats, len(rows))
 		for _, b := range rows {
 			base[b.Metric] = security.Stats{N: int(b.N), Mean: b.Mean, M2: b.M2, EWMAMean: b.EwmaMean, EWMAVar: b.EwmaVar}
@@ -430,7 +436,7 @@ func buildHostContext(ctx context.Context, q *db.Queries, hostID, skipEventID, p
 		for _, name := range slices.Sorted(maps.Keys(values)) {
 			st := base[name]
 			hc.Metrics = append(hc.Metrics, insights.Metric{
-				Name: name, Value: values[name], Mean: st.Mu(), Sigma: st.Sigma(), Threshold: st.Threshold(),
+				Name: name, Value: values[name], Mean: st.Mu(), Sigma: st.Sigma(), Threshold: tuning.Threshold(st),
 				Samples: st.N, Learned: security.PhaseFor(st.N) != security.PhaseLearning,
 			})
 		}

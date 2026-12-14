@@ -281,8 +281,10 @@ func TestSecurityIngestNewOutbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.RiskScore != 0 {
-		t.Fatalf("new_outbound has no score factor, risk %d", res.RiskScore)
+	// connectionsLearned marks a two-sample baseline as learned, so four
+	// connections read as a small surge; new_outbound itself adds nothing.
+	if codes := factorCodes(t, ctx, d, host); len(codes) != 1 || codes[0] != security.CodeConnectionSurge {
+		t.Fatalf("new_outbound has no score factor, risk %d factors %v", res.RiskScore, codes)
 	}
 	open := openEvents(t, ctx, d, host)
 	if open["out:"+host+":curl:443"] != 0 || open["out:"+host+":nc:4444"] != 1 || open["out:"+host+":java:49152+"] != 1 {

@@ -197,6 +197,9 @@ export const securityAPI = {
 	getExtraPaths: () => api.get("/settings/security/extra-paths"),
 	updateExtraPaths: (paths) =>
 		api.put("/settings/security/extra-paths", { paths }),
+	// Scoring and baseline tuning, plus the global check interval.
+	getTuning: () => api.get("/settings/security/tuning"),
+	updateTuning: (tuning) => api.put("/settings/security/tuning", tuning),
 };
 
 // Host health checks: what each check finds now, for all hosts or one host.
@@ -233,6 +236,11 @@ export const adminHostsAPI = {
 		api.post(`/hosts/${hostId}/security/patch-priority/explain`),
 	changeSecurityBaseline: (hostId, change) =>
 		api.post(`/hosts/${hostId}/security/baseline`, change),
+	// Sends the host back to learning. Open events are left as they are.
+	resetSecurityBaseline: (hostId, keepAccepted) =>
+		api.post(`/hosts/${hostId}/security/baseline/reset`, {
+			keep_accepted: keepAccepted,
+		}),
 	installAuditRules: (hostId, { installAuditd = false } = {}) =>
 		api.post(`/hosts/${hostId}/security/audit-rules/install`, {
 			install_auditd: installAuditd,
@@ -820,6 +828,10 @@ export const aiAPI = {
 	getProviders: () => api.get("/ai/providers"),
 	getSettings: () => api.get("/ai/settings"), // Admin only
 	updateSettings: (data) => api.put("/ai/settings", data),
+	// Policy level and admin allow list for suggested commands.
+	getCommandPolicy: () => api.get("/settings/ai/command-policy"),
+	updateCommandPolicy: (policy) =>
+		api.put("/settings/ai/command-policy", policy),
 	testConnection: () => api.post("/ai/test"),
 	// Returns { response, commands: [{ command, policy: { verdict, reasons } }] },
 	// verdict "safe" | "warning" | "blocked"; a blocked command must not be

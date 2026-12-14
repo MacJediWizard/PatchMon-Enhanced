@@ -176,6 +176,9 @@ export const FACTOR_EVENT_TYPE = {
 	MAC_DENIALS: "mac_denial",
 	PERM_CHANGE: "config_perm_change",
 	SENSITIVE_FILE_ACCESS: "sensitive_file_change",
+	PROCESS_SURGE: "process_surge",
+	CONNECTION_SURGE: "connection_surge",
+	AUDIT_ANOMALY: "audit_anomaly",
 };
 
 // Fallback names for factor codes, used only when the server sends no label.
@@ -210,6 +213,9 @@ export const FACTOR_LABELS = {
 	MAC_DENIALS: "Security module denial",
 	PERM_CHANGE: "File permissions changed",
 	SU_USE: "su used",
+	PROCESS_SURGE: "Unusual number of processes",
+	CONNECTION_SURGE: "Unusual number of connections",
+	AUDIT_ANOMALY: "Unusual audit activity",
 };
 
 // Labels for the suspicious_process patterns the agent (and server) report.
@@ -246,6 +252,9 @@ export const EVENT_TYPES = {
 	mac_denial: "Security module denial",
 	config_perm_change: "File permissions changed",
 	sensitive_file_change: "Sensitive file changed",
+	process_surge: "Unusual number of processes",
+	connection_surge: "Unusual number of connections",
+	audit_anomaly: "Unusual audit activity",
 };
 
 export const KEY_KINDS = [
@@ -491,6 +500,26 @@ function describePermChange(e) {
 	return `${path} changed ${changes.length ? changes.join(", ") : "permissions or owner"} without a content change`;
 }
 
+// Names for the audit metrics an audit_anomaly event can be about.
+export const AUDIT_METRICS = {
+	file_access_total: "Sensitive file changes",
+	privesc_su_total: "Admin command use",
+	mac_denials_total: "Security module denials",
+};
+
+const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+// surgeText reads a surge or audit anomaly event: the count now and the
+// learned normal, e.g. "120 processes (normal is about 80)".
+function surgeText(e, noun) {
+	const n = num(e.count) ?? num(e.value);
+	const usual = num(e.baseline) ?? num(e.mean);
+	const what = `${n ?? "Many"} ${noun}`;
+	return usual === null
+		? what
+		: `${what} (normal is about ${Math.round(usual)})`;
+}
+
 // describeEvent turns an event's evidence into one plain sentence.
 export function describeEvent(type, evidence) {
 	const e = evidence && typeof evidence === "object" ? evidence : {};
@@ -582,6 +611,15 @@ export function describeEvent(type, evidence) {
 			const times =
 				typeof e.count === "number" && e.count > 1 ? `, ${e.count} times` : "";
 			return `${e.path ?? "A sensitive file"} ${what}${by}${user}${times}`;
+		}
+		case "process_surge":
+			return surgeText(e, "processes running");
+		case "connection_surge":
+			return surgeText(e, "connections open");
+		case "audit_anomaly": {
+			const metric = str(e.metric);
+			const name = AUDIT_METRICS[metric] ?? metric ?? "Audit activity";
+			return `${name}: ${surgeText(e, "since the last report")}`;
 		}
 		default:
 			return EVENT_TYPES[type] ?? type;

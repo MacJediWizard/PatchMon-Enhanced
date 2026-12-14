@@ -156,7 +156,8 @@ LIMIT sqlc.arg(row_limit)::INT;
 
 -- name: AskHostsNotReporting :many
 SELECT h.id AS host_id, COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)::TEXT AS host_name,
-       s.last_report_at, s.posture
+       s.last_report_at, s.posture,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s
 FROM hosts h
 LEFT JOIN host_security_state s ON s.host_id = h.id
 WHERE h.security_enabled

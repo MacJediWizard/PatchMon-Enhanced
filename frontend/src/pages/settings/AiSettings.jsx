@@ -13,6 +13,7 @@ import {
 	X,
 } from "lucide-react";
 import { useState } from "react";
+import { CommandPolicyCard } from "../../components/settings/CommandPolicyCard";
 import { aiAPI, formatError } from "../../utils/api";
 
 const SELF_HOSTED = "openai_compatible";
@@ -781,6 +782,8 @@ const AiSettings = () => {
 					<UsageCard />
 				</div>
 			</div>
+
+			<CommandPolicyCard />
 
 			{/* Features Info */}
 			<div className="bg-gradient-to-r from-primary-50 to-purple-50 dark:from-primary-900/20 dark:to-purple-900/20 rounded-lg p-4 border border-primary-200 dark:border-primary-800">

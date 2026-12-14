@@ -318,7 +318,7 @@ func (s *SecurityStore) Overview(ctx context.Context, hostID string, now time.Ti
 		out.State = &SecurityStateView{
 			Phase: state.Phase, SampleCount: int(state.SampleCount), RiskScore: state.RiskScore, Posture: state.Posture,
 			LastReportAt: pgTimePtr(state.LastReportAt),
-			Stale:        state.LastReportAt.Valid && security.IsStale(state.LastReportAt.Time, time.Duration(DefaultSecurityIntervalS)*time.Second, now),
+			Stale:        state.LastReportAt.Valid && security.IsStale(state.LastReportAt.Time, SecurityInterval(int32(settings.EffectiveIntervalS)), now),
 		}
 	}
 
@@ -695,6 +695,49 @@ func (s *SecurityStore) ChangeBaselineKey(ctx context.Context, hostID, kind, key
 		}
 		return nil
 	})
+}
+
+// ResetHostSecurityBaseline sends a host back to learning: its numeric
+// baselines and learned keys go, and so do accepted and pinned keys unless
+// keepAccepted. Open events stay open. A surge or audit anomaly event that is
+// open keeps its alert state, so it can still close once the host is normal
+// again. It returns ErrSecurityNotFound for an unknown host.
+func (s *SecurityStore) ResetHostSecurityBaseline(ctx context.Context, hostID string, keepAccepted bool) error {
+	err := s.inHostTx(ctx, hostID, func(q *db.Queries) error {
+		state, err := q.GetHostSecurityState(ctx, hostID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			state = db.HostSecurityState{}
+		} else if err != nil {
+			return err
+		}
+		if err := q.DeleteHostSecurityBaselinesForReset(ctx, db.DeleteHostSecurityBaselinesForResetParams{
+			HostID: hostID, KeepMetric: sshRelearnMetric,
+		}); err != nil {
+			return err
+		}
+		if err := q.DeleteHostSecurityBaselineKeysForReset(ctx, db.DeleteHostSecurityBaselineKeysForResetParams{
+			HostID: hostID, KeepAccepted: keepAccepted,
+		}); err != nil {
+			return err
+		}
+		open := SecurityAnomalyState{}
+		for k, m := range ParseSecurityAnomalyState(state.AnomalyState) {
+			if m.Open {
+				open[k] = SecurityAnomalyMark{Open: true}
+			}
+		}
+		b, err := json.Marshal(open)
+		if err != nil {
+			return err
+		}
+		// No state row yet means the host never reported: nothing to reset.
+		_, err = q.ResetHostSecurityStateLearning(ctx, db.ResetHostSecurityStateLearningParams{HostID: hostID, AnomalyState: b})
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSecurityNotFound
+	}
+	return err
 }
 
 // inHostTx runs fn in a transaction holding the same host lock as ingest, so

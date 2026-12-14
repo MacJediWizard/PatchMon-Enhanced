@@ -114,6 +114,9 @@ export const SECURITY_MONITOR_ALERT_TYPES = [
 	"security_mac_denial",
 	"security_config_perm_change",
 	"security_sensitive_file_change",
+	"security_process_surge",
+	"security_connection_surge",
+	"security_audit_anomaly",
 	"security_report_stale",
 	"security_collector_degraded",
 ];

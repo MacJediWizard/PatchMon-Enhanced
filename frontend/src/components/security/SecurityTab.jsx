@@ -6,6 +6,7 @@ import {
 	Pin,
 	PinOff,
 	RefreshCw,
+	RotateCcw,
 	ShieldCheck,
 	Trash2,
 	Unplug,
@@ -27,6 +28,7 @@ import {
 } from "./auditRules";
 import { ConfigDiff } from "./ConfigDiff";
 import { EventContext } from "./EventContext";
+import { CheckIntervalCard, ResetBaselineDialog } from "./HostCheckControls";
 import { HostHealthCard } from "./HostHealthCard";
 import { HostPatchPriorityCard } from "./PatchPriorityCard";
 import SecurityAsk from "./SecurityAsk";
@@ -543,7 +545,7 @@ function EventList({
 	);
 }
 
-function BaselineCard({ keys, canManage, busy, onChange }) {
+function BaselineCard({ keys, canManage, busy, onChange, onReset }) {
 	const [kind, setKind] = useState("listener");
 	const [confirmRemove, setConfirmRemove] = useState("");
 	const rows = keys.filter((k) => k.kind === kind);
@@ -555,7 +557,23 @@ function BaselineCard({ keys, canManage, busy, onChange }) {
 	);
 
 	return (
-		<Card title="Known-good list">
+		<Card
+			title="Known-good list"
+			actions={
+				canManage &&
+				onReset && (
+					<button
+						type="button"
+						className="btn-outline inline-flex items-center gap-1 text-sm"
+						disabled={busy}
+						onClick={onReset}
+					>
+						<RotateCcw className="h-4 w-4" />
+						Reset baseline
+					</button>
+				)
+			}
+		>
 			<p className="mb-3 text-sm text-secondary-600 dark:text-secondary-300">
 				What PatchMon treats as normal on this host. Anything new that is not on
 				this list raises an event. Pin an item to keep it even if it goes away
@@ -1183,6 +1201,7 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 	const queryClient = useQueryClient();
 	const [eventFilter, setEventFilter] = useState("");
 	const [showResolved, setShowResolved] = useState(false);
+	const [resetOpen, setResetOpen] = useState(false);
 
 	const { data, isLoading, error, refetch, isFetching } = useQuery({
 		queryKey: securityKey(hostId),
@@ -1201,6 +1220,30 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 			adminHostsAPI.updateSecuritySettings(hostId, settings),
 		onSuccess: () => {
 			toast.success("Security settings saved");
+			refresh();
+		},
+		onError,
+	});
+	// The host PUT replaces enabled and collectors, so they are sent as saved.
+	const intervalMutation = useMutation({
+		mutationFn: ({ settings, intervalS }) =>
+			adminHostsAPI.updateSecuritySettings(hostId, {
+				enabled: settings.enabled,
+				collectors: settings.collectors ?? {},
+				interval_s: intervalS,
+			}),
+		onSuccess: () => {
+			toast.success("Check interval saved");
+			refresh();
+		},
+		onError,
+	});
+	const resetMutation = useMutation({
+		mutationFn: (keepAccepted) =>
+			adminHostsAPI.resetSecurityBaseline(hostId, keepAccepted),
+		onSuccess: () => {
+			setResetOpen(false);
+			toast.success("Baseline reset. PatchMon is learning this host again.");
 			refresh();
 		},
 		onError,
@@ -1357,6 +1400,15 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 				onSave={(s) => settingsMutation.mutate(s)}
 			/>
 
+			<CheckIntervalCard
+				settings={overview.settings}
+				canManage={canManage}
+				saving={intervalMutation.isPending}
+				onSave={(intervalS) =>
+					intervalMutation.mutate({ settings: overview.settings, intervalS })
+				}
+			/>
+
 			<HostHealthCard hostId={hostId} />
 
 			<SecurityAsk hostId={hostId} compact />
@@ -1390,8 +1442,9 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 					<BaselineCard
 						keys={overview.baseline_keys ?? []}
 						canManage={canManage}
-						busy={baselineMutation.isPending}
+						busy={baselineMutation.isPending || resetMutation.isPending}
 						onChange={(c) => baselineMutation.mutate(c)}
+						onReset={() => setResetOpen(true)}
 					/>
 					<Card title="Last 30 days">
 						<SecurityTrendChart trend={overview.trend} />
@@ -1404,6 +1457,13 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 				canManage={canManage}
 				installing={installMutation.isPending}
 				onInstall={() => installMutation.mutate()}
+			/>
+
+			<ResetBaselineDialog
+				open={resetOpen}
+				busy={resetMutation.isPending}
+				onConfirm={(keep) => resetMutation.mutate(keep)}
+				onCancel={() => setResetOpen(false)}
 			/>
 		</div>
 	);

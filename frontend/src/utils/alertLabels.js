@@ -61,6 +61,12 @@ export const ALERT_LABEL_OVERRIDES = {
 	security_config_perm_change_resolved: "File permissions changed cleared",
 	security_sensitive_file_change: "Sensitive file changed",
 	security_sensitive_file_change_resolved: "Sensitive file changed cleared",
+	security_process_surge: "Unusual number of processes",
+	security_process_surge_resolved: "Unusual number of processes cleared",
+	security_connection_surge: "Unusual number of connections",
+	security_connection_surge_resolved: "Unusual number of connections cleared",
+	security_audit_anomaly: "Unusual audit activity",
+	security_audit_anomaly_resolved: "Unusual audit activity cleared",
 	// Host health checks
 	host_patch_sla_breached: "Security updates waiting too long",
 	host_patch_sla_breached_resolved: "Security updates waiting too long cleared",

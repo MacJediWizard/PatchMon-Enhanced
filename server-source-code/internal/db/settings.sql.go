@@ -11,8 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getAICommandPolicy = `-- name: GetAICommandPolicy :one
+SELECT ai_policy_level, ai_command_allowlist FROM settings LIMIT 1
+`
+
+type GetAICommandPolicyRow struct {
+	AiPolicyLevel      string `json:"ai_policy_level"`
+	AiCommandAllowlist []byte `json:"ai_command_allowlist"`
+}
+
+// How suggested commands are judged. No settings row means normal with no allow list (ErrNoRows).
+func (q *Queries) GetAICommandPolicy(ctx context.Context) (GetAICommandPolicyRow, error) {
+	row := q.db.QueryRow(ctx, getAICommandPolicy)
+	var i GetAICommandPolicyRow
+	err := row.Scan(&i.AiPolicyLevel, &i.AiCommandAllowlist)
+	return i, err
+}
+
 const getFirstSettings = `-- name: GetFirstSettings :one
-SELECT id, server_url, server_protocol, server_host, server_port, created_at, updated_at, update_interval, auto_update, default_compliance_mode, compliance_scan_interval, package_cache_refresh_mode, package_cache_refresh_max_age, apt_disable_retries, github_repo_url, ssh_key_path, repository_type, last_update_check, latest_version, update_available, signup_enabled, default_user_role, ignore_ssl_self_signed, logo_dark, logo_light, favicon, logo_dark_data, logo_light_data, favicon_data, logo_dark_content_type, logo_light_content_type, favicon_content_type, metrics_enabled, metrics_anonymous_id, metrics_last_sent, show_github_version_on_login, ai_enabled, ai_provider, ai_model, ai_api_key, alerts_enabled, discord_oauth_enabled, discord_client_id, discord_client_secret, discord_redirect_uri, discord_button_text, oidc_enabled, oidc_issuer_url, oidc_client_id, oidc_client_secret, oidc_redirect_uri, oidc_scopes, oidc_auto_create_users, oidc_default_role, oidc_disable_local_auth, oidc_button_text, oidc_sync_roles, oidc_admin_group, oidc_superadmin_group, oidc_host_manager_group, oidc_readonly_group, oidc_user_group, oidc_enforce_https, oidc_trust_unverified_email, oidc_local_auth_fallback, max_login_attempts, lockout_duration_minutes, session_inactivity_timeout_minutes, patch_run_stall_timeout_minutes, agent_reports_retention_days, tfa_max_remember_sessions, password_min_length, password_require_uppercase, password_require_lowercase, password_require_number, password_require_special, enable_hsts, json_body_limit, agent_update_body_limit, compliance_body_limit, agent_ping_body_limit, db_transaction_long_timeout, cors_origin, enable_logging, log_level, timezone, jwt_expires_in, max_tfa_attempts, tfa_lockout_duration_minutes, tfa_remember_me_expires_in, trust_proxy, rate_limit_window_ms, rate_limit_max, auth_rate_limit_window_ms, auth_rate_limit_max, agent_rate_limit_window_ms, agent_rate_limit_max, password_rate_limit_window_ms, password_rate_limit_max, auth_browser_session_cookies, ai_base_url, ai_insights_enabled, ai_triage_enabled, ai_brief_enabled, ai_correlation_enabled, ai_review_enabled, ai_daily_token_budget, ai_accept_hints_enabled, ai_patch_priority_enabled, ai_config_explain_enabled, ai_incident_story_enabled, security_config_diffs_enabled, ai_security_ask_enabled, security_extra_config_paths FROM settings LIMIT 1
+SELECT id, server_url, server_protocol, server_host, server_port, created_at, updated_at, update_interval, auto_update, default_compliance_mode, compliance_scan_interval, package_cache_refresh_mode, package_cache_refresh_max_age, apt_disable_retries, github_repo_url, ssh_key_path, repository_type, last_update_check, latest_version, update_available, signup_enabled, default_user_role, ignore_ssl_self_signed, logo_dark, logo_light, favicon, logo_dark_data, logo_light_data, favicon_data, logo_dark_content_type, logo_light_content_type, favicon_content_type, metrics_enabled, metrics_anonymous_id, metrics_last_sent, show_github_version_on_login, ai_enabled, ai_provider, ai_model, ai_api_key, alerts_enabled, discord_oauth_enabled, discord_client_id, discord_client_secret, discord_redirect_uri, discord_button_text, oidc_enabled, oidc_issuer_url, oidc_client_id, oidc_client_secret, oidc_redirect_uri, oidc_scopes, oidc_auto_create_users, oidc_default_role, oidc_disable_local_auth, oidc_button_text, oidc_sync_roles, oidc_admin_group, oidc_superadmin_group, oidc_host_manager_group, oidc_readonly_group, oidc_user_group, oidc_enforce_https, oidc_trust_unverified_email, oidc_local_auth_fallback, max_login_attempts, lockout_duration_minutes, session_inactivity_timeout_minutes, patch_run_stall_timeout_minutes, agent_reports_retention_days, tfa_max_remember_sessions, password_min_length, password_require_uppercase, password_require_lowercase, password_require_number, password_require_special, enable_hsts, json_body_limit, agent_update_body_limit, compliance_body_limit, agent_ping_body_limit, db_transaction_long_timeout, cors_origin, enable_logging, log_level, timezone, jwt_expires_in, max_tfa_attempts, tfa_lockout_duration_minutes, tfa_remember_me_expires_in, trust_proxy, rate_limit_window_ms, rate_limit_max, auth_rate_limit_window_ms, auth_rate_limit_max, agent_rate_limit_window_ms, agent_rate_limit_max, password_rate_limit_window_ms, password_rate_limit_max, auth_browser_session_cookies, ai_base_url, ai_insights_enabled, ai_triage_enabled, ai_brief_enabled, ai_correlation_enabled, ai_review_enabled, ai_daily_token_budget, ai_accept_hints_enabled, ai_patch_priority_enabled, ai_config_explain_enabled, ai_incident_story_enabled, security_config_diffs_enabled, ai_security_ask_enabled, security_extra_config_paths, security_ewma_alpha, security_anomaly_sigmas, security_band_elevated, security_band_high, security_band_critical, security_risk_fire, security_risk_clear, security_interval_s, ai_policy_level, ai_command_allowlist FROM settings LIMIT 1
 `
 
 func (q *Queries) GetFirstSettings(ctx context.Context) (Setting, error) {
@@ -133,8 +150,35 @@ func (q *Queries) GetFirstSettings(ctx context.Context) (Setting, error) {
 		&i.SecurityConfigDiffsEnabled,
 		&i.AiSecurityAskEnabled,
 		&i.SecurityExtraConfigPaths,
+		&i.SecurityEwmaAlpha,
+		&i.SecurityAnomalySigmas,
+		&i.SecurityBandElevated,
+		&i.SecurityBandHigh,
+		&i.SecurityBandCritical,
+		&i.SecurityRiskFire,
+		&i.SecurityRiskClear,
+		&i.SecurityIntervalS,
+		&i.AiPolicyLevel,
+		&i.AiCommandAllowlist,
 	)
 	return i, err
+}
+
+const updateAICommandPolicy = `-- name: UpdateAICommandPolicy :execrows
+UPDATE settings SET ai_policy_level = $1::TEXT, ai_command_allowlist = $2::JSONB, updated_at = NOW()
+`
+
+type UpdateAICommandPolicyParams struct {
+	Level     string `json:"level"`
+	Allowlist []byte `json:"allowlist"`
+}
+
+func (q *Queries) UpdateAICommandPolicy(ctx context.Context, arg UpdateAICommandPolicyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateAICommandPolicy, arg.Level, arg.Allowlist)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateSettings = `-- name: UpdateSettings :exec

@@ -3,7 +3,9 @@ package security
 import (
 	"fmt"
 	"maps"
+	"math"
 	"net/netip"
+	"path"
 	"slices"
 	"strings"
 )
@@ -44,6 +46,9 @@ const (
 	CodeMacDenials        = "MAC_DENIALS"
 	CodePermChange        = "PERM_CHANGE"
 	CodeSuUse             = "SU_USE"
+	CodeProcessSurge      = "PROCESS_SURGE"
+	CodeConnectionSurge   = "CONNECTION_SURGE"
+	CodeAuditAnomaly      = "AUDIT_ANOMALY"
 	OriginCSentinel       = "c-sentinel"
 	OriginPatchMon        = "patchmon"
 	MaxRisk               = 100
@@ -214,7 +219,148 @@ type Input struct {
 	// Collectors maps each collector the operator enabled to its status.
 	Collectors map[string]string
 
+	// Tuning is the admin's scoring tuning; the zero value is DefaultTuning.
+	Tuning Tuning
+	// AuthStats is the learned auth_failures baseline. Once it is learned,
+	// failed logins score more the further they are above the usual.
+	AuthStats Stats
+	// SensitiveExes maps each SensitiveFiles path to the programs that
+	// touched it ("" when the agent did not say).
+	SensitiveExes map[string][]string
+	// TmpExecPaths maps each TmpExecs id to the paths it ran from. An id of
+	// "path:"+path names its own path.
+	TmpExecPaths map[string][]string
+	// Processes and Connections are this report's process count and
+	// established connection count with their baselines; nil when the check
+	// did not report.
+	Processes, Connections *Metric
+	// Audit holds the audit totals this report has, keyed by AuditMetrics
+	// name. A missing name was not reported, which is not the same as 0.
+	Audit map[string]Metric
+
 	Context Context
+}
+
+// Metric is one numeric value from this report and its learned baseline.
+type Metric struct {
+	Value float64
+	Stats Stats
+}
+
+// Audit totals checked by AUDIT_ANOMALY, in the order they are listed.
+const (
+	AuditFileAccess = "file_access_total" // watched file hits
+	AuditPrivescSu  = "privesc_su_total"  // sudo, su, pkexec and doas runs
+	AuditMacDenials = "mac_denials_total" // SELinux or AppArmor denials
+)
+
+// AuditMetrics lists the audit totals AUDIT_ANOMALY checks.
+var AuditMetrics = []string{AuditFileAccess, AuditPrivescSu, AuditMacDenials}
+
+// auditAnomalyMin is the smallest total that can count as an audit anomaly,
+// so a host that is nearly silent does not alert on a handful of events.
+const auditAnomalyMin = 5
+
+// Keys of the surge and audit anomaly conditions, as AnomalyChecks returns
+// them and host_security_state.anomaly_state stores them. An audit anomaly
+// key is AnomalyAuditPrefix plus the AuditMetrics name.
+const (
+	AnomalyProcessSurge    = "process_surge"
+	AnomalyConnectionSurge = "connection_surge"
+	AnomalyAuditPrefix     = "audit_anomaly:"
+)
+
+// adminTools are programs that change sensitive files as part of normal
+// administration, matched on the program's base name.
+var adminTools = map[string]bool{
+	"vi": true, "vim": true, "nvim": true, "nano": true, "emacs": true, "sudoedit": true, "visudo": true,
+	"vipw": true, "vigr": true, "passwd": true, "chpasswd": true, "chage": true, "usermod": true,
+	"useradd": true, "userdel": true, "groupadd": true, "groupmod": true, "gpasswd": true,
+	"dpkg": true, "apt": true, "apt-get": true, "rpm": true, "dnf": true, "yum": true, "zypper": true,
+	"pacman": true, "pkg": true, "systemd": true, "sshd": true, "cron": true, "crond": true,
+	"ansible": true, "puppet": true, "chef-client": true, "salt-minion": true, "cloud-init": true,
+	"unattended-upgrade": true, "needrestart": true, "patchmon-agent": true,
+}
+
+// IsAdminTool reports whether exe is a known admin tool. Debian installs
+// some under a variant name (vim.basic, vim.tiny), so the part before the
+// first dot also counts. An empty exe is not an admin tool.
+func IsAdminTool(exe string) bool {
+	if exe == "" {
+		return false
+	}
+	name := path.Base(exe)
+	if adminTools[name] {
+		return true
+	}
+	stem, _, ok := strings.Cut(name, ".")
+	return ok && adminTools[stem]
+}
+
+// tmpExecPoints scores one program run from a temporary folder: /dev/shm is
+// memory only and rarely used by real software, so it scores higher.
+func tmpExecPoints(id string, paths []string) int {
+	if p, ok := strings.CutPrefix(id, "path:"); ok {
+		paths = append(slices.Clone(paths), p)
+	}
+	for _, p := range paths {
+		if p == "/dev/shm" || strings.HasPrefix(p, "/dev/shm/") {
+			return 20
+		}
+	}
+	return 15
+}
+
+// AuditAnomaly reports whether an audit total is well above its learned
+// baseline: at least auditAnomalyMin and either more than three times the
+// mean or above the anomaly threshold.
+func (t Tuning) AuditAnomaly(m Metric) bool {
+	if PhaseFor(m.Stats.N) != PhaseLearned || m.Value < auditAnomalyMin {
+		return false
+	}
+	return m.Value > 3*m.Stats.Mu() || t.Excess(m.Stats, m.Value) > 0
+}
+
+// auditAnomalies returns the AuditMetrics names that are anomalous in this
+// report. privesc_su_total is left out when PRIVESC_ANOMALY already scored
+// the same runs.
+func auditAnomalies(in Input, privescFired bool) []string {
+	var out []string
+	for _, name := range AuditMetrics {
+		m, ok := in.Audit[name]
+		if !ok || (name == AuditPrivescSu && privescFired) {
+			continue
+		}
+		if in.Tuning.AuditAnomaly(m) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// AnomalyChecks returns, for each surge and audit anomaly condition this
+// report could check, whether it holds. Conditions whose data the report
+// does not have are left out, so their alert state does not move.
+func AnomalyChecks(in Input, factors []Factor) map[string]bool {
+	has := func(code string) bool {
+		return slices.ContainsFunc(factors, func(f Factor) bool { return f.Code == code })
+	}
+	out := map[string]bool{}
+	if in.Processes != nil {
+		out[AnomalyProcessSurge] = has(CodeProcessSurge)
+	}
+	if in.Connections != nil {
+		out[AnomalyConnectionSurge] = has(CodeConnectionSurge)
+	}
+	for _, name := range AuditMetrics {
+		if _, ok := in.Audit[name]; ok {
+			out[AnomalyAuditPrefix+name] = false
+		}
+	}
+	for _, name := range auditAnomalies(in, has(CodePrivescAnomaly)) {
+		out[AnomalyAuditPrefix+name] = true
+	}
+	return out
 }
 
 // Context is server-side knowledge the agent cannot see.
@@ -245,14 +391,27 @@ func IsPasswordFile(path string) bool {
 // Score computes the deterministic, explainable risk score for one report.
 // Factors come back in a fixed order; risk is capped at MaxRisk.
 func Score(in Input) (risk int, factors []Factor) {
+	in.Tuning = in.Tuning.resolved()
+	t := in.Tuning
 	learned := PhaseFor(in.SampleCount) == PhaseLearned
 	add := func(code, origin string, points int, label string, evidence ...string) {
 		factors = append(factors, Factor{Code: code, Origin: origin, Points: points, Label: label, Evidence: evidence})
 	}
 
 	if in.AuthFailures > 0 {
-		add(CodeAuthFailures, OriginCSentinel, min(3*in.AuthFailures, 30),
-			plural(in.AuthFailures, "authentication failure"))
+		// Once the host's usual is known, failures count more the further
+		// they are above it (up to five times), within the same cap.
+		points, mult := 3*in.AuthFailures, 1.0
+		var evidence []string
+		if PhaseFor(in.AuthStats.N) == PhaseLearned {
+			mult = min(max(float64(in.AuthFailures)/max(in.AuthStats.Mu(), 1), 1), 5)
+			points = int(math.Round(float64(points) * mult))
+		}
+		if mult > 1 {
+			evidence = append(evidence, fmt.Sprintf("%.1f times the usual (normal is about %.0f)", mult, in.AuthStats.Mu()))
+		}
+		add(CodeAuthFailures, OriginCSentinel, min(points, 30),
+			plural(in.AuthFailures, "authentication failure"), evidence...)
 	}
 
 	hits := in.Context.BruteForceHits
@@ -272,14 +431,30 @@ func Score(in Input) (risk int, factors []Factor) {
 		add(CodeBruteForce, OriginCSentinel, 10, "Brute force attack pattern detected", sorted(bruteIPs)...)
 	}
 
+	tmp := dedup(in.TmpExecs)
 	if files := dedup(in.SensitiveFiles); len(files) > 0 {
-		add(CodeSensitiveFile, OriginCSentinel, 2*len(files),
-			fmt.Sprintf("%d sensitive file(s) accessed", len(files)), files...)
+		// A file touched by something other than an admin tool, or while a
+		// temp-folder program or suspicious process is about, is worth more.
+		context := len(tmp) > 0 || len(in.SuspiciousProcs) > 0
+		odd := 0
+		for _, p := range files {
+			if context || slices.ContainsFunc(in.SensitiveExes[p], func(exe string) bool { return exe != "" && !IsAdminTool(exe) }) {
+				odd++
+			}
+		}
+		label := fmt.Sprintf("%d sensitive file(s) accessed", len(files))
+		if odd > 0 {
+			label += fmt.Sprintf(", %d in a suspicious context", odd)
+		}
+		add(CodeSensitiveFile, OriginCSentinel, 2*len(files)+min(5*odd, 15), label, files...)
 	}
 
-	tmp := dedup(in.TmpExecs)
 	if len(tmp) > 0 {
-		add(CodeTmpExec, OriginCSentinel, min(15*len(tmp), 30),
+		points := 0
+		for _, id := range tmp {
+			points += tmpExecPoints(id, in.TmpExecPaths[id])
+		}
+		add(CodeTmpExec, OriginCSentinel, min(points, 30),
 			plural(len(tmp), "program")+" run from a temporary directory", tmp...)
 	}
 
@@ -383,7 +558,7 @@ func Score(in Input) (risk int, factors []Factor) {
 		add(CodeMacDenials, OriginCSentinel, min(len(denials), 10),
 			plural(len(denials), "new security module denial"), denials...)
 	}
-	if n := in.SuStats.SuExcess(in.SuUses); n > 0 {
+	if n := t.SuExcess(in.SuStats, in.SuUses); n > 0 {
 		label := "su used " + plural(in.SuUses, "time")
 		if mu := in.SuStats.Mu(); mu >= 0.5 {
 			label += fmt.Sprintf(" (normal is about %.0f)", mu)
@@ -431,11 +606,21 @@ func Score(in Input) (risk int, factors []Factor) {
 			plural(len(checks), "check")+" hit a size limit", checks...)
 	}
 
+	privescFired := false
 	if learned {
-		if n := in.PrivescStats.Excess(in.PrivescEvents); n > 0 {
+		if n := t.Excess(in.PrivescStats, in.PrivescEvents); n > 0 {
+			privescFired = true
 			add(CodePrivescAnomaly, OriginCSentinel, min(5*n, 15),
 				fmt.Sprintf("%.0f privilege escalations (normal is about %.0f)", in.PrivescEvents, in.PrivescStats.Mu()))
 		}
+	}
+	if names := auditAnomalies(in, privescFired); len(names) > 0 {
+		evidence := make([]string, len(names))
+		for i, name := range names {
+			m := in.Audit[name]
+			evidence[i] = fmt.Sprintf("%s %.0f (normal is about %.0f)", name, m.Value, m.Stats.Mu())
+		}
+		add(CodeAuditAnomaly, OriginCSentinel, min(5*len(names), 15), "Audit activity well above normal", evidence...)
 	}
 
 	if procs := dedup(in.HighFDProcs); len(procs) > 0 {
@@ -446,6 +631,18 @@ func Score(in Input) (risk int, factors []Factor) {
 	if in.Zombies > 0 {
 		add(CodeZombies, OriginCSentinel, min(in.Zombies, 5), plural(in.Zombies, "zombie process"))
 	}
+
+	surge := func(code string, m *Metric, noun string) {
+		if m == nil {
+			return
+		}
+		if n := t.Excess(m.Stats, m.Value); n > 0 {
+			add(code, OriginCSentinel, min(2*n, 10),
+				fmt.Sprintf("%s (normal is about %.0f)", plural(int(math.Round(m.Value)), noun), m.Stats.Mu()))
+		}
+	}
+	surge(CodeProcessSurge, in.Processes, "process")
+	surge(CodeConnectionSurge, in.Connections, "connection")
 
 	if in.Stuck > 0 {
 		add(CodeStuckProcesses, OriginCSentinel, min(3*in.Stuck, 9),
@@ -473,7 +670,7 @@ func Score(in Input) (risk int, factors []Factor) {
 			procPoints += 5
 		}
 	}
-	if learned && !procKeys[ShellSurgeKey] && ShellSurge(in.Shells, in.ShellStats) {
+	if learned && !procKeys[ShellSurgeKey] && t.ShellSurge(in.Shells, in.ShellStats) {
 		procKeys[ShellSurgeKey] = true
 		procPoints += 5
 	}
@@ -516,11 +713,8 @@ func Score(in Input) (risk int, factors []Factor) {
 }
 
 // ShellSurge reports whether shells running is an anomaly against the host's
-// learned shell count: above the same AnomalySigmas threshold PRIVESC_ANOMALY
-// uses, and at least shellSurgeMin. It is false until the baseline is learned.
-func ShellSurge(shells int, st Stats) bool {
-	return shells >= shellSurgeMin && st.Excess(float64(shells)) > 0
-}
+// learned shell count with the default tuning (see Tuning.ShellSurge).
+func ShellSurge(shells int, st Stats) bool { return DefaultTuning().ShellSurge(shells, st) }
 
 // HasShellSurge reports whether the factors include a shell surge.
 func HasShellSurge(factors []Factor) bool {

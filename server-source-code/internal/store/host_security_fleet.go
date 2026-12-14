@@ -101,15 +101,16 @@ type FleetSecurityTrendRow struct {
 
 // FleetPosture is the posture shown for a host. A host that has not reported
 // is WAITING, an unsupported host stays UNSUPPORTED, and a host that stopped
-// reporting is STALE whatever its last score said.
-func FleetPosture(posture *string, lastReport time.Time, now time.Time) string {
+// reporting is STALE whatever its last score said. intervalS is the host's
+// effective check interval (effective_interval_s); 0 means the default.
+func FleetPosture(posture *string, lastReport time.Time, intervalS int32, now time.Time) string {
 	if posture == nil {
 		return PostureWaiting
 	}
 	if *posture == security.PostureUnsupported {
 		return security.PostureUnsupported
 	}
-	if security.IsStale(lastReport, time.Duration(DefaultSecurityIntervalS)*time.Second, now) {
+	if security.IsStale(lastReport, SecurityInterval(intervalS), now) {
 		return security.PostureStale
 	}
 	return *posture
@@ -169,7 +170,7 @@ func (s *SecurityStore) FleetSummary(ctx context.Context, days int, now time.Tim
 		return nil, err
 	}
 	for _, h := range hosts {
-		posture := FleetPosture(h.Posture, h.LastReportAt.Time, now)
+		posture := FleetPosture(h.Posture, h.LastReportAt.Time, h.EffectiveIntervalS, now)
 		enabled := 0
 		for _, on := range parseCollectors(h.SecurityCollectors) {
 			if on {

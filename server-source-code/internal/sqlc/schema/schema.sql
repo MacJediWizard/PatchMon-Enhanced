@@ -144,7 +144,20 @@ CREATE TABLE IF NOT EXISTS settings (
     ai_incident_story_enabled BOOLEAN NOT NULL DEFAULT false,
     security_config_diffs_enabled BOOLEAN NOT NULL DEFAULT true,
     ai_security_ask_enabled BOOLEAN NOT NULL DEFAULT false,
-    security_extra_config_paths JSONB NOT NULL DEFAULT '[]'
+    security_extra_config_paths JSONB NOT NULL DEFAULT '[]',
+    security_ewma_alpha DOUBLE PRECISION NOT NULL DEFAULT 0.02 CHECK (security_ewma_alpha BETWEEN 0.005 AND 0.5),
+    security_anomaly_sigmas DOUBLE PRECISION NOT NULL DEFAULT 3 CHECK (security_anomaly_sigmas BETWEEN 2 AND 6),
+    security_band_elevated INTEGER NOT NULL DEFAULT 16,
+    security_band_high INTEGER NOT NULL DEFAULT 40,
+    security_band_critical INTEGER NOT NULL DEFAULT 70,
+    security_risk_fire INTEGER NOT NULL DEFAULT 16,
+    security_risk_clear INTEGER NOT NULL DEFAULT 12,
+    security_interval_s INTEGER NOT NULL DEFAULT 300 CHECK (security_interval_s BETWEEN 60 AND 3600),
+    ai_policy_level TEXT NOT NULL DEFAULT 'normal' CHECK (ai_policy_level IN ('strict', 'normal', 'permissive')),
+    ai_command_allowlist JSONB NOT NULL DEFAULT '[]',
+    CONSTRAINT settings_security_bands_check CHECK (1 <= security_band_elevated AND security_band_elevated < security_band_high
+        AND security_band_high < security_band_critical AND security_band_critical <= 100),
+    CONSTRAINT settings_security_risk_alert_check CHECK (1 <= security_risk_clear AND security_risk_clear < security_risk_fire AND security_risk_fire <= 100)
 );
 
 -- host_groups
@@ -288,7 +301,8 @@ CREATE TABLE IF NOT EXISTS hosts (
     enrolment_machine_id TEXT,
     security_enabled BOOLEAN NOT NULL DEFAULT false,
     security_collectors JSONB NOT NULL DEFAULT '{}',
-    security_extra_paths JSONB NOT NULL DEFAULT '[]'
+    security_extra_paths JSONB NOT NULL DEFAULT '[]',
+    security_interval_s INTEGER CHECK (security_interval_s IS NULL OR security_interval_s BETWEEN 60 AND 3600)
 );
 
 CREATE INDEX IF NOT EXISTS idx_hosts_machine_id
@@ -847,7 +861,8 @@ CREATE TABLE IF NOT EXISTS host_security_state (
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     latest_detail JSONB,
     listener_failures INTEGER NOT NULL DEFAULT 0,
-    listener_misses JSONB NOT NULL DEFAULT '{}'
+    listener_misses JSONB NOT NULL DEFAULT '{}',
+    anomaly_state JSONB NOT NULL DEFAULT '{}'
 );
 
 -- Welford (n <= 50) then EWMA running statistics per numeric metric.
