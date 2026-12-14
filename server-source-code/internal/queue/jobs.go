@@ -24,6 +24,7 @@ const (
 	TypeReportNow                = "report_now"
 	TypeRefreshIntegrationStatus = "refresh_integration_status"
 	TypeDockerInventoryRefresh   = "docker_inventory_refresh"
+	TypeSecurityCheckNow         = "security_check_now"
 	TypeUpdateAgent              = "update_agent"
 	TypeSessionCleanup           = "session-cleanup"
 	TypeOrphanedRepoCleanup      = "orphaned-repo-cleanup"
@@ -262,6 +263,23 @@ func NewRefreshIntegrationStatusTask(apiID, host string) (*asynq.Task, error) {
 		asynq.TaskID("refresh-integration-status-"+apiID),
 	), nil
 }
+
+// NewSecurityCheckNowTask creates a security_check_now task: the agent runs
+// its security checks at once. One request per host is queued at a time.
+func NewSecurityCheckNowTask(apiID, host string) (*asynq.Task, error) {
+	payload, err := json.Marshal(ReportNowPayload{ApiID: apiID, Host: host})
+	if err != nil {
+		return nil, err
+	}
+	return asynq.NewTask(TypeSecurityCheckNow, payload,
+		asynq.Queue(QueueAgentCommands),
+		asynq.MaxRetry(2),
+		asynq.TaskID(SecurityCheckNowTaskID(apiID)),
+	), nil
+}
+
+// SecurityCheckNowTaskID is the fixed task ID of a host's check-now request.
+func SecurityCheckNowTaskID(apiID string) string { return "security-check-now-" + apiID }
 
 // NewDockerInventoryRefreshTask creates a docker_inventory_refresh task.
 func NewDockerInventoryRefreshTask(apiID, host string) (*asynq.Task, error) {
@@ -576,6 +594,26 @@ func (h *RefreshIntegrationStatusHandler) ProcessTask(ctx context.Context, t *as
 	}
 	retryCount, _ := asynq.GetRetryCount(ctx)
 	return sendAgentCommand(ctx, h.ReportNowHandler, p, TypeRefreshIntegrationStatus, "", retryCount)
+}
+
+// SecurityCheckNowHandler handles security_check_now jobs.
+type SecurityCheckNowHandler struct {
+	*ReportNowHandler
+}
+
+// NewSecurityCheckNowHandler creates a security_check_now handler.
+func NewSecurityCheckNowHandler(registry *agentregistry.Registry, db *database.DB, poolCache *hostctx.PoolCache, log *slog.Logger) *SecurityCheckNowHandler {
+	return &SecurityCheckNowHandler{ReportNowHandler: NewReportNowHandler(registry, db, poolCache, log)}
+}
+
+// ProcessTask implements asynq.Handler.
+func (h *SecurityCheckNowHandler) ProcessTask(ctx context.Context, t *asynq.Task) error {
+	var p ReportNowPayload
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
+		return err
+	}
+	retryCount, _ := asynq.GetRetryCount(ctx)
+	return sendAgentCommand(ctx, h.ReportNowHandler, p, TypeSecurityCheckNow, "", retryCount)
 }
 
 // DockerInventoryRefreshHandler handles docker_inventory_refresh jobs.

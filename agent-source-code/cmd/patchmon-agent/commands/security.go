@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"patchmon-agent/internal/client"
@@ -43,5 +44,22 @@ func (s securityServer) Send(ctx context.Context, r *models.SecurityReport) (*mo
 func startSecurityWatchdog(ctx context.Context, c *client.Client) {
 	host := security.NewHost(filepath.Dir(cfgManager.GetConfigFile()))
 	r := security.NewRunner(host, securityServer{c: c}, serverAcceptsSecurity.Load, logger)
+	securityRunner.Store(r)
 	go r.Run(ctx, securityFirstDelay)
+}
+
+// securityRunner is the running watchdog, for the server's check-now command.
+var securityRunner atomic.Pointer[security.Runner]
+
+// requestSecurityCheckNow runs the security checks at once, as the server
+// asked. The runner drops requests made within 30 seconds of the last check.
+func requestSecurityCheckNow() {
+	r := securityRunner.Load()
+	if r == nil {
+		logger.Info("security_check_now ignored: the watchdog is not running")
+		return
+	}
+	if !r.RequestNow() {
+		logger.Info("security_check_now ignored: the last check was under 30 seconds ago")
+	}
 }

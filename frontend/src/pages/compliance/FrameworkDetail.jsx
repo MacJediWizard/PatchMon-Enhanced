@@ -21,6 +21,7 @@ import {
 	StatusBar,
 	StatusLegend,
 } from "../../components/compliance/FrameworksTab";
+import { WatchdogBadge } from "../../components/compliance/WatchdogEvidence";
 import { complianceAPI } from "../../utils/complianceApi";
 
 const OTHER_FAMILY = "__other__";
@@ -108,10 +109,13 @@ function ControlTable({ controls, frameworkId, hostId }) {
 								</Link>
 							</td>
 							<td className="px-4 py-2">
-								<ControlStatusBadge
-									status={c.status}
-									partial={c.host_coverage === "partial"}
-								/>
+								<div className="flex flex-col items-start gap-1">
+									<ControlStatusBadge
+										status={c.status}
+										partial={c.host_coverage === "partial"}
+									/>
+									<WatchdogBadge watchdog={c.watchdog} />
+								</div>
 							</td>
 							<td className="px-4 py-2 whitespace-nowrap text-xs text-secondary-600 dark:text-secondary-200">
 								<span className="text-red-600 dark:text-red-400 font-medium">

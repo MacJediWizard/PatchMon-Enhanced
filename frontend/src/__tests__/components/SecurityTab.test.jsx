@@ -44,6 +44,10 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		askSecurityEventExplain: vi.fn(),
 		getPatchPriority: vi.fn(),
 		explainPatchPriority: vi.fn(),
+		securityCheckNow: vi.fn(),
+		getSecurityHistory: vi.fn().mockResolvedValue({
+			data: { retention: { days: 7, max: 500 }, reports: [] },
+		}),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -507,10 +511,36 @@ describe("SecurityTab", () => {
 			"Pin",
 			"Remove",
 			"Install auditd and rules",
+			"Check now",
 		]) {
 			expect(screen.queryByText(label)).not.toBeInTheDocument();
 		}
 		expect(screen.getByText("Copy rules")).toBeInTheDocument();
+	});
+
+	it("Check now asks the agent and says when it is offline", async () => {
+		adminHostsAPI.securityCheckNow
+			.mockResolvedValueOnce({ data: { status: "queued" } })
+			.mockResolvedValueOnce({ data: { status: "offline" } });
+		renderTab(true);
+		const button = await screen.findByRole("button", { name: /Check now/ });
+		fireEvent.click(button);
+		expect(await screen.findByText(/Check requested/)).toBeInTheDocument();
+		expect(adminHostsAPI.securityCheckNow).toHaveBeenCalledWith("host-1");
+		await waitFor(() => expect(button).not.toBeDisabled());
+		fireEvent.click(button);
+		expect(await screen.findByText(/The agent is offline/)).toBeInTheDocument();
+	});
+
+	it("offers no Check now while the watchdog is off", async () => {
+		const off = overview();
+		off.overview.settings.enabled = false;
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: off });
+		renderTab(true);
+		expect(await screen.findByText("Security")).toBeInTheDocument();
+		expect(
+			screen.queryByRole("button", { name: /Check now/ }),
+		).not.toBeInTheDocument();
 	});
 
 	it("shows an error with a retry when the overview fails", async () => {

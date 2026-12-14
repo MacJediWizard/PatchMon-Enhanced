@@ -393,7 +393,19 @@ func askPeers(ctx context.Context, q *db.Queries, p askcat.Params, hosts hostSel
 	}
 	rows := []map[string]any{}
 	for _, c := range got {
-		if address != "" {
+		remote := c.Raddr
+		if IsRedactedPeer(c.Raddr) {
+			// Stored redacted: only the network is known. It matches an
+			// address filter it overlaps, and never shows its hash.
+			network, ok := ParseRedactedPeer(c.Raddr)
+			if address != "" && (!ok || !prefix.Overlaps(network)) {
+				continue
+			}
+			remote = "redacted"
+			if ok {
+				remote = network.String() + " (redacted)"
+			}
+		} else if address != "" {
 			a, err := netip.ParseAddr(c.Raddr)
 			if err != nil || !prefix.Contains(a.Unmap()) {
 				continue // unparsable rows are skipped, never fail the query
@@ -404,7 +416,7 @@ func askPeers(ctx context.Context, q *db.Queries, p askcat.Params, hosts hostSel
 			prog = path.Base(c.Exe)
 		}
 		r := hostRow(c.HostID, c.HostName)
-		r["program"], r["remote_address"], r["remote_port"], r["last_seen"] = prog, c.Raddr, c.Rport, pgTimePtr(c.LastSeen)
+		r["program"], r["remote_address"], r["remote_port"], r["last_seen"] = prog, remote, c.Rport, pgTimePtr(c.LastSeen)
 		rows = append(rows, r)
 	}
 	rows, more := cut(rows, limit)

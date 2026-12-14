@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +21,12 @@ const frameworkDisclaimer = "Automated checks cover only part of each control. P
 // frameworkInputsSource is the store call the framework pages need.
 type frameworkInputsSource interface {
 	LoadFrameworkInputs(ctx context.Context, profileType string, hostID *string) (*store.FrameworkInputs, error)
+	LoadWatchdogEvidence(ctx context.Context, hostID *string, since time.Time) (*store.WatchdogEvidence, error)
 }
+
+// watchdogWindow is how far back resolved watchdog events count as evidence.
+// Open events always count.
+const watchdogWindow = 30 * 24 * time.Hour
 
 // frameworkIndex is the SSG reference index as the handler uses it.
 type frameworkIndex interface {
@@ -93,6 +99,48 @@ type frameworkControlJSON struct {
 	HostsAssessed    int                         `json:"hosts_assessed"`
 	HostsInScope     int                         `json:"hosts_in_scope"`
 	HostCoverage     string                      `json:"host_coverage,omitempty"`
+	// Watchdog summarises the security watchdog evidence for the control; nil
+	// when no watchdog finding maps to it.
+	Watchdog *frameworkControlWatchdogJSON `json:"watchdog,omitempty"`
+}
+
+type frameworkControlWatchdogJSON struct {
+	Signals int `json:"signals"` // mapped watchdog signals
+	Open    int `json:"open"`    // open events among them
+	Total   int `json:"total"`   // events open or seen in the window, plus hosts carrying a factor
+}
+
+// frameworkWatchdogJSON describes the watchdog evidence window. It is nil for
+// a framework the watchdog maps nothing to.
+type frameworkWatchdogJSON struct {
+	WindowDays   int       `json:"window_days"`
+	Since        time.Time `json:"since"`
+	WatchedHosts int       `json:"watched_hosts"`
+}
+
+type watchdogHostJSON struct {
+	HostID       string     `json:"host_id"`
+	FriendlyName string     `json:"friendly_name"`
+	Hostname     *string    `json:"hostname"`
+	Open         int        `json:"open"`
+	Total        int        `json:"total"`
+	LastSeen     *time.Time `json:"last_seen"`
+}
+
+type watchdogSignalJSON struct {
+	Kind     string             `json:"kind"`
+	Code     string             `json:"code"`
+	Label    string             `json:"label"`
+	Refs     []string           `json:"refs"` // the ids it maps to in the framework's basis
+	Open     int                `json:"open"`
+	Total    int                `json:"total"`
+	LastSeen *time.Time         `json:"last_seen"`
+	Hosts    []watchdogHostJSON `json:"hosts"`
+}
+
+type frameworkControlWatchdogDetailJSON struct {
+	frameworkWatchdogJSON
+	Signals []watchdogSignalJSON `json:"signals"`
 }
 
 type frameworkRuleJSON struct {
@@ -132,6 +180,7 @@ type frameworkDetailResponse struct {
 	Framework  frameworkSummaryJSON   `json:"framework"`
 	Families   []frameworkFamilyJSON  `json:"families"`
 	Controls   []frameworkControlJSON `json:"controls"`
+	Watchdog   *frameworkWatchdogJSON `json:"watchdog"`
 }
 
 type frameworkControlResponse struct {
@@ -143,6 +192,9 @@ type frameworkControlResponse struct {
 	Control       frameworkControlJSON `json:"control"`
 	Rules         []frameworkRuleJSON  `json:"rules"`
 	Hosts         []frameworkHostJSON  `json:"hosts"`
+	// Watchdog is the security watchdog evidence for the control; nil when no
+	// watchdog finding maps to it.
+	Watchdog *frameworkControlWatchdogDetailJSON `json:"watchdog"`
 }
 
 // frameworkData is one profile type's latest results, classified, with the
@@ -218,6 +270,13 @@ func (h *ComplianceFrameworksHandler) Get(w http.ResponseWriter, r *http.Request
 	for _, f := range roll.Families {
 		out.Families = append(out.Families, frameworkFamilyJSON{ID: f.ID, Name: f.Name, Summary: f.Summary})
 	}
+	ev, ok := h.loadWatchdog(w, r, fw, hostID)
+	if !ok {
+		return
+	}
+	if ev != nil {
+		out.Watchdog = watchdogWindowJSON(ev)
+	}
 	for _, c := range roll.Controls {
 		if status != "" && c.Status != status {
 			continue
@@ -225,7 +284,11 @@ func (h *ComplianceFrameworksHandler) Get(w http.ResponseWriter, r *http.Request
 		if family != "" && !strings.EqualFold(c.Control.Family, family) {
 			continue
 		}
-		out.Controls = append(out.Controls, controlJSON(c))
+		cj := controlJSON(c)
+		if ev != nil {
+			cj.Watchdog = controlWatchdogSummary(fw, c.Control, ev)
+		}
+		out.Controls = append(out.Controls, cj)
 	}
 	JSON(w, http.StatusOK, out)
 }
@@ -312,6 +375,15 @@ func (h *ComplianceFrameworksHandler) GetControl(w http.ResponseWriter, r *http.
 		out.Rules = append(out.Rules, rj)
 	}
 
+	ev, ok := h.loadWatchdog(w, r, fw, hostID)
+	if !ok {
+		return
+	}
+	if ev != nil {
+		out.Control.Watchdog = controlWatchdogSummary(fw, c, ev)
+		out.Watchdog = controlWatchdogDetail(fw, c, ev)
+	}
+
 	hosts := make(map[string]store.FrameworkHostRow, len(data.inputs.Hosts))
 	for _, hr := range data.inputs.Hosts {
 		hosts[hr.HostID] = hr
@@ -380,6 +452,70 @@ func (h *ComplianceFrameworksHandler) loadData(w http.ResponseWriter, r *http.Re
 	}
 	cache[profileType] = d
 	return d, true
+}
+
+// loadWatchdog fetches the watchdog evidence for a framework the watchdog maps
+// to. It returns nil for one it maps nothing to (cis_docker). It writes the
+// error response and returns false on failure.
+func (h *ComplianceFrameworksHandler) loadWatchdog(w http.ResponseWriter, r *http.Request, fw compliancemap.Framework, hostID *string) (*store.WatchdogEvidence, bool) {
+	if fw.Basis == "" {
+		return nil, true
+	}
+	ev, err := h.inputs.LoadWatchdogEvidence(r.Context(), hostID, time.Now().Add(-watchdogWindow))
+	if err != nil {
+		slog.Error("compliance frameworks: load watchdog evidence failed", "error", err, "framework", fw.ID)
+		Error(w, http.StatusInternalServerError, "Failed to fetch compliance frameworks")
+		return nil, false
+	}
+	return ev, true
+}
+
+func watchdogWindowJSON(ev *store.WatchdogEvidence) *frameworkWatchdogJSON {
+	return &frameworkWatchdogJSON{
+		WindowDays: int(watchdogWindow / (24 * time.Hour)), Since: ev.Since.UTC(), WatchedHosts: ev.WatchedHosts,
+	}
+}
+
+func controlWatchdogSummary(fw compliancemap.Framework, c compliancemap.Control, ev *store.WatchdogEvidence) *frameworkControlWatchdogJSON {
+	sigs := compliancemap.WatchdogSignalsFor(fw, c)
+	if len(sigs) == 0 {
+		return nil
+	}
+	out := &frameworkControlWatchdogJSON{Signals: len(sigs)}
+	for _, s := range sigs {
+		e := ev.Signals[store.WatchdogKey(s.Kind, s.Code)]
+		out.Open += e.Open
+		out.Total += e.Total
+	}
+	return out
+}
+
+func controlWatchdogDetail(fw compliancemap.Framework, c compliancemap.Control, ev *store.WatchdogEvidence) *frameworkControlWatchdogDetailJSON {
+	sigs := compliancemap.WatchdogSignalsFor(fw, c)
+	if len(sigs) == 0 {
+		return nil
+	}
+	out := &frameworkControlWatchdogDetailJSON{frameworkWatchdogJSON: *watchdogWindowJSON(ev), Signals: make([]watchdogSignalJSON, 0, len(sigs))}
+	for _, s := range sigs {
+		e := ev.Signals[store.WatchdogKey(s.Kind, s.Code)]
+		sj := watchdogSignalJSON{
+			Kind: s.Kind, Code: s.Code, Label: s.Label, Open: e.Open, Total: e.Total, LastSeen: e.LastSeen,
+			Hosts: make([]watchdogHostJSON, 0, len(e.Hosts)),
+		}
+		for _, ref := range s.Refs[fw.Basis] {
+			if slices.Contains(c.RefIDs, ref) {
+				sj.Refs = append(sj.Refs, ref)
+			}
+		}
+		for _, hh := range e.Hosts {
+			sj.Hosts = append(sj.Hosts, watchdogHostJSON{
+				HostID: hh.HostID, FriendlyName: hh.FriendlyName, Hostname: hh.Hostname,
+				Open: hh.Open, Total: hh.Total, LastSeen: hh.LastSeen,
+			})
+		}
+		out.Signals = append(out.Signals, sj)
+	}
+	return out
 }
 
 // withDockerControls gives cis_docker its controls: the checks Docker Bench

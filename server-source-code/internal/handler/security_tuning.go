@@ -26,7 +26,8 @@ func (h *SecurityHandler) GetTuning(w http.ResponseWriter, r *http.Request) {
 }
 
 // UpdateTuning handles PUT /api/v1/settings/security/tuning. Fields left out
-// keep their current value. Changes apply to later reports only.
+// keep their current value. Scoring changes apply to later reports only;
+// switching peer_ip_storage to redacted also rewrites the stored peers.
 func (h *SecurityHandler) UpdateTuning(w http.ResponseWriter, r *http.Request) {
 	old, err := h.security.Tuning(r.Context())
 	if err != nil {
@@ -40,8 +41,13 @@ func (h *SecurityHandler) UpdateTuning(w http.ResponseWriter, r *http.Request) {
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) && typeErr.Field != "" {
 			want := " must be a number"
-			if typeErr.Type != nil && typeErr.Type.String() == "int" {
-				want = " must be a whole number"
+			if typeErr.Type != nil {
+				switch typeErr.Type.String() {
+				case "int":
+					want = " must be a whole number"
+				case "string":
+					want = " must be text"
+				}
 			}
 			Error(w, http.StatusBadRequest, typeErr.Field+want)
 			return

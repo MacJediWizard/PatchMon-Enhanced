@@ -30,6 +30,9 @@ type SecurityHandler struct {
 
 	// rdb limits Ask runs per caller; see WithRedis.
 	rdb *hostctx.RedisResolver
+
+	// checkNow queues agent check-now commands; see WithCheckNow.
+	checkNow *checkNowQueue
 }
 
 // NewSecurityHandler creates a SecurityHandler. reports is optional; when set,

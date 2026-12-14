@@ -16,9 +16,25 @@ export const DEFAULT_TUNING = {
 	risk_fire: 16,
 	risk_clear: 12,
 	interval_s: 300,
+	history_days: 7,
+	history_max: 500,
+	peer_ip_storage: "full",
 };
 
+export const MAX_HISTORY_DAYS = 30;
+export const MIN_HISTORY_MAX = 10;
+export const MAX_HISTORY_MAX = 2000;
+
+// How outbound peer addresses are kept. Redacted keeps the network and a
+// keyed hash, so repeat contact is still spotted without storing the
+// address. Attackers and monitored hosts are always kept in full.
+export const PEER_IP_STORAGE_OPTIONS = [
+	{ value: "full", label: "Full addresses" },
+	{ value: "redacted", label: "Redacted (network and hash)" },
+];
+
 // The fields in the order the card shows them. whole: only whole numbers.
+// options: a choice instead of a number.
 export const TUNING_FIELDS = [
 	{
 		key: "interval_s",
@@ -76,13 +92,36 @@ export const TUNING_FIELDS = [
 		whole: true,
 		step: 1,
 	},
+	{
+		key: "history_days",
+		label: "Keep report history (days)",
+		help: `How long each host's report snapshots are kept for History and compare, 1 to ${MAX_HISTORY_DAYS}.`,
+		whole: true,
+		step: 1,
+	},
+	{
+		key: "history_max",
+		label: "Most snapshots per host",
+		help: `The newest ${MIN_HISTORY_MAX} to ${MAX_HISTORY_MAX} snapshots are kept per host, inside the days above. Older reports stay in the list without detail.`,
+		whole: true,
+		step: 10,
+	},
+	{
+		key: "peer_ip_storage",
+		label: "Outbound peer addresses",
+		help: "Redacted keeps the network (/24, or /48 for IPv6) and a keyed hash, so repeat contact is still spotted. Switching rewrites stored peers now; snapshots and events already saved keep full addresses until they age out. Attackers and monitored hosts stay in full.",
+		options: PEER_IP_STORAGE_OPTIONS,
+	},
 ];
 
 // toTuningForm turns the server's values into text for the inputs.
 export function toTuningForm(t) {
 	const src = { ...DEFAULT_TUNING, ...(t ?? {}) };
 	return Object.fromEntries(
-		TUNING_FIELDS.map((f) => [f.key, String(src[f.key])]),
+		TUNING_FIELDS.map((f) => [
+			f.key,
+			f.options ? src[f.key] : String(src[f.key]),
+		]),
 	);
 }
 
@@ -115,6 +154,12 @@ export function checkTuning(form) {
 	const values = {};
 	const errors = {};
 	for (const f of TUNING_FIELDS) {
+		if (f.options) {
+			const v = form?.[f.key];
+			if (f.options.some((o) => o.value === v)) values[f.key] = v;
+			else errors[f.key] = "Choose one";
+			continue;
+		}
 		const r = readNumber(form?.[f.key], f.whole);
 		if (r.error) errors[f.key] = r.error;
 		else values[f.key] = r.value;
@@ -130,6 +175,8 @@ export function checkTuning(form) {
 	between("band_elevated", 1, 100);
 	between("band_critical", 1, 100);
 	between("risk_fire", 1, 100);
+	between("history_days", 1, MAX_HISTORY_DAYS);
+	between("history_max", MIN_HISTORY_MAX, MAX_HISTORY_MAX);
 	if (ok("interval_s")) {
 		const r = checkInterval(form.interval_s);
 		if (r.error) errors.interval_s = r.error;
@@ -155,7 +202,11 @@ export function checkTuning(form) {
 
 // sameTuning says whether two tunings hold the same values.
 export function sameTuning(a, b) {
-	return TUNING_FIELDS.every((f) => Number(a?.[f.key]) === Number(b?.[f.key]));
+	return TUNING_FIELDS.every((f) =>
+		f.options
+			? a?.[f.key] === b?.[f.key]
+			: Number(a?.[f.key]) === Number(b?.[f.key]),
+	);
 }
 
 // intervalText shows seconds the way people say them: "5 minutes",

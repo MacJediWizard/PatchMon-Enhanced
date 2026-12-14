@@ -19,6 +19,7 @@ const JOB_LABELS = {
 	report_now: "Report Now",
 	"report-now": "Report Now",
 	refresh_integration_status: "Refresh Integration Status",
+	security_check_now: "Security Check Now",
 	"refresh-integration-status": "Refresh Integration Status",
 	docker_inventory_refresh: "Docker Inventory Refresh",
 	"docker-inventory-refresh": "Docker Inventory Refresh",

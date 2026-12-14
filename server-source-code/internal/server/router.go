@@ -227,6 +227,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 		securityHandler.WithAuditRules(auditRulesService, auditLogsStore)
 	}
 	integrationsHandler.WithSecurity(securityStore)
+	if queueClient != nil && registry != nil {
+		securityHandler.WithCheckNow(queueClient, queueInspector, registry.IsConnected)
+	}
 	autoEnrollmentStore := store.NewAutoEnrollmentStore(dbProvider)
 	autoEnrollmentHandler := handler.NewAutoEnrollmentHandler(autoEnrollmentStore, hostGroupsStore, hostsStore, settingsStore, registry, log, cfg)
 	userApiTokenHandler := handler.NewUserApiTokenHandler(userApiTokenStore, permissionsStore, auditLogsStore, log).WithSettings(settingsStore)
@@ -625,10 +628,14 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/events/{eventId}/resolve", securityHandler.ResolveEvent)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/baseline", securityHandler.ChangeBaseline)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/baseline/reset", securityHandler.ResetBaseline)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/check-now", securityHandler.CheckNow)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/security/check-now", securityHandler.CheckNowBulk)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Post("/hosts/{hostId}/security/events/{eventId}/stop-expecting", securityHandler.StopExpecting)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/extra-paths", securityHandler.GetHostExtraPaths)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/security/extra-paths", securityHandler.UpdateHostExtraPaths)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/files", securityHandler.GetFiles)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/history", securityHandler.GetHistory)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/history/compare", securityHandler.CompareHistory)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/summary", securityHandler.GetFleetSummary)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/events/{eventId}/context", securityHandler.EventContext)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/hosts/{hostId}/security/events/{eventId}/ai-hint", aiHandler.AcceptHintNow)

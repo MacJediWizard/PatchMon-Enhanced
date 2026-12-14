@@ -30,16 +30,33 @@ type SecurityTuning struct {
 	RiskClear     int     `json:"risk_clear"`
 	// IntervalS is the global check interval; a host's own value wins.
 	IntervalS int `json:"interval_s"`
+	// HistoryDays and HistoryMax bound the report snapshots kept per host
+	// for history and compare.
+	HistoryDays int `json:"history_days"`
+	HistoryMax  int `json:"history_max"`
+	// PeerIPStorage is PeerIPStorageFull or PeerIPStorageRedacted.
+	PeerIPStorage string `json:"peer_ip_storage"`
 }
 
+// History limits, matching the settings CHECKs in migration 000083.
+const (
+	DefaultSecurityHistoryDays = 7
+	MaxSecurityHistoryDays     = 30
+	DefaultSecurityHistoryMax  = 500
+	MinSecurityHistoryMax      = 10
+	MaxSecurityHistoryMax      = 2000
+)
+
 // DefaultSecurityTuning is the behaviour before tuning existed. It matches the
-// settings column defaults in migration 000082.
+// settings column defaults in migrations 000082 and 000083.
 func DefaultSecurityTuning() SecurityTuning {
 	return SecurityTuning{
 		EWMAAlpha: security.EWMAAlpha, AnomalySigmas: security.AnomalySigmas,
 		BandElevated: 16, BandHigh: 40, BandCritical: 70,
 		RiskFire: security.RiskHighFire, RiskClear: security.RiskHighClear,
-		IntervalS: DefaultSecurityIntervalS,
+		IntervalS:   DefaultSecurityIntervalS,
+		HistoryDays: DefaultSecurityHistoryDays, HistoryMax: DefaultSecurityHistoryMax,
+		PeerIPStorage: PeerIPStorageFull,
 	}
 }
 
@@ -65,6 +82,12 @@ func ValidateSecurityTuning(t SecurityTuning) error {
 		return invalidf("risk_clear must be at least 1")
 	case t.RiskClear >= t.RiskFire:
 		return invalidf("risk_clear must be below risk_fire")
+	case t.HistoryDays < 1 || t.HistoryDays > MaxSecurityHistoryDays:
+		return invalidf("history_days must be between 1 and %d", MaxSecurityHistoryDays)
+	case t.HistoryMax < MinSecurityHistoryMax || t.HistoryMax > MaxSecurityHistoryMax:
+		return invalidf("history_max must be between %d and %d", MinSecurityHistoryMax, MaxSecurityHistoryMax)
+	case t.PeerIPStorage != PeerIPStorageFull && t.PeerIPStorage != PeerIPStorageRedacted:
+		return invalidf("peer_ip_storage must be %q or %q", PeerIPStorageFull, PeerIPStorageRedacted)
 	}
 	return ValidateSecurityInterval("interval_s", t.IntervalS)
 }
@@ -119,7 +142,9 @@ func loadSecurityTuning(ctx context.Context, q *db.Queries) (SecurityTuning, err
 		EWMAAlpha: row.SecurityEwmaAlpha, AnomalySigmas: row.SecurityAnomalySigmas,
 		BandElevated: int(row.SecurityBandElevated), BandHigh: int(row.SecurityBandHigh), BandCritical: int(row.SecurityBandCritical),
 		RiskFire: int(row.SecurityRiskFire), RiskClear: int(row.SecurityRiskClear),
-		IntervalS: int(row.SecurityIntervalS),
+		IntervalS:   int(row.SecurityIntervalS),
+		HistoryDays: int(row.SecurityHistoryDays), HistoryMax: int(row.SecurityHistoryMax),
+		PeerIPStorage: row.SecurityPeerIpStorage,
 	}, nil
 }
 
@@ -129,16 +154,27 @@ func (s *SecurityStore) Tuning(ctx context.Context) (SecurityTuning, error) {
 	return loadSecurityTuning(ctx, s.db.DB(ctx).Queries)
 }
 
-// SetTuning validates and saves the tuning. Changes apply to later reports
-// only. It returns ErrNoSettingsRow when there is no settings row.
+// SetTuning validates and saves the tuning. Scoring changes apply to later
+// reports only. Switching peer storage to redacted also rewrites the stored
+// peers that hold a full address, in the same transaction; snapshots and
+// alert evidence from before keep theirs until they age out. It returns
+// ErrNoSettingsRow when there is no settings row.
 func (s *SecurityStore) SetTuning(ctx context.Context, t SecurityTuning) error {
 	if err := ValidateSecurityTuning(t); err != nil {
 		return err
 	}
-	n, err := s.db.DB(ctx).Queries.UpdateSecurityTuning(ctx, db.UpdateSecurityTuningParams{
+	d := s.db.DB(ctx)
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	q := d.Queries.WithTx(tx)
+	n, err := q.UpdateSecurityTuning(ctx, db.UpdateSecurityTuningParams{
 		EwmaAlpha: t.EWMAAlpha, AnomalySigmas: t.AnomalySigmas,
 		BandElevated: int32(t.BandElevated), BandHigh: int32(t.BandHigh), BandCritical: int32(t.BandCritical),
 		RiskFire: int32(t.RiskFire), RiskClear: int32(t.RiskClear), IntervalS: int32(t.IntervalS),
+		HistoryDays: int32(t.HistoryDays), HistoryMax: int32(t.HistoryMax), PeerIpStorage: t.PeerIPStorage,
 	})
 	if err != nil {
 		return err
@@ -146,7 +182,13 @@ func (s *SecurityStore) SetTuning(ctx context.Context, t SecurityTuning) error {
 	if n == 0 {
 		return ErrNoSettingsRow
 	}
-	return nil
+	if t.PeerIPStorage == PeerIPStorageRedacted {
+		// Idempotent: only rows still holding a full address are read.
+		if _, err := redactStoredPeers(ctx, q, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // SetHostInterval sets a host's own check interval in seconds; nil clears it

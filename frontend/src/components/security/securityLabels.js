@@ -383,9 +383,28 @@ function fileMode(mode) {
 	return str(mode);
 }
 
+// A peer address kept redacted (Settings > Security): its network and a
+// keyed hash, "203.0.113.0/24#0123456789ab", or "unknown#…" for a value
+// that was not an address.
+const REDACTED_PEER = /^(.+\/\d{1,3}|unknown)#[0-9a-f]{12}$/;
+
+// redactedPeer returns the network of a redacted peer address ("" when it
+// has none), or null when addr is not redacted.
+export function redactedPeer(addr) {
+	const m = REDACTED_PEER.exec(String(addr ?? ""));
+	if (!m) return null;
+	return m[1] === "unknown" ? "" : m[1];
+}
+
 // remote joins an address and port as 203.0.113.9:443 ([::1]:443 for IPv6).
+// A redacted address reads "203.0.113.0/24 (redacted) port 443".
 function remote(ip, port) {
 	if (!str(ip)) return null;
+	const net = redactedPeer(ip);
+	if (net !== null) {
+		const p = str(port) !== null ? ` port ${port}` : "";
+		return `${net || "an address"} (redacted)${p}`;
+	}
 	const host = String(ip).includes(":") ? `[${ip}]` : ip;
 	return str(port) !== null ? `${host}:${port}` : host;
 }

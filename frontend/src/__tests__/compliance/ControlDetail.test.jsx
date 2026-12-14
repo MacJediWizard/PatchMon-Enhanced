@@ -161,6 +161,97 @@ describe("ControlDetail", () => {
 		expect(screen.getByText("Manual / no automated check")).toBeInTheDocument();
 	});
 
+	it("shows watchdog evidence beside the scan verdict", async () => {
+		complianceAPI.getFrameworkControl.mockResolvedValue({
+			...response,
+			control: {
+				...control,
+				id: "AC-7",
+				watchdog: { signals: 1, open: 1, total: 3 },
+			},
+			watchdog: {
+				window_days: 30,
+				since: "2026-11-14T00:00:00Z",
+				watched_hosts: 2,
+				signals: [
+					{
+						kind: "event",
+						code: "brute_force",
+						label: "Brute force",
+						refs: ["AC-7"],
+						open: 1,
+						total: 3,
+						last_seen: new Date().toISOString(),
+						hosts: [
+							{
+								host_id: "h 1",
+								friendly_name: "Web 1",
+								hostname: "web01",
+								open: 1,
+								total: 2,
+							},
+							{
+								host_id: "h-2",
+								friendly_name: "",
+								hostname: "db01",
+								open: 0,
+								total: 1,
+							},
+						],
+					},
+					{
+						kind: "factor",
+						code: "COVERAGE_GAP",
+						label: "Coverage gap",
+						refs: ["AC-7"],
+						open: 0,
+						total: 0,
+						last_seen: null,
+						hosts: [],
+					},
+				],
+			},
+		});
+		show("/compliance/frameworks/nist_800_53_r5/controls/AC-7");
+		expect(
+			await screen.findByText("Watchdog evidence (1 of 2 signals)"),
+		).toBeInTheDocument();
+		expect(screen.getByText(/2 watched hosts/)).toBeInTheDocument();
+		expect(screen.getByText(/last 30 days/)).toBeInTheDocument();
+		expect(screen.getByText("Brute force")).toBeInTheDocument();
+		expect(screen.getByText("1 open")).toBeInTheDocument();
+		expect(screen.getByText(/3 in window/)).toBeInTheDocument();
+		expect(screen.getByText("None")).toBeInTheDocument();
+		expect(screen.getByText("risk factor COVERAGE_GAP")).toBeInTheDocument();
+		expect(
+			screen.getByRole("link", { name: "Web 1 (1 open)" }),
+		).toHaveAttribute("href", "/hosts/h%201?tab=security");
+		expect(
+			screen
+				.getAllByRole("link", { name: "db01" })
+				.map((a) => a.getAttribute("href")),
+		).toContain("/hosts/h-2?tab=security");
+		// The scan verdict is untouched.
+		expect(screen.getAllByText("Failing").length).toBeGreaterThan(0);
+	});
+
+	it("says when no host is watched", async () => {
+		complianceAPI.getFrameworkControl.mockResolvedValue({
+			...response,
+			watchdog: { window_days: 30, watched_hosts: 0, signals: [] },
+		});
+		show("/compliance/frameworks/nist_800_53_r5/controls/AC-2(1)");
+		expect(
+			await screen.findByText(/No host has the security watchdog turned on/),
+		).toBeInTheDocument();
+	});
+
+	it("has no watchdog panel when the control maps to no signal", async () => {
+		show("/compliance/frameworks/nist_800_53_r5/controls/AC-2(1)");
+		await screen.findByText("Automated System Account Management");
+		expect(screen.queryByText(/Watchdog evidence/)).not.toBeInTheDocument();
+	});
+
 	it("shows not found for an unknown control", async () => {
 		complianceAPI.getFrameworkControl.mockRejectedValue({
 			response: { status: 404 },

@@ -26,12 +26,15 @@ import {
 	AUDIT_RULES_PATH,
 	AUDIT_RULES_VERSION,
 } from "./auditRules";
+import CheckNowButton from "./CheckNowButton";
 import { ConfigDiff } from "./ConfigDiff";
 import { EventContext } from "./EventContext";
 import { CheckIntervalCard, ResetBaselineDialog } from "./HostCheckControls";
 import { HostHealthCard } from "./HostHealthCard";
 import { HostPatchPriorityCard } from "./PatchPriorityCard";
+import { PeerAddress } from "./PeerAddress";
 import SecurityAsk from "./SecurityAsk";
+import { SecurityHistoryCard } from "./SecurityHistory";
 import SecurityTrendChart from "./SecurityTrendChart";
 import {
 	AGENT_UPDATE_REASON,
@@ -915,12 +918,7 @@ export function ActivityCard({ latest }) {
 												{c.comm || "unknown"}
 											</td>
 											<td className="py-1 pr-4 break-all font-mono">
-												{String(c.raddr ?? "").includes(":")
-													? `[${c.raddr}]`
-													: (c.raddr ?? "?")}
-												{c.rport !== undefined && c.rport !== null
-													? `:${c.rport}`
-													: ""}
+												<PeerAddress raddr={c.raddr} rport={c.rport} />
 											</td>
 											<td className="py-1 pr-4 uppercase">{c.proto ?? ""}</td>
 											<td className="py-1">{c.count ?? 1}</td>
@@ -1377,17 +1375,25 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 				<h3 className="text-lg font-medium text-secondary-900 dark:text-white">
 					Security
 				</h3>
-				<button
-					type="button"
-					className="btn-outline inline-flex items-center gap-1 text-sm"
-					onClick={() => refetch()}
-					disabled={isFetching}
-				>
-					<RefreshCw
-						className={`h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
-					/>
-					Refresh
-				</button>
+				<div className="flex items-center gap-2">
+					{canManage && overview.settings.enabled && (
+						<CheckNowButton
+							hostId={hostId}
+							refreshKeys={[securityKey(hostId)]}
+						/>
+					)}
+					<button
+						type="button"
+						className="btn-outline inline-flex items-center gap-1 text-sm"
+						onClick={() => refetch()}
+						disabled={isFetching}
+					>
+						<RefreshCw
+							className={`h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
+						/>
+						Refresh
+					</button>
+				</div>
 			</div>
 
 			{overview.settings.enabled && <PostureBanner overview={overview} />}
@@ -1438,6 +1444,7 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 					<ActivityCard latest={overview.latest} />
 					<AuditActivityCard latest={overview.latest} />
 					<WatchedFilesCard hostId={hostId} canManage={canManage} />
+					<SecurityHistoryCard hostId={hostId} />
 					<HostAiHistory hostId={hostId} />
 					<BaselineCard
 						keys={overview.baseline_keys ?? []}
