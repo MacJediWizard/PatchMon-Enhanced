@@ -240,6 +240,7 @@ type fileAttr struct {
 	Mode   string  `json:"mode"`
 	Owner  string  `json:"owner"`
 	Mtime  *string `json:"mtime"` // UTC, no zone, for a TIMESTAMP column
+	Pkg    string  `json:"pkg"`   // owning package, "" when none or unknown
 	mtime  string  // RFC 3339 for evidence
 }
 
@@ -257,8 +258,8 @@ func parseMtime(v string) (stored, rfc string, ok bool) {
 	return t.Format("2006-01-02T15:04:05.000"), t.Format(time.RFC3339), true
 }
 
-func newFileAttr(p, sha, mode, owner, mtime string) fileAttr {
-	a := fileAttr{Path: p, SHA256: strings.ToLower(sha), Mode: mode, Owner: owner}
+func newFileAttr(p, sha, mode, owner, mtime, pkg string) fileAttr {
+	a := fileAttr{Path: p, SHA256: strings.ToLower(sha), Mode: mode, Owner: owner, Pkg: pkg}
 	if d, rfc, ok := parseMtime(mtime); ok {
 		a.Mtime, a.mtime = &d, rfc
 	}
@@ -588,28 +589,134 @@ func (s *SecurityStore) SetHostExtraPaths(ctx context.Context, hostID string, pa
 	return clean, nil
 }
 
-// SecurityFileView is one watched file's last known attributes.
+// SecurityFileView is one watched file's last known attributes and where it
+// stands against the baseline.
 type SecurityFileView struct {
 	Kind      string     `json:"kind"` // config or unit
 	Path      string     `json:"path"`
 	SHA256    string     `json:"sha256"`
 	Mode      string     `json:"mode"`
 	Owner     string     `json:"owner"`
+	Pkg       string     `json:"pkg"`   // "" when no package owns it or the agent has not said yet
 	Mtime     *time.Time `json:"mtime"` // nil when the agent does not send it
 	UpdatedAt time.Time  `json:"updated_at"`
+	// State is one of the FileState* values.
+	State string `json:"state"`
+	// EventID is the open event behind a world_writable, changed or
+	// perm_changed state, when there is one.
+	EventID string `json:"event_id,omitempty"`
 }
 
-// Files lists the host's watched config files and units with mode, owner and
-// modified time.
+// The states of a watched file, most urgent first.
+const (
+	FileStateWorldWritable = "world_writable" // anyone on the host can edit it
+	FileStateChanged       = "changed"        // an open config_drift or unit_change
+	FileStatePermChanged   = "perm_changed"   // an open config_perm_change
+	FileStatePinned        = "pinned"
+	FileStateAccepted      = "accepted"
+	FileStateLearned       = "learned"
+	FileStateNew           = "new" // not in the baseline yet
+)
+
+// fileStateEventTypes are the open events that set a file's state.
+var fileStateEventTypes = []string{"config_world_writable", "config_drift", "unit_change", "config_perm_change"}
+
+// fileEvents are the ids of a file's open events, by what they mean.
+type fileEvents struct{ worldWritable, changed, permChanged string }
+
+// fileEventKey indexes fileEvents by kind and path.
+func fileEventKey(kind, path string) string { return kind + "\x00" + path }
+
+// openFileEvents indexes the open file events by the kind and path in their
+// evidence (unit_change condition keys are hashed, so the key cannot be
+// used). Rows come oldest first, so the newest event of a kind wins.
+func openFileEvents(rows []db.ListOpenHostSecurityEventsOfTypesRow) map[string]fileEvents {
+	out := map[string]fileEvents{}
+	for _, r := range rows {
+		var ev struct {
+			Path string `json:"path"`
+			Kind string `json:"kind"`
+		}
+		if json.Unmarshal(r.Evidence, &ev) != nil || ev.Path == "" {
+			continue
+		}
+		kind := "config"
+		if r.Type == "unit_change" || (r.Type == "config_perm_change" && ev.Kind == "unit") {
+			kind = "unit"
+		}
+		k := fileEventKey(kind, ev.Path)
+		f := out[k]
+		switch r.Type {
+		case "config_world_writable":
+			f.worldWritable = r.ID
+		case "config_drift", "unit_change":
+			f.changed = r.ID
+		case "config_perm_change":
+			f.permChanged = r.ID
+		}
+		out[k] = f
+	}
+	return out
+}
+
+// fileState says where one watched file stands. A file anyone can edit is
+// the worst state whatever the baseline says, and is read from the stored
+// mode (units that anyone can edit open no event of their own). Then an open
+// content change, then a permission change, then the baseline source of the
+// file's current content. keys maps baseline keys of the file's kind to
+// their source; a unit's key is bounded the way ingest stores it.
+func fileState(kind, path, sha, mode string, keys map[string]string, open fileEvents) (state, eventID string) {
+	switch {
+	case worldWritable(mode):
+		return FileStateWorldWritable, open.worldWritable
+	case open.changed != "":
+		return FileStateChanged, open.changed
+	case open.permChanged != "":
+		return FileStatePermChanged, open.permChanged
+	}
+	key := path + "@" + sha
+	if kind == "unit" {
+		key = boundProcessKey(key)
+	}
+	switch keys[key] {
+	case "pinned":
+		return FileStatePinned, ""
+	case "accepted":
+		return FileStateAccepted, ""
+	case "learned":
+		return FileStateLearned, ""
+	}
+	return FileStateNew, ""
+}
+
+// Files lists the host's watched config files and units with mode, owner,
+// package and modified time, and each one's state.
 func (s *SecurityStore) Files(ctx context.Context, hostID string) ([]SecurityFileView, error) {
-	rows, err := s.db.DB(ctx).Queries.ListHostSecurityFileAttrs(ctx, hostID)
+	q := s.db.DB(ctx).Queries
+	rows, err := q.ListHostSecurityFileAttrs(ctx, hostID)
 	if err != nil {
 		return nil, err
 	}
+	keyRows, err := q.ListHostSecurityBaselineKeys(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]map[string]string{"config": {}, "unit": {}}
+	for _, k := range keyRows {
+		if m, ok := keys[k.Kind]; ok {
+			m[k.Key] = k.Source
+		}
+	}
+	evRows, err := q.ListOpenHostSecurityEventsOfTypes(ctx, db.ListOpenHostSecurityEventsOfTypesParams{HostID: hostID, Types: fileStateEventTypes})
+	if err != nil {
+		return nil, err
+	}
+	open := openFileEvents(evRows)
 	out := make([]SecurityFileView, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, SecurityFileView{Kind: r.Kind, Path: r.Path, SHA256: r.Sha256, Mode: r.Mode, Owner: r.Owner,
-			Mtime: pgTimePtr(r.Mtime), UpdatedAt: r.UpdatedAt.Time})
+		state, eventID := fileState(r.Kind, r.Path, r.Sha256, r.Mode, keys[r.Kind], open[fileEventKey(r.Kind, r.Path)])
+		out = append(out, SecurityFileView{Kind: r.Kind, Path: r.Path, SHA256: r.Sha256, Mode: r.Mode, Owner: r.Owner, Pkg: r.Pkg,
+			Mtime: pgTimePtr(r.Mtime), UpdatedAt: r.UpdatedAt.Time, State: state, EventID: eventID})
 	}
 	return out, nil
 }
@@ -677,7 +784,7 @@ func unitPermChanges(ctx context.Context, q *db.Queries, hostID string, data jso
 	}
 	attrs := make([]fileAttr, 0, len(d.Units))
 	for _, u := range d.Units {
-		attrs = append(attrs, newFileAttr(u.Path, u.SHA256, u.Mode, u.Owner, ""))
+		attrs = append(attrs, newFileAttr(u.Path, u.SHA256, u.Mode, u.Owner, "", u.Pkg))
 	}
 	prev, err := loadAttrs()
 	if err != nil {

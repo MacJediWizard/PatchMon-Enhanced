@@ -186,15 +186,19 @@ func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error
 	}
 	now := time.Now()
 	ps := &ProcessStats{Total: len(procs), HighFD: []HighFD{}}
-	threads := threadCounts()
-	for _, n := range threads {
-		ps.Threads += n
+	snap := procSnapshot()
+	for _, sp := range snap {
+		ps.Threads += sp.threads
 	}
+	cands := make([]procCand, 0, len(procs))
+	byPID := make(map[int32]*process.Process, len(procs))
 	for _, p := range procs {
 		if systemPID(p.Pid) {
 			continue
 		}
-		nt := threads[uint32(p.Pid)]
+		sp := snap[uint32(p.Pid)]
+		nt := sp.threads
+		c := procCand{pid: p.Pid, ppid: int32(sp.ppid), threads: nt}
 		if nt > highThreadFloor {
 			name, _ := p.NameWithContext(ctx)
 			ht := HighThread{Comm: cleanString(name), Threads: nt}
@@ -203,24 +207,35 @@ func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error
 			}
 			ps.HighThreads = append(ps.HighThreads, ht)
 		}
-		if created, err := p.CreateTimeWithContext(ctx); err == nil &&
-			time.Duration(ageS(created, now))*time.Second >= longRunningAge {
-			ps.LongRunning++
+		if created, err := p.CreateTimeWithContext(ctx); err == nil {
+			c.start, c.ageS = created, ageS(created, now)
+			if time.Duration(c.ageS)*time.Second >= longRunningAge {
+				ps.LongRunning++
+			}
 		}
-		if mi, err := p.MemoryInfoWithContext(ctx); err == nil && mi != nil && mi.RSS >= highMemFloor {
-			name, _ := p.NameWithContext(ctx)
-			hm := HighMem{Comm: cleanString(name), RSSMB: rssMB(mi.RSS), Threads: nt}
-			if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" {
-				hm.Exe = cleanString(aliasHome(slashPath(exe, true), env.Salt))
-			}
-			if len(env.Salt) > 0 {
-				if u, err := p.UsernameWithContext(ctx); err == nil && u != "" {
-					hm.User = HashUser(env.Salt, u)
+		if mi, err := p.MemoryInfoWithContext(ctx); err == nil && mi != nil {
+			c.rss = mi.RSS
+			if mi.RSS >= highMemFloor {
+				name, _ := p.NameWithContext(ctx)
+				hm := HighMem{Comm: cleanString(name), RSSMB: rssMB(mi.RSS), Threads: nt}
+				if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" {
+					hm.Exe = cleanString(aliasHome(slashPath(exe, true), env.Salt))
 				}
+				if len(env.Salt) > 0 {
+					if u, err := p.UsernameWithContext(ctx); err == nil && u != "" {
+						hm.User = HashUser(env.Salt, u)
+					}
+				}
+				ps.HighMem = append(ps.HighMem, hm)
 			}
-			ps.HighMem = append(ps.HighMem, hm)
 		}
 		n, err := p.NumFDsWithContext(ctx)
+		if err == nil {
+			c.fds = int(n)
+		}
+		c.flagged = c.fds >= windowsHandleFloor || c.rss >= highMemFloor || nt > highThreadFloor
+		cands = append(cands, c)
+		byPID[p.Pid] = p
 		if err != nil || n < windowsHandleFloor {
 			continue
 		}
@@ -230,23 +245,56 @@ func (windowsHost) processes(ctx context.Context, env Env) (*ProcessStats, error
 	ps.HighFD = finishHighFD(ps.HighFD)
 	ps.HighMem = finishHighMem(ps.HighMem)
 	ps.HighThreads = finishHighThreads(ps.HighThreads)
+	ps.List, ps.ListTruncated = procList(ctx, byPID, cands, env)
 	return ps, nil
 }
 
-// threadCounts maps each process ID to its thread count from one toolhelp
-// snapshot (gopsutil takes a snapshot per process). It is nil when the
-// snapshot fails, so threads are then left out.
-func threadCounts() map[uint32]int {
+// procList picks the process list and reads the image name, executable and
+// user of the chosen processes only: the executable and user lookups open
+// each process and its token, which is slow. Windows has no run state.
+func procList(ctx context.Context, byPID map[int32]*process.Process, cands []procCand, env Env) ([]ProcEntry, bool) {
+	chosen, truncated := selectProcList(cands, maxProcList)
+	out := make([]ProcEntry, 0, len(chosen))
+	for _, c := range chosen {
+		p := byPID[c.pid]
+		e := c.entry()
+		if name, err := p.NameWithContext(ctx); err == nil {
+			e.Comm = listComm(name)
+		}
+		if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" {
+			e.Exe = listExe(slashPath(exe, true), env.Salt)
+		}
+		if len(env.Salt) > 0 {
+			if u, err := p.UsernameWithContext(ctx); err == nil {
+				e.User = listUser(env.Salt, u)
+			}
+		}
+		out = append(out, e)
+	}
+	return out, truncated
+}
+
+// snapProc is one process in a toolhelp snapshot.
+type snapProc struct {
+	threads int
+	ppid    uint32
+}
+
+// procSnapshot maps each process ID to its thread count and parent from one
+// toolhelp snapshot (gopsutil takes a snapshot per process). It is nil when
+// the snapshot fails, so threads are then left out and every listed process
+// shows without a parent.
+func procSnapshot() map[uint32]snapProc {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = windows.CloseHandle(snap) }()
-	out := map[uint32]int{}
+	out := map[uint32]snapProc{}
 	var e windows.ProcessEntry32
 	e.Size = uint32(unsafe.Sizeof(e))
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		out[e.ProcessID] = int(e.Threads)
+		out[e.ProcessID] = snapProc{threads: int(e.Threads), ppid: e.ParentProcessID}
 	}
 	return out
 }

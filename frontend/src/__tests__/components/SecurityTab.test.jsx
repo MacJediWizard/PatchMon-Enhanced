@@ -5,7 +5,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+	within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,11 +22,11 @@ import SecurityTab from "../../components/security/SecurityTab";
 import { ConfirmProvider } from "../../contexts/ConfirmContext";
 import { ToastProvider } from "../../contexts/ToastContext";
 
-global.ResizeObserver = vi.fn().mockImplementation(() => ({
-	observe: vi.fn(),
-	unobserve: vi.fn(),
-	disconnect: vi.fn(),
-}));
+global.ResizeObserver = class {
+	observe() {}
+	unobserve() {}
+	disconnect() {}
+};
 
 vi.mock("../../utils/api", async (importOriginal) => ({
 	...(await importOriginal()),
@@ -38,6 +44,12 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		}),
 		updateSecurityExtraPaths: vi.fn(),
 		getSecurityFiles: vi.fn().mockResolvedValue({ data: { files: [] } }),
+		getSecurityListeners: vi.fn().mockResolvedValue({
+			data: { listeners: [], missing: [], missing_after: 3, learning: false },
+		}),
+		getSecurityAuditTimeline: vi.fn().mockResolvedValue({
+			data: { hours: 24, points: [], truncated: false },
+		}),
 		auditRulesInstallStatus: vi.fn(),
 		getSecurityEventContext: vi.fn(),
 		askSecurityEventHint: vi.fn(),
@@ -45,6 +57,7 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		getPatchPriority: vi.fn(),
 		explainPatchPriority: vi.fn(),
 		securityCheckNow: vi.fn(),
+		getSecurityProcesses: vi.fn(),
 		getSecurityHistory: vi.fn().mockResolvedValue({
 			data: { retention: { days: 7, max: 500 }, reports: [] },
 		}),
@@ -228,6 +241,46 @@ describe("SecurityTab", () => {
 		}
 	});
 
+	it("offers the running programs only when the processes check worked", async () => {
+		const base = overview().overview.latest;
+		const withProcs = (status) =>
+			overview({
+				latest: {
+					...base,
+					checks: { ...base.checks, processes: { status } },
+				},
+			});
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: withProcs("ok"),
+		});
+		adminHostsAPI.getSecurityProcesses.mockResolvedValue({
+			data: {
+				available: true,
+				total: 1,
+				truncated: false,
+				dropped: 0,
+				processes: [{ pid: 1, ppid: 0, comm: "init", rss_mb: 3 }],
+			},
+		});
+		const { unmount } = renderTab();
+		// A role query over the whole tab is slow; find the button by its text.
+		const show = (await screen.findByText("Show running programs")).closest(
+			"button",
+		);
+		expect(show).toHaveAttribute("aria-expanded", "false");
+		fireEvent.click(show);
+		expect(await screen.findByText("init")).toBeInTheDocument();
+		expect(adminHostsAPI.getSecurityProcesses).toHaveBeenCalledWith("host-1");
+		unmount();
+
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: withProcs("error"),
+		});
+		renderTab();
+		await screen.findByRole("heading", { name: "Listening ports" });
+		expect(screen.queryByText("Show running programs")).not.toBeInTheDocument();
+	});
+
 	it("a linked event is shown and marked even when resolved", async () => {
 		renderTab(true, "ev-old");
 		const text = await screen.findByText(/12 failed logins/);
@@ -258,8 +311,10 @@ describe("SecurityTab", () => {
 	it("filters events from a factor", async () => {
 		renderTab();
 		fireEvent.click(await screen.findByText("Show events"));
-		expect(screen.getByText(/Showing: New open port/)).toBeInTheDocument();
-		expect(screen.queryByText(/\/tmp\/x.sh/)).not.toBeInTheDocument();
+		const list = screen.getByText(/Showing: New open port/).closest(".card");
+		// The audit timeline lists the temp folder event on its own; the events
+		// list is the one being filtered.
+		expect(within(list).queryByText(/\/tmp\/x.sh/)).not.toBeInTheDocument();
 	});
 
 	it("offers Accept only for acceptable events and sends the event id", async () => {
@@ -1095,6 +1150,9 @@ describe("SecurityTab missing listeners and watched files", () => {
 						owner: "root:root",
 						mtime: now,
 						updated_at: now,
+						pkg: "openssh-server",
+						state: "changed",
+						event_id: "ev-drift",
 					},
 					{
 						kind: "unit",
@@ -1262,6 +1320,15 @@ describe("SecurityTab missing listeners and watched files", () => {
 		const sshdRow = screen.getByText("/etc/ssh/sshd_config").closest("tr");
 		expect(sshdRow).toHaveTextContent("0600");
 		expect(sshdRow).toHaveTextContent(formatDate(now));
+		// Package, state and the start of the hash, the whole hash on hover.
+		expect(sshdRow).toHaveTextContent("openssh-server");
+		expect(sshdRow).toHaveTextContent("Changed");
+		expect(sshdRow).toHaveTextContent("a".repeat(12));
+		expect(sshdRow).not.toHaveTextContent("a".repeat(13));
+		expect(sshdRow.querySelector(`[title="${"a".repeat(64)}"]`)).not.toBeNull();
+		// No package, no state from an older server.
+		expect(unitRow).toHaveTextContent("none");
+		expect(unitRow).toHaveTextContent("?");
 	});
 });
 
@@ -1386,5 +1453,105 @@ describe("SecurityTab check interval and baseline reset", () => {
 		await waitFor(() =>
 			expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
 		);
+	});
+});
+
+describe("SecurityTab ports and audit timeline", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({ data: overview() });
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
+		adminHostsAPI.acceptSecurityEvent.mockResolvedValue({
+			data: { success: true, resolved: 1 },
+		});
+		adminHostsAPI.changeSecurityBaseline.mockResolvedValue({
+			data: { success: true },
+		});
+		adminHostsAPI.getSecurityListeners.mockResolvedValue({
+			data: {
+				listeners: [
+					{
+						proto: "tcp",
+						addr: "0.0.0.0",
+						port: 4444,
+						proc: "nc",
+						pkg: "netcat",
+						lib_pkgs: [],
+						updated_at: now,
+						key: "tcp:4444",
+						source: "",
+						state: "new",
+						event_id: "ev-port",
+					},
+					{
+						proto: "tcp",
+						addr: "0.0.0.0",
+						port: 22,
+						proc: "sshd",
+						pkg: "openssh-server",
+						lib_pkgs: [],
+						updated_at: now,
+						key: "tcp:22",
+						source: "learned",
+						state: "expected",
+					},
+				],
+				missing: [],
+				missing_after: 3,
+				learning: false,
+			},
+		});
+	});
+
+	const card = async (title) =>
+		(await screen.findByRole("heading", { name: title })).closest(".card");
+
+	it("lists the ports and accepts or pins from the table, then reloads it", async () => {
+		renderTab();
+		const ports = await card("Listening ports");
+		const row = (await within(ports).findByText("TCP 4444")).closest("tr");
+		expect(row).toHaveTextContent("netcat");
+		fireEvent.click(within(row).getByText("Accept as normal"));
+		await waitFor(() =>
+			expect(adminHostsAPI.acceptSecurityEvent).toHaveBeenCalledWith(
+				"host-1",
+				"ev-port",
+			),
+		);
+		await waitFor(() =>
+			expect(adminHostsAPI.getSecurityListeners).toHaveBeenCalledTimes(2),
+		);
+		fireEvent.click(
+			within(within(ports).getByText("TCP 22").closest("tr")).getByText("Pin"),
+		);
+		await waitFor(() =>
+			expect(adminHostsAPI.changeSecurityBaseline).toHaveBeenCalledWith(
+				"host-1",
+				{ kind: "listener", key: "tcp:22", action: "pin" },
+			),
+		);
+	});
+
+	it("shows the audit timeline with the host's audit events", async () => {
+		renderTab();
+		const timeline = await card("Audit activity over time");
+		expect(adminHostsAPI.getSecurityAuditTimeline).toHaveBeenCalledWith(
+			"host-1",
+			24,
+		);
+		expect(
+			await within(timeline).findByText(/\/tmp\/x.sh/),
+		).toBeInTheDocument();
+	});
+
+	it("hides the table buttons from users who cannot manage hosts", async () => {
+		renderTab(false);
+		const ports = await card("Listening ports");
+		await within(ports).findByText("TCP 4444");
+		expect(within(ports).queryByRole("button")).toBeNull();
 	});
 });

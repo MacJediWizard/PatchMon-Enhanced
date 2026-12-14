@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ScanSearch } from "lucide-react";
 import { useToast } from "../../contexts/ToastContext";
 import { adminHostsAPI, formatError, securityAPI } from "../../utils/api";
+import { AGENT_UPDATE_REASON } from "./securityLabels";
 
 // How long after a check-now to refresh: the agent checks within seconds and
 // the report is in well before this.
@@ -17,18 +18,54 @@ export function checkNowSummary(r) {
 	if (r.offline > 0) {
 		parts.push(`${r.offline} offline`);
 	}
+	if (r.unsupported > 0) {
+		parts.push(`${r.unsupported} with an agent too old to check now`);
+	}
 	if (r.failed > 0) {
 		parts.push(`${r.failed} could not be asked`);
 	}
-	return parts.length > 0
-		? `${parts.join(", ")}.`
-		: "No watched hosts to check.";
+	const skipped = r.skipped?.length ?? 0;
+	if (skipped > 0) {
+		parts.push(
+			`${skipped} skipped because the watchdog is off or the host is gone`,
+		);
+	}
+	if (parts.length === 0) return "No watched hosts to check.";
+	const sentence = `${parts.join(", ")}.`;
+	return r.unsupported > 0
+		? `${sentence} To check ${r.unsupported === 1 ? "it" : "them"}, ${AGENT_UPDATE_REASON}.`
+		: sentence;
 }
 
-// CheckNowButton asks one host (hostId) or every watched host (no hostId) to
-// run the security checks now. Agents ignore a request made within 30 seconds
-// of their last check.
-export default function CheckNowButton({ hostId, refreshKeys = [] }) {
+// The words for each per-host answer, for lists of results.
+export const CHECK_NOW_OUTCOMES = {
+	queued: { label: "Asked to check now", tone: "good" },
+	already_queued: {
+		label: "Already asked, waiting for the agent",
+		tone: "good",
+	},
+	offline: {
+		label: "Offline, checks when it reconnects",
+		tone: "muted",
+	},
+	unsupported: {
+		label: `Agent too old to check now: ${AGENT_UPDATE_REASON}`,
+		tone: "warn",
+	},
+	failed: { label: "Could not be asked", tone: "bad" },
+};
+
+// CheckNowButton asks one host (hostId), the chosen hosts (hostIds) or every
+// watched host (neither) to run the security checks now. Agents ignore a
+// request made within 30 seconds of their last check. onResults gets the
+// answer of a request for several hosts, with the outcome for each host.
+export default function CheckNowButton({
+	hostId,
+	hostIds,
+	refreshKeys = [],
+	onResults,
+}) {
+	const chosen = Array.isArray(hostIds);
 	const toast = useToast();
 	const queryClient = useQueryClient();
 	const refreshLater = () =>
@@ -42,12 +79,15 @@ export default function CheckNowButton({ hostId, refreshKeys = [] }) {
 		mutationFn: () =>
 			(hostId
 				? adminHostsAPI.securityCheckNow(hostId)
-				: securityAPI.checkNow()
+				: chosen
+					? securityAPI.checkNow(hostIds)
+					: securityAPI.checkNow()
 			).then((res) => res.data),
 		onSuccess: (r) => {
 			if (!hostId) {
-				const failed = (r.failed ?? 0) > 0;
-				(failed ? toast.warning : toast.success)(checkNowSummary(r));
+				const warn = (r.failed ?? 0) > 0 || (r.unsupported ?? 0) > 0;
+				(warn ? toast.warning : toast.success)(checkNowSummary(r));
+				onResults?.(r);
 				refreshLater();
 				return;
 			}
@@ -64,6 +104,11 @@ export default function CheckNowButton({ hostId, refreshKeys = [] }) {
 						"The agent is offline, so it cannot check now. It checks when it reconnects.",
 					);
 					break;
+				case "unsupported":
+					toast.warning(
+						`This host's agent is too old to check now. To use this, ${AGENT_UPDATE_REASON}.`,
+					);
+					break;
 				default:
 					toast.error("Could not ask the agent to check now.");
 			}
@@ -76,17 +121,25 @@ export default function CheckNowButton({ hostId, refreshKeys = [] }) {
 			type="button"
 			className="btn-outline inline-flex items-center gap-1 text-sm"
 			onClick={() => mutation.mutate()}
-			disabled={mutation.isPending}
+			disabled={mutation.isPending || (chosen && hostIds.length === 0)}
 			title={
 				hostId
 					? "Run the security checks on this host now"
-					: "Run the security checks on every watched host now"
+					: chosen
+						? "Run the security checks on the selected hosts now"
+						: "Run the security checks on every watched host now"
 			}
 		>
 			<ScanSearch
 				className={`h-4 w-4 ${mutation.isPending ? "animate-pulse" : ""}`}
 			/>
-			{hostId ? "Check now" : "Check all now"}
+			{hostId
+				? "Check now"
+				: chosen
+					? hostIds.length > 0
+						? `Check ${hostIds.length} selected now`
+						: "Check selected now"
+					: "Check all now"}
 		</button>
 	);
 }

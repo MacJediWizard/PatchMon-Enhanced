@@ -134,7 +134,8 @@ func TestSecurityDetectEndpoints(t *testing.T) {
 	}
 	w = do(r, http.MethodGet, base+"/files", "", nil)
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &files) != nil || len(files.Files) != 1 ||
-		files.Files[0]["path"] != "/etc/ssh/sshd_config" || files.Files[0]["mode"] != "0600" || files.Files[0]["mtime"] == nil {
+		files.Files[0]["path"] != "/etc/ssh/sshd_config" || files.Files[0]["mode"] != "0600" || files.Files[0]["mtime"] == nil ||
+		files.Files[0]["pkg"] != "" || files.Files[0]["state"] != "new" {
 		t.Fatalf("files: %d %s", w.Code, w.Body)
 	}
 

@@ -89,6 +89,13 @@ func (h *SecurityHandler) GetFleetSummary(w http.ResponseWriter, r *http.Request
 	if !aiTextAllowed(r.Context()) {
 		stripIncidentAI(sum.Incidents)
 	}
+	// Connections are known only where check-now is wired up (with Redis).
+	// Without it every host reads as not online, and check-now is off anyway.
+	if h.checkNow != nil {
+		for i := range sum.Hosts {
+			sum.Hosts[i].AgentOnline = h.checkNow.connected(sum.Hosts[i].ApiID)
+		}
+	}
 	JSON(w, http.StatusOK, sum)
 }
 

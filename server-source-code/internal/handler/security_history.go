@@ -47,6 +47,33 @@ func (h *SecurityHandler) GetHistory(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, out)
 }
 
+// GetAuditTimeline handles GET
+// /api/v1/hosts/{hostId}/security/audit-timeline?hours=: the audit counts of
+// each report in the last hours (1..720, default 24), oldest first, at most
+// 2000 of them.
+func (h *SecurityHandler) GetAuditTimeline(w http.ResponseWriter, r *http.Request) {
+	hostID := chi.URLParam(r, "hostId")
+	if _, ok := loadHost(w, r, h.hosts, hostID); !ok {
+		return
+	}
+	hours := store.DefaultAuditTimelineHours
+	if v := r.URL.Query().Get("hours"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > store.MaxAuditTimelineHours {
+			Error(w, http.StatusBadRequest, "hours must be between 1 and "+strconv.Itoa(store.MaxAuditTimelineHours))
+			return
+		}
+		hours = n
+	}
+	out, err := h.security.AuditTimeline(r.Context(), hostID, hours, time.Now())
+	if err != nil {
+		slog.Error("security: audit timeline failed", "host_id", hostID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load the audit timeline")
+		return
+	}
+	JSON(w, http.StatusOK, out)
+}
+
 // CompareHistory handles GET
 // /api/v1/hosts/{hostId}/security/history/compare?from=&to=: what changed
 // between two of the host's reports, from the older to the newer.

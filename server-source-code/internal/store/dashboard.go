@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/PatchMon/PatchMon/server-source-code/internal/models"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/pgtime"
 	"github.com/PatchMon/PatchMon/server-source-code/internal/safeconv"
+	"github.com/PatchMon/PatchMon/server-source-code/internal/security"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -333,6 +335,28 @@ type dashboardHostRow struct {
 	// UpdateState is one of "up_to_date", "updates_pending", "security_required"
 	// — derived from per-host package counts.
 	UpdateState string
+	// Security watchdog state, shown through hostListSecurity.
+	SecurityEnabled      bool
+	SecurityPosture      *string
+	SecurityRiskScore    *int32
+	SecurityLastReportAt pgtype.Timestamp
+	SecurityIntervalS    int32
+}
+
+// hostListSecurity is the watchdog posture and risk score the hosts list
+// shows. It applies the same overrides as the Insights summary (FleetPosture)
+// and drops the score unless the posture carries a current one, so a stale or
+// waiting host never shows an old score. A host with the watchdog off gets
+// neither.
+func hostListSecurity(enabled bool, posture *string, risk *int32, lastReport time.Time, intervalS int32, now time.Time) (*string, *int32) {
+	if !enabled {
+		return nil, nil
+	}
+	shown := FleetPosture(posture, lastReport, intervalS, now)
+	if !slices.Contains(ScoredPostures, shown) {
+		return &shown, nil
+	}
+	return &shown, risk
 }
 
 // HostsListParams holds optional filters for GetHostsWithCounts.
@@ -395,6 +419,7 @@ var hostsListSortWhitelist = map[string]string{
 	"notes":            "notes",
 	"os_type":          "os_type",
 	"os_version":       "os_version",
+	"security_risk":    "security_risk",
 	"security_updates": "security_updates",
 	"ssg_version":      "ssg_version",
 	"status":           "status",
@@ -452,6 +477,10 @@ func (s *DashboardStore) GetHostsWithCounts(ctx context.Context, params HostsLis
 		SortDir:          order,
 		RowLimit:         safeconv.ClampToInt32(limit),
 		RowOffset:        safeconv.ClampToInt32(offset),
+		// The security_risk sort uses the FleetPosture rule; these feed it.
+		SecurityScoredPostures: ScoredPostures,
+		SecurityNow:            pgtime.From(now),
+		SecurityStaleIntervals: security.StaleIntervals,
 	}
 	countArg := db.CountHostsForListParams{
 		SelectedIds:    params.SelectedIDs,
@@ -499,6 +528,10 @@ func (s *DashboardStore) GetHostsWithCounts(ctx context.Context, params HostsLis
 		Os:               arg.Os,
 		OsVersion:        arg.OsVersion,
 		Filter:           arg.Filter,
+
+		SecurityScoredPostures: arg.SecurityScoredPostures,
+		SecurityNow:            arg.SecurityNow,
+		SecurityStaleIntervals: arg.SecurityStaleIntervals,
 	}
 
 	var (
@@ -527,6 +560,8 @@ func (s *DashboardStore) GetHostsWithCounts(ctx context.Context, params HostsLis
 					SecurityUpdatesCount: r.SecurityUpdatesCount, TotalPackagesCount: r.TotalPackagesCount,
 					ReportingState: r.ReportingState, UpdateState: r.UpdateState,
 					ConfigVersion: r.ConfigVersion, ReportedHostID: r.ReportedHostID, HostIDMismatch: r.HostIDMismatch, IdentityConflictAt: r.IdentityConflictAt,
+					SecurityEnabled: r.SecurityEnabled, SecurityPosture: r.SecurityPosture, SecurityRiskScore: r.SecurityRiskScore,
+					SecurityLastReportAt: r.SecurityLastReportAt, SecurityIntervalS: r.SecurityIntervalS,
 				}
 			}
 		} else {
@@ -548,6 +583,8 @@ func (s *DashboardStore) GetHostsWithCounts(ctx context.Context, params HostsLis
 					SecurityUpdatesCount: r.SecurityUpdatesCount, TotalPackagesCount: r.TotalPackagesCount,
 					ReportingState: r.ReportingState, UpdateState: r.UpdateState,
 					ConfigVersion: r.ConfigVersion, ReportedHostID: r.ReportedHostID, HostIDMismatch: r.HostIDMismatch, IdentityConflictAt: r.IdentityConflictAt,
+					SecurityEnabled: r.SecurityEnabled, SecurityPosture: r.SecurityPosture, SecurityRiskScore: r.SecurityRiskScore,
+					SecurityLastReportAt: r.SecurityLastReportAt, SecurityIntervalS: r.SecurityIntervalS,
 				}
 			}
 		}
@@ -599,6 +636,8 @@ func (s *DashboardStore) GetHostsWithCounts(ctx context.Context, params HostsLis
 		if hostGroups == nil {
 			hostGroups = []map[string]interface{}{}
 		}
+		securityPosture, securityRisk := hostListSecurity(h.SecurityEnabled, h.SecurityPosture, h.SecurityRiskScore,
+			h.SecurityLastReportAt.Time, h.SecurityIntervalS, now)
 		result[i] = map[string]interface{}{
 			"id": h.ID, "machine_id": h.MachineID, "friendly_name": h.FriendlyName, "hostname": h.Hostname,
 			"ip": h.IP, "os_type": h.OSType, "os_version": h.OSVersion,
@@ -624,6 +663,12 @@ func (s *DashboardStore) GetHostsWithCounts(ctx context.Context, params HostsLis
 			"reported_host_id":     h.ReportedHostID,
 			"host_id_mismatch":     h.HostIDMismatch,
 			"identity_conflict_at": pgTimePtr(h.IdentityConflictAt),
+			// Security watchdog: posture after the stale and waiting overrides
+			// (null when the watchdog is off) and the risk score while current.
+			"security_enabled":        h.SecurityEnabled,
+			"security_posture":        securityPosture,
+			"security_risk_score":     securityRisk,
+			"security_last_report_at": pgTimePtr(h.SecurityLastReportAt),
 		}
 	}
 	return &HostsListResult{

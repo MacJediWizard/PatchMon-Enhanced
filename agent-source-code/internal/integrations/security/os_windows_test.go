@@ -44,6 +44,14 @@ func TestWindowsConfigsAndProcesses(t *testing.T) {
 	if ps.Total < 10 || ps.Zombies != 0 {
 		t.Fatalf("processes %+v", ps)
 	}
+	checkLiveProcList(t, ps, nil, false)
+	salted := h.Collect(context.Background(), Processes, Env{Salt: []byte("s")}).Data.(*ProcessStats)
+	checkLiveProcList(t, salted, []byte("s"), false)
+	for _, e := range salted.List {
+		if strings.Contains(e.Exe, `\`) {
+			t.Errorf("backslashes in exe %q", e.Exe)
+		}
+	}
 	for _, hf := range ps.HighFD {
 		if hf.FDs < windowsHandleFloor {
 			t.Fatalf("reported below the floor: %+v", hf)

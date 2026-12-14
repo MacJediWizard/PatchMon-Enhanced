@@ -203,6 +203,13 @@ describe("CompareResult", () => {
 						from: { mode: "0644" },
 						to: { mode: "0666" },
 					},
+					{
+						kind: "config",
+						path: "/etc/moved.conf",
+						changed: ["package"],
+						from: { pkg: "old-pkg" },
+						to: { pkg: "new-pkg" },
+					},
 				],
 				events_opened: [
 					{ id: "e1", type: "new_listener", severity: "warning" },
@@ -243,6 +250,9 @@ describe("CompareResult", () => {
 		expect(text).toContain("now dropbear (was sshd)");
 		expect(text).toContain("/etc/ssh/sshd_config: content, permissions");
 		expect(text).toContain("(0644 to 0666)");
+		expect(text).toContain(
+			"/etc/moved.conf: package (package old-pkg to new-pkg)",
+		);
 		expect(text).toContain("New open port (warning)");
 		expect(text).toContain("Password guessing closed");
 		expect(text).toContain("Zombie processes: 0 to 3");

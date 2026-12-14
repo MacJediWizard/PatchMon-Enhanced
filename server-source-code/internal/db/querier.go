@@ -735,6 +735,10 @@ type Querier interface {
 	ListHostPendingPackagesForPriority(ctx context.Context, hostID string) ([]ListHostPendingPackagesForPriorityRow, error)
 	// Running containers only. ports keeps the bind address: {"80/tcp":"0.0.0.0:8080"}.
 	ListHostRunningPublishedContainers(ctx context.Context, hostID string) ([]ListHostRunningPublishedContainersRow, error)
+	// The audit counts of each report collected since a time, newest first, for
+	// the audit timeline: past row_limit the oldest are left out. Filtered and
+	// ordered by collected_at so it uses idx_host_security_reports_host_collected.
+	ListHostSecurityAuditCounts(ctx context.Context, arg ListHostSecurityAuditCountsParams) ([]ListHostSecurityAuditCountsRow, error)
 	ListHostSecurityBaselineKeys(ctx context.Context, hostID string) ([]HostSecurityBaselineKey, error)
 	ListHostSecurityBaselines(ctx context.Context, hostID string) ([]HostSecurityBaseline, error)
 	ListHostSecurityConfigDiffs(ctx context.Context, arg ListHostSecurityConfigDiffsParams) ([]ListHostSecurityConfigDiffsRow, error)
@@ -787,6 +791,9 @@ type Querier interface {
 	ListOpenHostSecurityEventKeys(ctx context.Context, hostID string) ([]ListOpenHostSecurityEventKeysRow, error)
 	// Open events on hosts whose watchdog is on, for the security monitor.
 	ListOpenHostSecurityEventsForAlerts(ctx context.Context, types []string) ([]ListOpenHostSecurityEventsForAlertsRow, error)
+	// The host's open events of the given types, for the files and listeners
+	// tables. Each condition holds at most one open event.
+	ListOpenHostSecurityEventsOfTypes(ctx context.Context, arg ListOpenHostSecurityEventsOfTypesParams) ([]ListOpenHostSecurityEventsOfTypesRow, error)
 	// Open events seen since the given time on hosts whose watchdog is on, for
 	// grouping into incidents.
 	ListOpenSecurityEventsSince(ctx context.Context, arg ListOpenSecurityEventsSinceParams) ([]ListOpenSecurityEventsSinceRow, error)
@@ -1094,7 +1101,7 @@ type Querier interface {
 	// so a bump keeps the stored flag and may only add it while first_seen is
 	// still inside the package window (pkg_slack_secs before now).
 	UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSecurityEventParams) (UpsertHostSecurityEventRow, error)
-	// attrs: [{path, sha256, mode, owner, mtime}].
+	// attrs: [{path, sha256, mode, owner, mtime, pkg}].
 	UpsertHostSecurityFileAttrs(ctx context.Context, arg UpsertHostSecurityFileAttrsParams) error
 	UpsertHostSecurityHourly(ctx context.Context, arg UpsertHostSecurityHourlyParams) error
 	// Records the host's current listening set (listeners: [{proto, addr, port,

@@ -12,7 +12,7 @@ import {
 	Unplug,
 	X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useConfirm } from "../../contexts/ConfirmContext";
 import { useToast } from "../../contexts/ToastContext";
 import {
@@ -21,6 +21,7 @@ import {
 	formatRelativeTime,
 } from "../../utils/api";
 import { HostAiHistory } from "./AiInsights";
+import { AuditTimelineCard } from "./AuditTimelineCard";
 import {
 	AUDIT_RULES,
 	AUDIT_RULES_PATH,
@@ -31,6 +32,7 @@ import { ConfigDiff } from "./ConfigDiff";
 import { EventContext } from "./EventContext";
 import { CheckIntervalCard, ResetBaselineDialog } from "./HostCheckControls";
 import { HostHealthCard } from "./HostHealthCard";
+import { ListenersCard, listenersKey } from "./ListenersCard";
 import { HostPatchPriorityCard } from "./PatchPriorityCard";
 import { PeerAddress } from "./PeerAddress";
 import SecurityAsk from "./SecurityAsk";
@@ -51,6 +53,9 @@ import {
 } from "./securityLabels";
 import { Badge, Card, ProcessChain } from "./ui";
 import { WatchedFilesCard } from "./WatchedFiles";
+
+// The process explorer is loaded only when a host's tab shows it.
+const ProcessTreeCard = lazy(() => import("./ProcessTree"));
 
 // How often, and for how long, to ask about an auditd install still running.
 const AUDITD_POLL_MS = 3000;
@@ -1209,8 +1214,12 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 		refetchInterval: 60_000,
 	});
 
-	const refresh = () =>
+	// The ports table reads the same events and baseline, so it refreshes
+	// with the overview.
+	const refresh = () => {
 		queryClient.invalidateQueries({ queryKey: securityKey(hostId) });
+		queryClient.invalidateQueries({ queryKey: listenersKey(hostId) });
+	};
 	const onError = (err) => toast.error(formatError(err));
 
 	const settingsMutation = useMutation({
@@ -1379,7 +1388,12 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 					{canManage && overview.settings.enabled && (
 						<CheckNowButton
 							hostId={hostId}
-							refreshKeys={[securityKey(hostId)]}
+							refreshKeys={[
+								securityKey(hostId),
+								listenersKey(hostId),
+								// Every period of the audit timeline.
+								["host-security-audit-timeline", hostId],
+							]}
 						/>
 					)}
 					<button
@@ -1442,7 +1456,21 @@ export default function SecurityTab({ hostId, canManage, focusEventId = "" }) {
 						onStopExpecting={stopExpecting}
 					/>
 					<ActivityCard latest={overview.latest} />
+					{overview.latest?.checks?.processes?.status === "ok" && (
+						<Suspense fallback={null}>
+							<ProcessTreeCard hostId={hostId} />
+						</Suspense>
+					)}
 					<AuditActivityCard latest={overview.latest} />
+					<AuditTimelineCard hostId={hostId} events={overview.events ?? []} />
+					<ListenersCard
+						hostId={hostId}
+						canManage={canManage}
+						busy={eventBusy || baselineMutation.isPending}
+						onAccept={(id) => acceptMutation.mutate(id)}
+						onBaselineChange={(c) => baselineMutation.mutate(c)}
+						onStopExpecting={stopExpecting}
+					/>
 					<WatchedFilesCard hostId={hostId} canManage={canManage} />
 					<SecurityHistoryCard hostId={hostId} />
 					<HostAiHistory hostId={hostId} />

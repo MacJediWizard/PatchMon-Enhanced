@@ -14,6 +14,7 @@ export const HOSTS_SORT_FIELDS = {
 	notes: "notes",
 	os: "os_type",
 	os_version: "os_version",
+	security_risk: "security_risk",
 	security_updates: "security_updates",
 	ssg_version: "ssg_version",
 	status: "status",

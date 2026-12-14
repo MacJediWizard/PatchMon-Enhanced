@@ -980,7 +980,7 @@ SELECT $1::TEXT, $2::TEXT, $3::TIMESTAMP, jsonb_build_object(
                          ORDER BY l.proto, l.port, l.addr)
         FROM host_security_listeners l WHERE l.host_id = $2::TEXT), '[]'::JSONB),
     'files', COALESCE((
-        SELECT jsonb_agg(jsonb_build_object('kind', f.kind, 'path', f.path, 'sha256', f.sha256, 'mode', f.mode, 'owner', f.owner)
+        SELECT jsonb_agg(jsonb_build_object('kind', f.kind, 'path', f.path, 'sha256', f.sha256, 'mode', f.mode, 'owner', f.owner, 'pkg', f.pkg)
                          ORDER BY f.kind, f.path)
         FROM host_security_file_attrs f WHERE f.host_id = $2::TEXT), '[]'::JSONB),
     'events', COALESCE((
@@ -1332,7 +1332,7 @@ func (q *Queries) ListFleetOpenSecurityEvents(ctx context.Context, limit int32) 
 }
 
 const listFleetSecurityHosts = `-- name: ListFleetSecurityHosts :many
-SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors,
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors, h.api_id, h.agent_version,
        s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture,
        COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s,
        COALESCE(r.coverage_ok, 0)::INTEGER AS coverage_ok, COALESCE(r.coverage_total, 0)::INTEGER AS coverage_total,
@@ -1357,6 +1357,8 @@ type ListFleetSecurityHostsRow struct {
 	FriendlyName       string           `json:"friendly_name"`
 	Hostname           *string          `json:"hostname"`
 	SecurityCollectors []byte           `json:"security_collectors"`
+	ApiID              string           `json:"api_id"`
+	AgentVersion       *string          `json:"agent_version"`
 	LastReportAt       pgtype.Timestamp `json:"last_report_at"`
 	SampleCount        *int32           `json:"sample_count"`
 	Phase              *string          `json:"phase"`
@@ -1385,6 +1387,8 @@ func (q *Queries) ListFleetSecurityHosts(ctx context.Context) ([]ListFleetSecuri
 			&i.FriendlyName,
 			&i.Hostname,
 			&i.SecurityCollectors,
+			&i.ApiID,
+			&i.AgentVersion,
 			&i.LastReportAt,
 			&i.SampleCount,
 			&i.Phase,
@@ -1677,6 +1681,48 @@ func (q *Queries) ListHostRunningPublishedContainers(ctx context.Context, hostID
 	return items, nil
 }
 
+const listHostSecurityAuditCounts = `-- name: ListHostSecurityAuditCounts :many
+SELECT id, collected_at, metrics FROM host_security_reports
+WHERE host_id = $1::TEXT AND collected_at >= $2::TIMESTAMP
+ORDER BY collected_at DESC, id DESC
+LIMIT $3::INT
+`
+
+type ListHostSecurityAuditCountsParams struct {
+	HostID   string           `json:"host_id"`
+	Since    pgtype.Timestamp `json:"since"`
+	RowLimit int32            `json:"row_limit"`
+}
+
+type ListHostSecurityAuditCountsRow struct {
+	ID          string           `json:"id"`
+	CollectedAt pgtype.Timestamp `json:"collected_at"`
+	Metrics     []byte           `json:"metrics"`
+}
+
+// The audit counts of each report collected since a time, newest first, for
+// the audit timeline: past row_limit the oldest are left out. Filtered and
+// ordered by collected_at so it uses idx_host_security_reports_host_collected.
+func (q *Queries) ListHostSecurityAuditCounts(ctx context.Context, arg ListHostSecurityAuditCountsParams) ([]ListHostSecurityAuditCountsRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityAuditCounts, arg.HostID, arg.Since, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityAuditCountsRow
+	for rows.Next() {
+		var i ListHostSecurityAuditCountsRow
+		if err := rows.Scan(&i.ID, &i.CollectedAt, &i.Metrics); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityBaselineKeys = `-- name: ListHostSecurityBaselineKeys :many
 SELECT host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id
 FROM host_security_baseline_keys
@@ -1909,7 +1955,7 @@ func (q *Queries) ListHostSecurityEvents(ctx context.Context, arg ListHostSecuri
 }
 
 const listHostSecurityFileAttrs = `-- name: ListHostSecurityFileAttrs :many
-SELECT kind, path, sha256, mode, owner, mtime, updated_at FROM host_security_file_attrs
+SELECT kind, path, sha256, mode, owner, mtime, pkg, updated_at FROM host_security_file_attrs
 WHERE host_id = $1 ORDER BY kind, path
 `
 
@@ -1920,6 +1966,7 @@ type ListHostSecurityFileAttrsRow struct {
 	Mode      string           `json:"mode"`
 	Owner     string           `json:"owner"`
 	Mtime     pgtype.Timestamp `json:"mtime"`
+	Pkg       string           `json:"pkg"`
 	UpdatedAt pgtype.Timestamp `json:"updated_at"`
 }
 
@@ -1939,6 +1986,7 @@ func (q *Queries) ListHostSecurityFileAttrs(ctx context.Context, hostID string) 
 			&i.Mode,
 			&i.Owner,
 			&i.Mtime,
+			&i.Pkg,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -2385,6 +2433,51 @@ func (q *Queries) ListOpenHostSecurityEventsForAlerts(ctx context.Context, types
 	return items, nil
 }
 
+const listOpenHostSecurityEventsOfTypes = `-- name: ListOpenHostSecurityEventsOfTypes :many
+SELECT id, type, condition_key, evidence FROM host_security_events
+WHERE host_id = $1::TEXT AND resolved_at IS NULL AND type = ANY($2::TEXT[])
+ORDER BY first_seen, id
+`
+
+type ListOpenHostSecurityEventsOfTypesParams struct {
+	HostID string   `json:"host_id"`
+	Types  []string `json:"types"`
+}
+
+type ListOpenHostSecurityEventsOfTypesRow struct {
+	ID           string `json:"id"`
+	Type         string `json:"type"`
+	ConditionKey string `json:"condition_key"`
+	Evidence     []byte `json:"evidence"`
+}
+
+// The host's open events of the given types, for the files and listeners
+// tables. Each condition holds at most one open event.
+func (q *Queries) ListOpenHostSecurityEventsOfTypes(ctx context.Context, arg ListOpenHostSecurityEventsOfTypesParams) ([]ListOpenHostSecurityEventsOfTypesRow, error) {
+	rows, err := q.db.Query(ctx, listOpenHostSecurityEventsOfTypes, arg.HostID, arg.Types)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenHostSecurityEventsOfTypesRow
+	for rows.Next() {
+		var i ListOpenHostSecurityEventsOfTypesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Type,
+			&i.ConditionKey,
+			&i.Evidence,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOpenSecurityEventsSince = `-- name: ListOpenSecurityEventsSince :many
 SELECT e.id, e.host_id, e.type, e.condition_key, e.evidence, e.first_seen, e.last_seen
 FROM host_security_events e
@@ -2440,7 +2533,7 @@ func (q *Queries) ListOpenSecurityEventsSince(ctx context.Context, arg ListOpenS
 }
 
 const listSecurityCheckTargets = `-- name: ListSecurityCheckTargets :many
-SELECT id, api_id, friendly_name FROM hosts
+SELECT id, api_id, friendly_name, agent_version FROM hosts
 WHERE security_enabled AND ($1::BOOLEAN OR id = ANY($2::TEXT[]))
 ORDER BY friendly_name, id
 `
@@ -2451,9 +2544,10 @@ type ListSecurityCheckTargetsParams struct {
 }
 
 type ListSecurityCheckTargetsRow struct {
-	ID           string `json:"id"`
-	ApiID        string `json:"api_id"`
-	FriendlyName string `json:"friendly_name"`
+	ID           string  `json:"id"`
+	ApiID        string  `json:"api_id"`
+	FriendlyName string  `json:"friendly_name"`
+	AgentVersion *string `json:"agent_version"`
 }
 
 // Hosts a check-now request can reach: the watchdog is on, and the host is
@@ -2467,7 +2561,12 @@ func (q *Queries) ListSecurityCheckTargets(ctx context.Context, arg ListSecurity
 	var items []ListSecurityCheckTargetsRow
 	for rows.Next() {
 		var i ListSecurityCheckTargetsRow
-		if err := rows.Scan(&i.ID, &i.ApiID, &i.FriendlyName); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.ApiID,
+			&i.FriendlyName,
+			&i.AgentVersion,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -3369,11 +3468,13 @@ func (q *Queries) UpsertHostSecurityEvent(ctx context.Context, arg UpsertHostSec
 }
 
 const upsertHostSecurityFileAttrs = `-- name: UpsertHostSecurityFileAttrs :exec
-INSERT INTO host_security_file_attrs (host_id, kind, path, sha256, mode, owner, mtime, updated_at)
-SELECT $1::TEXT, $2::TEXT, i.path, COALESCE(i.sha256, ''), COALESCE(i.mode, ''), COALESCE(i.owner, ''), i.mtime, CURRENT_TIMESTAMP
-FROM jsonb_to_recordset($3::JSONB) AS i(path TEXT, sha256 TEXT, mode TEXT, owner TEXT, mtime TIMESTAMP(3))
+INSERT INTO host_security_file_attrs (host_id, kind, path, sha256, mode, owner, mtime, pkg, updated_at)
+SELECT $1::TEXT, $2::TEXT, i.path, COALESCE(i.sha256, ''), COALESCE(i.mode, ''), COALESCE(i.owner, ''), i.mtime,
+       COALESCE(i.pkg, ''), CURRENT_TIMESTAMP
+FROM jsonb_to_recordset($3::JSONB) AS i(path TEXT, sha256 TEXT, mode TEXT, owner TEXT, mtime TIMESTAMP(3), pkg TEXT)
 ON CONFLICT (host_id, kind, path) DO UPDATE SET
-    sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, owner = EXCLUDED.owner, mtime = EXCLUDED.mtime, updated_at = EXCLUDED.updated_at
+    sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, owner = EXCLUDED.owner, mtime = EXCLUDED.mtime, pkg = EXCLUDED.pkg,
+    updated_at = EXCLUDED.updated_at
 `
 
 type UpsertHostSecurityFileAttrsParams struct {
@@ -3382,7 +3483,7 @@ type UpsertHostSecurityFileAttrsParams struct {
 	Attrs  []byte `json:"attrs"`
 }
 
-// attrs: [{path, sha256, mode, owner, mtime}].
+// attrs: [{path, sha256, mode, owner, mtime, pkg}].
 func (q *Queries) UpsertHostSecurityFileAttrs(ctx context.Context, arg UpsertHostSecurityFileAttrsParams) error {
 	_, err := q.db.Exec(ctx, upsertHostSecurityFileAttrs, arg.HostID, arg.Kind, arg.Attrs)
 	return err

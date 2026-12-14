@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Copy } from "lucide-react";
 import { useState } from "react";
 import { useToast } from "../../contexts/ToastContext";
 import {
@@ -8,14 +9,49 @@ import {
 	formatRelativeTime,
 } from "../../utils/api";
 import { ExtraPathsEditor } from "./ExtraPathsEditor";
-import { Card } from "./ui";
+import { FILE_STATES } from "./securityLabels";
+import { Badge, Card } from "./ui";
 
 const extraPathsKey = (hostId) => ["host-security-extra-paths", hostId];
 const filesKey = (hostId) => ["host-security-files", hostId];
 
+const SHORT_HASH = 12;
+
+// HashCell shows the start of a file's SHA-256, the whole hash on hover, and
+// a button that copies it.
+function HashCell({ sha }) {
+	const toast = useToast();
+	if (!sha) return <span className="text-secondary-500">?</span>;
+	const copy = async () => {
+		try {
+			await navigator.clipboard.writeText(sha);
+			toast.success("Hash copied");
+		} catch {
+			toast.error("Could not copy. Hover over the hash to read it.");
+		}
+	};
+	return (
+		<span className="inline-flex items-center gap-1">
+			<span className="font-mono text-xs" title={sha}>
+				{sha.slice(0, SHORT_HASH)}
+			</span>
+			<button
+				type="button"
+				className="text-secondary-500 hover:text-secondary-800 dark:text-secondary-400 dark:hover:text-secondary-100"
+				aria-label="Copy the full hash"
+				title="Copy the full hash"
+				onClick={copy}
+			>
+				<Copy className="h-3 w-3" />
+			</button>
+		</span>
+	);
+}
+
 // WatchedFilesTable lists the config files and units the latest reports
-// hashed, with their mode, owner and modified time. mtime is null when the
-// agent does not send it.
+// hashed, with their hash, package, mode, owner, modified time and where each
+// stands against the baseline. mtime is null when the agent does not send
+// it; pkg is "" when no package owns the file. Older servers send no state.
 export function WatchedFilesTable({ files }) {
 	if (files.length === 0) {
 		return (
@@ -30,39 +66,68 @@ export function WatchedFilesTable({ files }) {
 				<thead>
 					<tr className="text-left text-xs text-secondary-500 dark:text-secondary-400">
 						<th className="py-1 pr-4 font-medium">File</th>
+						<th className="py-1 pr-4 font-medium">State</th>
+						<th className="py-1 pr-4 font-medium">Hash</th>
+						<th className="py-1 pr-4 font-medium">Package</th>
 						<th className="py-1 pr-4 font-medium">Mode</th>
 						<th className="py-1 pr-4 font-medium">Owner</th>
 						<th className="py-1 font-medium">Modified</th>
 					</tr>
 				</thead>
 				<tbody className="divide-y divide-secondary-100 dark:divide-secondary-700">
-					{files.map((f) => (
-						<tr
-							key={`${f.kind}:${f.path}`}
-							className="text-secondary-700 dark:text-secondary-200"
-						>
-							<td className="py-1 pr-4">
-								<span className="break-all font-mono text-xs">{f.path}</span>
-								{f.kind === "unit" && (
-									<span className="ml-2 text-xs text-secondary-500">unit</span>
-								)}
-							</td>
-							<td className="py-1 pr-4 font-mono text-xs">{f.mode || "?"}</td>
-							<td className="py-1 pr-4 font-mono text-xs">{f.owner || "?"}</td>
-							<td className="py-1 whitespace-nowrap text-xs">
-								{f.mtime ? (
-									<>
-										{formatRelativeTime(f.mtime)}
-										<span className="ml-2 text-secondary-500 dark:text-secondary-400">
-											{formatDate(f.mtime)}
+					{files.map((f) => {
+						const state = f.state ? FILE_STATES[f.state] : null;
+						return (
+							<tr
+								key={`${f.kind}:${f.path}`}
+								className="text-secondary-700 dark:text-secondary-200"
+							>
+								<td className="py-1 pr-4">
+									<span className="break-all font-mono text-xs">{f.path}</span>
+									{f.kind === "unit" && (
+										<span className="ml-2 text-xs text-secondary-500">
+											unit
 										</span>
-									</>
-								) : (
-									"not reported"
-								)}
-							</td>
-						</tr>
-					))}
+									)}
+								</td>
+								<td className="py-1 pr-4 whitespace-nowrap">
+									{state ? (
+										<Badge tone={state.tone} title={state.help}>
+											{state.label}
+										</Badge>
+									) : (
+										<span className="text-xs text-secondary-500">
+											{f.state || "?"}
+										</span>
+									)}
+								</td>
+								<td className="py-1 pr-4 whitespace-nowrap">
+									<HashCell sha={f.sha256} />
+								</td>
+								<td className="py-1 pr-4 font-mono text-xs">
+									{f.pkg || (
+										<span className="font-sans text-secondary-500">none</span>
+									)}
+								</td>
+								<td className="py-1 pr-4 font-mono text-xs">{f.mode || "?"}</td>
+								<td className="py-1 pr-4 font-mono text-xs">
+									{f.owner || "?"}
+								</td>
+								<td className="py-1 whitespace-nowrap text-xs">
+									{f.mtime ? (
+										<>
+											{formatRelativeTime(f.mtime)}
+											<span className="ml-2 text-secondary-500 dark:text-secondary-400">
+												{formatDate(f.mtime)}
+											</span>
+										</>
+									) : (
+										"not reported"
+									)}
+								</td>
+							</tr>
+						);
+					})}
 				</tbody>
 			</table>
 		</div>
@@ -71,7 +136,7 @@ export function WatchedFilesTable({ files }) {
 
 // WatchedFilesCard lists every file the configs and services checks watch,
 // with mode, owner and modified time, then the host's extra config paths
-// (editable with canManage; the fleet-wide ones are listed).
+// (editable with canManage; the ones set for every host are listed).
 export function WatchedFilesCard({ hostId, canManage }) {
 	const toast = useToast();
 	const queryClient = useQueryClient();
@@ -108,8 +173,9 @@ export function WatchedFilesCard({ hostId, canManage }) {
 	return (
 		<Card title="Watched files">
 			<p className="mb-2 text-sm text-secondary-600 dark:text-secondary-300">
-				Mode, owner and last change of each file the config files and services
-				checks watch, from the latest report.
+				Each file the config files and services checks watch, from the latest
+				report: whether it matches the known-good list, its hash, the package it
+				comes from, its permissions and its last change.
 			</p>
 			<div className="mb-4">
 				{files.isLoading ? (

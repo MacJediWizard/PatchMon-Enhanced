@@ -214,6 +214,10 @@ type secProcessData struct {
 	// 1000 threads; shown, not scored. nil from older agents.
 	Threads     *int             `json:"threads,omitempty"`
 	HighThreads []secHighThreads `json:"high_threads"`
+	// List is the process explorer's list (host_security_proclist.go); nil
+	// from older agents.
+	List          []secProcEntry `json:"list"`
+	ListTruncated bool           `json:"list_truncated"`
 }
 
 // secHighThreads is a process with more than 1000 threads.
@@ -1623,6 +1627,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				in.TmpExecPaths[id] = append(in.TmpExecPaths[id], e.Path)
 				events = append(events, secEvent{"tmp_exec", "critical", "tmp:" + hostID + ":" + id, evidence})
 			}
+			// For the audit timeline only: AUDIT_ANOMALY reads the fixed
+			// security.AuditMetrics list, not this.
+			metrics["tmp_exec_count"] = float64(len(t.Execs))
 		case CollectorListeners:
 			var ls []secListener
 			if err := decode(name, c.Data, &ls); err != nil {
@@ -1733,7 +1740,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					checkStr("config mode", cf.Mode), checkStr("config owner", cf.Owner)); err != nil {
 					return nil, err
 				}
-				attr := newFileAttr(cf.Path, cf.SHA256, cf.Mode, cf.Owner, cf.Mtime)
+				attr := newFileAttr(cf.Path, cf.SHA256, cf.Mode, cf.Owner, cf.Mtime, cf.Pkg)
 				attrs = append(attrs, attr)
 				if worldWritable(cf.Mode) {
 					// Not a baseline question: a file anyone can change is a risk
@@ -1817,6 +1824,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				return nil, invalidf("collector processes: too many entries")
 			}
 			if err := validateProcesses(&p); err != nil {
+				return nil, err
+			}
+			// Assigned even when nil: detail starts from the last report, and
+			// one without a list (an agent downgrade) must clear the old one.
+			if detail.ProcessList, err = processListView(&p); err != nil {
 				return nil, err
 			}
 			in.Zombies = max(p.Zombies, 0)
@@ -2155,7 +2167,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		}
 	}
 	if in.Collectors[CollectorProcesses] != security.CollectorOK {
-		detail.Processes = nil
+		detail.Processes, detail.ProcessList = nil, nil
 	}
 	if in.Collectors[CollectorConnections] != security.CollectorOK {
 		detail.Connections = nil
@@ -2182,17 +2194,27 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	case in.Collectors[CollectorPrivesc] != security.CollectorOK && in.Collectors[CollectorFileAccess] != security.CollectorOK:
 		detail.AuditRulesVersion = nil
 	}
-	var detailJSON []byte
-	if detail.Processes != nil || detail.Connections != nil || len(detail.Notes) > 0 || detail.AuditRulesVersion != nil ||
+	var detailJSON, snapJSON []byte
+	if detail.Processes != nil || detail.ProcessList != nil || detail.Connections != nil || len(detail.Notes) > 0 || detail.AuditRulesVersion != nil ||
 		detail.Privesc != nil || detail.MacDenials != nil || detail.FileAccess != nil {
 		if detailJSON, err = json.Marshal(detail); err != nil {
 			return nil, err
+		}
+		snapJSON = detailJSON
+		if detail.ProcessList != nil {
+			// History keeps counts, not the process list: up to 300 rows a
+			// report would grow every snapshot many times over.
+			snap := detail
+			snap.ProcessList = nil
+			if snapJSON, err = json.Marshal(snap); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := q.SetHostSecurityLatestDetail(ctx, db.SetHostSecurityLatestDetailParams{HostID: hostID, LatestDetail: detailJSON}); err != nil {
 		return nil, err
 	}
-	if err := saveReportSnapshot(ctx, q, hostID, reportID, rep.CollectedAt, detailJSON, now); err != nil {
+	if err := saveReportSnapshot(ctx, q, hostID, reportID, rep.CollectedAt, snapJSON, now); err != nil {
 		return nil, err
 	}
 	if err := q.UpsertHostSecurityHourly(ctx, db.UpsertHostSecurityHourlyParams{

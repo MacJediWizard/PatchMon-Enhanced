@@ -12,6 +12,40 @@ import (
 	"strings"
 )
 
+// FreeBSD process run states (p_stat in sys/proc.h). SIDL (1, being
+// created by fork) has no letter.
+const (
+	sRun   = 2 // SRUN
+	sSleep = 3 // SSLEEP
+	sStop  = 4 // SSTOP
+	sZomb  = 5 // SZOMB
+	sWait  = 6 // SWAIT: an interrupt thread waiting for work
+	sLock  = 7 // SLOCK: blocked on a lock
+)
+
+// freebsdProcState is the ps(1) letter for a run state: D for a sleep that
+// cannot be interrupted (disk wait), S for any other sleep.
+func freebsdProcState(stat int64, diskWait bool) string {
+	switch stat {
+	case sRun:
+		return "R"
+	case sSleep:
+		if diskWait {
+			return "D"
+		}
+		return "S"
+	case sStop:
+		return "T"
+	case sZomb:
+		return "Z"
+	case sWait:
+		return "W"
+	case sLock:
+		return "L"
+	}
+	return ""
+}
+
 // sockstatRow is one listening socket from FreeBSD's sockstat -l.
 type sockstatRow struct {
 	listener Listener

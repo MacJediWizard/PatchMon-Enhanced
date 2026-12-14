@@ -31,6 +31,7 @@ const FILE_CHANGES = {
 	content: "content",
 	mode: "permissions",
 	owner: "owner",
+	package: "package",
 };
 
 const collectorLabel = (name) =>
@@ -271,6 +272,8 @@ export function CompareResult({ c }) {
 								` (${blank(f.from?.mode)} to ${blank(f.to?.mode)})`}
 							{list(f.changed).includes("owner") &&
 								` (owner ${blank(f.from?.owner)} to ${blank(f.to?.owner)})`}
+							{list(f.changed).includes("package") &&
+								` (package ${blank(f.from?.pkg)} to ${blank(f.to?.pkg)})`}
 						</Changed>
 					))}
 				</Section>

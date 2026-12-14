@@ -138,6 +138,31 @@ export const POSTURES = {
 	},
 };
 
+// Postures that come with a real risk score. The server sends no score for
+// the others (or an out-of-date one), so none is shown.
+export const SCORED_POSTURES = [
+	"HEALTHY",
+	"LOW",
+	"ELEVATED",
+	"HIGH",
+	"CRITICAL",
+];
+
+// postureInfo is the label, tone and explanation for a posture, with a plain
+// fallback for one this version does not know yet.
+export function postureInfo(key) {
+	return POSTURES[key] ?? { label: key, tone: "muted", text: "" };
+}
+
+// riskScoreText is "42 / 100" for a scored posture with a score, else null.
+export function riskScoreText(posture, riskScore) {
+	return SCORED_POSTURES.includes(posture) &&
+		riskScore !== null &&
+		riskScore !== undefined
+		? `${riskScore} / 100`
+		: null;
+}
+
 // Worst first: the order postures are listed in across all hosts.
 export const POSTURE_ORDER = [
 	"CRITICAL",
@@ -350,6 +375,75 @@ export const KEY_SOURCES = {
 	pinned: {
 		label: "Pinned",
 		help: "Always treated as normal, and kept even if it goes away for a while.",
+	},
+};
+
+// Where each watched file stands, most urgent first (the server's
+// FileState values).
+export const FILE_STATES = {
+	world_writable: {
+		label: "Anyone can edit",
+		tone: "bad",
+		help: "Every user on the host can change this file. Tighten its permissions.",
+	},
+	changed: {
+		label: "Changed",
+		tone: "warn",
+		help: "Its content changed and nobody has reviewed it yet.",
+	},
+	perm_changed: {
+		label: "Permissions changed",
+		tone: "warn",
+		help: "Its permissions or owner changed and nobody has reviewed it yet.",
+	},
+	pinned: {
+		label: "Pinned",
+		tone: "info",
+		help: "This content is pinned as normal.",
+	},
+	accepted: {
+		label: "Accepted",
+		tone: "good",
+		help: "Someone marked this content as normal.",
+	},
+	learned: {
+		label: "Learned",
+		tone: "good",
+		help: "This content was seen while PatchMon was learning the host.",
+	},
+	new: {
+		label: "Not in baseline yet",
+		tone: "muted",
+		help: "PatchMon has not recorded this content as normal yet.",
+	},
+};
+
+// Where each listening port stands (the server's ListenerState values).
+export const LISTENER_STATES = {
+	new: {
+		label: "New",
+		tone: "warn",
+		help: "Not on this host's known-good list.",
+	},
+	expected: {
+		label: "Expected",
+		tone: "good",
+		help: "On the known-good list. If it stops listening, PatchMon tells you.",
+	},
+	known: {
+		label: "Known",
+		tone: "muted",
+		help: "On the known-good list. A random port, or the host is still learning, so it is fine if it goes away.",
+	},
+	pending: {
+		label: "Not seen lately",
+		tone: "warn",
+		help: "An expected port missing from the latest reports. PatchMon raises an event if it stays away.",
+	},
+	missing: {
+		label: "Missing",
+		tone: "bad",
+		help: "An expected port that has stopped listening.",
 	},
 };
 

@@ -19,6 +19,9 @@ func TestApiTokenAllowsMobileRoutes(t *testing.T) {
 		"GET /alerts",
 		"GET /hosts/{hostId}/security/extra-paths",
 		"GET /hosts/{hostId}/security/files",
+		"GET /hosts/{hostId}/security/listeners",
+		"GET /hosts/{hostId}/security/processes",
+		"GET /hosts/{hostId}/security/audit-timeline",
 		"POST /hosts/{hostId}/security/events/{eventId}/stop-expecting",
 	} {
 		method, pattern, _ := strings.Cut(r, " ")
