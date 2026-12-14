@@ -218,6 +218,8 @@ type Querier interface {
 	CountUsersByRole(ctx context.Context, role string) (int64, error)
 	CountVolumes(ctx context.Context, arg CountVolumesParams) (int32, error)
 	CountVolumesByHostID(ctx context.Context, hostID string) (int32, error)
+	// Hosts whose watchdog is on; host_id narrows it to one host.
+	CountWatchedHosts(ctx context.Context, hostID *string) (int32, error)
 	// Counts pending Windows Updates for a host (for dashboard/stats).
 	CountWindowsUpdatesByHostID(ctx context.Context, hostID string) (CountWindowsUpdatesByHostIDRow, error)
 	CreateAlert(ctx context.Context, arg CreateAlertParams) (Alert, error)
@@ -291,6 +293,8 @@ type Querier interface {
 	DeleteOldHostSecurityConfigDiffs(ctx context.Context, createdAt pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error)
 	DeleteOldHostSecurityPeers(ctx context.Context) (int64, error)
+	// Batched: snapshots of hosts that stopped reporting, past the history days.
+	DeleteOldHostSecurityReportDetails(ctx context.Context, arg DeleteOldHostSecurityReportDetailsParams) (int64, error)
 	// Batched: reports are the largest security table (one row per host every
 	// five minutes).
 	DeleteOldHostSecurityReports(ctx context.Context, arg DeleteOldHostSecurityReportsParams) (int64, error)
@@ -466,6 +470,7 @@ type Querier interface {
 	GetHostSecurityEvent(ctx context.Context, arg GetHostSecurityEventParams) (HostSecurityEvent, error)
 	GetHostSecurityEventsByIDs(ctx context.Context, ids []string) ([]HostSecurityEvent, error)
 	GetHostSecurityExtraPaths(ctx context.Context, id string) ([]byte, error)
+	GetHostSecurityHistoryReport(ctx context.Context, arg GetHostSecurityHistoryReportParams) (GetHostSecurityHistoryReportRow, error)
 	// Host security watchdog (000067).
 	GetHostSecuritySalt(ctx context.Context, hostID string) (HostSecuritySalt, error)
 	// effective_interval_s is the host's own interval, else the global one, else 300.
@@ -563,6 +568,9 @@ type Querier interface {
 	// Fleet-wide extra watched paths. No settings row means none.
 	GetSecurityExtraConfigPaths(ctx context.Context) ([]byte, error)
 	GetSecurityIncident(ctx context.Context, id string) (GetSecurityIncidentRow, error)
+	GetSecurityPeerIPKey(ctx context.Context) ([]byte, error)
+	// No settings row means full.
+	GetSecurityPeerIPStorage(ctx context.Context) (string, error)
 	// Scoring and baseline tuning. No settings row means the defaults (ErrNoRows).
 	GetSecurityTuning(ctx context.Context) (GetSecurityTuningRow, error)
 	GetSessionAuthState(ctx context.Context, arg GetSessionAuthStateParams) (GetSessionAuthStateRow, error)
@@ -616,6 +624,10 @@ type Querier interface {
 	InsertHostRepository(ctx context.Context, arg InsertHostRepositoryParams) error
 	InsertHostSecurityConfigDiff(ctx context.Context, arg InsertHostSecurityConfigDiffParams) error
 	InsertHostSecurityReport(ctx context.Context, arg InsertHostSecurityReportParams) error
+	// The history snapshot of one report: the latest detail as just stored, and
+	// the host's listeners, watched files and open events (newest 200) after the
+	// report was read. Times are UTC RFC 3339.
+	InsertHostSecurityReportDetail(ctx context.Context, arg InsertHostSecurityReportDetailParams) error
 	InsertHostSecuritySaltIfMissing(ctx context.Context, arg InsertHostSecuritySaltIfMissingParams) (HostSecuritySalt, error)
 	InsertJobHistory(ctx context.Context, arg InsertJobHistoryParams) error
 	InsertNotificationDeliveryLog(ctx context.Context, arg InsertNotificationDeliveryLogParams) (NotificationDeliveryLog, error)
@@ -623,6 +635,8 @@ type Querier interface {
 	InsertReleaseNotesAcceptance(ctx context.Context, arg InsertReleaseNotesAcceptanceParams) (string, error)
 	InsertScheduledReportRun(ctx context.Context, arg InsertScheduledReportRunParams) (ScheduledReportRun, error)
 	InsertSecurityAIReview(ctx context.Context, arg InsertSecurityAIReviewParams) error
+	// The first writer wins; every caller then reads the stored key.
+	InsertSecurityPeerIPKey(ctx context.Context, key []byte) error
 	InsertSystemStatistics(ctx context.Context, arg InsertSystemStatisticsParams) error
 	// Persists a single agent activity row for the per-host Agent Activity feed.
 	// report_type discriminates 'full' / 'partial' / 'ping' / 'docker' / 'compliance'.
@@ -667,6 +681,9 @@ type Querier interface {
 	ListDockerHostsPaginated(ctx context.Context, arg ListDockerHostsPaginatedParams) ([]ListDockerHostsPaginatedRow, error)
 	ListDockerImageChecksByHost(ctx context.Context, hostID string) ([]ListDockerImageChecksByHostRow, error)
 	ListExistingHostApiIDs(ctx context.Context, dollar_1 []string) ([]string, error)
+	// Up to per_scan failed critical, high and medium rules of each
+	// scan, worst first.
+	ListFailedRulesForScans(ctx context.Context, arg ListFailedRulesForScansParams) ([]ListFailedRulesForScansRow, error)
 	// Which of the given addresses failed logins on at least min_hosts watched
 	// hosts since the given time. Counts hosts the same way as ListFleetAttackers.
 	ListFleetAttackerIPsAmong(ctx context.Context, arg ListFleetAttackerIPsAmongParams) ([]string, error)
@@ -687,6 +704,9 @@ type Querier interface {
 	ListFleetSecurityHosts(ctx context.Context) ([]ListFleetSecurityHostsRow, error)
 	// Risk and activity across every host, in hour or day buckets.
 	ListFleetSecurityTrend(ctx context.Context, arg ListFleetSecurityTrendParams) ([]ListFleetSecurityTrendRow, error)
+	// Peers whose address is still stored in full (redacted ones carry '#'),
+	// in key order after the given row so a caller can page through them.
+	ListFullHostSecurityPeers(ctx context.Context, arg ListFullHostSecurityPeersParams) ([]ListFullHostSecurityPeersRow, error)
 	// For each group with at least 3 active hosts of one OS: per host, the
 	// config files whose content differs from the version most of those hosts
 	// have. A file counts only when at least 3 hosts report it and more than half
@@ -722,6 +742,9 @@ type Querier interface {
 	ListHostSecurityConfigDiffsInWindow(ctx context.Context, arg ListHostSecurityConfigDiffsInWindowParams) ([]ListHostSecurityConfigDiffsInWindowRow, error)
 	ListHostSecurityEvents(ctx context.Context, arg ListHostSecurityEventsParams) ([]HostSecurityEvent, error)
 	ListHostSecurityFileAttrs(ctx context.Context, hostID string) ([]ListHostSecurityFileAttrsRow, error)
+	// Newest first; before (exclusive) pages back. Reports older than the
+	// history days have no snapshot but keep their summary.
+	ListHostSecurityHistory(ctx context.Context, arg ListHostSecurityHistoryParams) ([]ListHostSecurityHistoryRow, error)
 	ListHostSecurityHourly(ctx context.Context, arg ListHostSecurityHourlyParams) ([]HostSecurityHourly, error)
 	ListHostSecurityListeners(ctx context.Context, hostID string) ([]ListHostSecurityListenersRow, error)
 	ListHostSecurityListenersOnPort(ctx context.Context, arg ListHostSecurityListenersOnPortParams) ([]ListHostSecurityListenersOnPortRow, error)
@@ -741,9 +764,15 @@ type Querier interface {
 	ListHostsSecurityPendingSince(ctx context.Context, arg ListHostsSecurityPendingSinceParams) ([]ListHostsSecurityPendingSinceRow, error)
 	ListImages(ctx context.Context, arg ListImagesParams) ([]DockerImage, error)
 	ListJobHistoryByApiID(ctx context.Context, arg ListJobHistoryByApiIDParams) ([]JobHistory, error)
+	// The newest completed OpenSCAP scan of each host, for the AI's context.
+	ListLatestOpenSCAPScansForHosts(ctx context.Context, hostIds []string) ([]ListLatestOpenSCAPScansForHostsRow, error)
 	// Learned hosts that reported since the given time, with their latest report.
 	ListLearnedSecurityHostsForReview(ctx context.Context, since pgtype.Timestamp) ([]ListLearnedSecurityHostsForReviewRow, error)
 	ListMobileDevicesForUser(ctx context.Context, userID string) ([]ListMobileDevicesForUserRow, error)
+	// The addresses among addrs that a monitored host has as its primary IP or
+	// on an interface. Redacted peer storage keeps these in full: they are on
+	// the hosts rows already.
+	ListMonitoredAddressesAmong(ctx context.Context, addrs []string) ([]string, error)
 	ListNeedingUpdates(ctx context.Context) ([]ListNeedingUpdatesRow, error)
 	ListNetworks(ctx context.Context, arg ListNetworksParams) ([]DockerNetwork, error)
 	ListNotificationDeliveryLog(ctx context.Context, arg ListNotificationDeliveryLogParams) ([]NotificationDeliveryLog, error)
@@ -800,6 +829,9 @@ type Querier interface {
 	ListScheduledReportsDue(ctx context.Context, nextRunAt pgtype.Timestamp) ([]ScheduledReport, error)
 	// Open observations newest first; dismissed ones too when asked.
 	ListSecurityAIReviews(ctx context.Context, arg ListSecurityAIReviewsParams) ([]ListSecurityAIReviewsRow, error)
+	// Hosts a check-now request can reach: the watchdog is on, and the host is
+	// one of host_ids, or any host when all_hosts.
+	ListSecurityCheckTargets(ctx context.Context, arg ListSecurityCheckTargetsParams) ([]ListSecurityCheckTargetsRow, error)
 	// Open incidents, then those resolved since the given time, newest first.
 	// host_names line up with host_ids; a deleted host shows its id.
 	ListSecurityIncidents(ctx context.Context, arg ListSecurityIncidentsParams) ([]ListSecurityIncidentsRow, error)
@@ -819,6 +851,11 @@ type Querier interface {
 	ListUserApiTokens(ctx context.Context, userID string) ([]ListUserApiTokensRow, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error)
 	ListVolumes(ctx context.Context, arg ListVolumesParams) ([]DockerVolume, error)
+	// Watchdog findings of the given types per watched host: events still open or
+	// seen since the cut-off. host_id narrows it to one host.
+	ListWatchdogEvidenceEvents(ctx context.Context, arg ListWatchdogEvidenceEventsParams) ([]ListWatchdogEvidenceEventsRow, error)
+	// Watched hosts whose latest score carries one of the given factor codes.
+	ListWatchdogEvidenceFactors(ctx context.Context, arg ListWatchdogEvidenceFactorsParams) ([]ListWatchdogEvidenceFactorsRow, error)
 	LockAdminSet(ctx context.Context) error
 	// Serialises reports from one host so baselines are updated one at a time.
 	LockHostForSecurityIngest(ctx context.Context, id string) (string, error)
@@ -849,6 +886,9 @@ type Querier interface {
 	MarkValidationApproved(ctx context.Context, arg MarkValidationApprovedParams) (int64, error)
 	// Keeps the newest 50 scores per host and profile.
 	PruneComplianceScoreHistory(ctx context.Context, arg PruneComplianceScoreHistoryParams) error
+	// rows: [{host_id, exe, raddr, rport, new_raddr}]. Moves each full-address
+	// row to its redacted address, merging with a row already there.
+	RedactHostSecurityPeers(ctx context.Context, rows []byte) (int64, error)
 	RefreshHostSecurityBaselineKey(ctx context.Context, arg RefreshHostSecurityBaselineKeyParams) (int64, error)
 	// Keeps a check's learned keys alive while it reports "unchanged" (hash
 	// only): the accepted hash means every key is still there. Only rows not
@@ -906,6 +946,9 @@ type Querier interface {
 	// indicator, without opening a new one.
 	TouchOpenSecurityIncident(ctx context.Context, arg TouchOpenSecurityIncidentParams) (int64, error)
 	TouchTrustedDeviceLastUsed(ctx context.Context, arg TouchTrustedDeviceLastUsedParams) error
+	// Keeps the host's snapshots inside the history settings: newer than
+	// security_history_days and at most security_history_max of them.
+	TrimHostSecurityReportDetails(ctx context.Context, arg TrimHostSecurityReportDetailsParams) (int64, error)
 	UpdateAICommandPolicy(ctx context.Context, arg UpdateAICommandPolicyParams) (int64, error)
 	// Writes only the AI columns, so saving AI settings cannot touch any other
 	// setting.

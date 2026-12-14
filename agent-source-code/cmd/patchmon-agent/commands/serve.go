@@ -503,6 +503,8 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 			case "refresh_integration_status":
 				logger.Info("Refreshing integration status on server request...")
 				go reportIntegrationStatus(ctx)
+			case "security_check_now":
+				requestSecurityCheckNow()
 			case "docker_inventory_refresh":
 				logger.Info("Refreshing Docker inventory on server request...")
 				go refreshDockerInventory(ctx)
@@ -1960,6 +1962,9 @@ func connectOnce(out chan<- wsMsg, backoff *time.Duration) (connected bool, err 
 		case "refresh_integration_status":
 			logger.Info("refresh_integration_status received")
 			dispatchWSMessage(out, wsMsg{kind: "refresh_integration_status"})
+		case "security_check_now":
+			logger.Info("security_check_now received")
+			dispatchWSMessage(out, wsMsg{kind: "security_check_now"})
 		case "docker_inventory_refresh":
 			logger.Info("docker_inventory_refresh received")
 			dispatchWSMessage(out, wsMsg{kind: "docker_inventory_refresh"})

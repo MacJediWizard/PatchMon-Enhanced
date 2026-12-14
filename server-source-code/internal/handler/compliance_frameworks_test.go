@@ -26,9 +26,25 @@ const (
 )
 
 type fakeFrameworkInputs struct {
-	byType map[string]*store.FrameworkInputs
-	err    error
-	calls  []string
+	byType   map[string]*store.FrameworkInputs
+	err      error
+	calls    []string
+	watchdog *store.WatchdogEvidence
+	wdErr    error
+	wdHost   *string
+	wdSince  time.Time
+}
+
+func (f *fakeFrameworkInputs) LoadWatchdogEvidence(_ context.Context, hostID *string, since time.Time) (*store.WatchdogEvidence, error) {
+	f.calls = append(f.calls, "watchdog")
+	f.wdHost, f.wdSince = hostID, since
+	if f.wdErr != nil {
+		return nil, f.wdErr
+	}
+	if f.watchdog == nil {
+		return &store.WatchdogEvidence{Since: since, Signals: map[string]store.WatchdogSignalEvidence{}}, nil
+	}
+	return f.watchdog, nil
 }
 
 func (f *fakeFrameworkInputs) LoadFrameworkInputs(_ context.Context, profileType string, hostID *string) (*store.FrameworkInputs, error) {

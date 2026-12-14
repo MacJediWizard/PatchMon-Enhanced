@@ -155,6 +155,9 @@ CREATE TABLE IF NOT EXISTS settings (
     security_interval_s INTEGER NOT NULL DEFAULT 300 CHECK (security_interval_s BETWEEN 60 AND 3600),
     ai_policy_level TEXT NOT NULL DEFAULT 'normal' CHECK (ai_policy_level IN ('strict', 'normal', 'permissive')),
     ai_command_allowlist JSONB NOT NULL DEFAULT '[]',
+    security_history_days INTEGER NOT NULL DEFAULT 7 CONSTRAINT settings_security_history_days_check CHECK (security_history_days BETWEEN 1 AND 30),
+    security_history_max INTEGER NOT NULL DEFAULT 500 CONSTRAINT settings_security_history_max_check CHECK (security_history_max BETWEEN 10 AND 2000),
+    security_peer_ip_storage TEXT NOT NULL DEFAULT 'full' CONSTRAINT settings_security_peer_ip_storage_check CHECK (security_peer_ip_storage IN ('full', 'redacted')),
     CONSTRAINT settings_security_bands_check CHECK (1 <= security_band_elevated AND security_band_elevated < security_band_high
         AND security_band_high < security_band_critical AND security_band_critical <= 100),
     CONSTRAINT settings_security_risk_alert_check CHECK (1 <= security_risk_clear AND security_risk_clear < security_risk_fire AND security_risk_fire <= 100)
@@ -1302,4 +1305,23 @@ CREATE TABLE IF NOT EXISTS host_security_file_attrs (
     mtime TIMESTAMP(3),
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (host_id, kind, path)
+);
+
+-- 000083: per-report history snapshots and the server-only peer address key.
+CREATE TABLE IF NOT EXISTS host_security_report_details (
+    report_id TEXT PRIMARY KEY REFERENCES host_security_reports(id) ON DELETE CASCADE,
+    host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    collected_at TIMESTAMP(3) NOT NULL,
+    received_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    detail JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_host_security_report_details_host
+    ON host_security_report_details (host_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_host_security_report_details_received
+    ON host_security_report_details (received_at);
+
+CREATE TABLE IF NOT EXISTS security_peer_ip_key (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    key BYTEA NOT NULL,
+    created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

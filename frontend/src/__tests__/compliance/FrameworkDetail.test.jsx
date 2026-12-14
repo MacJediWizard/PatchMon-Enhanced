@@ -155,6 +155,34 @@ describe("FrameworkDetail", () => {
 		expect(document.body.textContent).not.toMatch(/compliant/i);
 	});
 
+	it("badges controls with watchdog findings", async () => {
+		const [ac, ia] = frameworkDetail.controls;
+		complianceAPI.getFramework.mockResolvedValue({
+			...frameworkDetail,
+			watchdog: { window_days: 30, watched_hosts: 2 },
+			controls: [
+				{ ...ac, watchdog: { signals: 3, open: 2, total: 5 } },
+				{ ...ia, watchdog: { signals: 1, open: 0, total: 1 } },
+			],
+		});
+		show("/compliance/frameworks/cmmc_l2?status=failing");
+		expect(
+			await screen.findByText("2 open watchdog findings"),
+		).toBeInTheDocument();
+		expect(screen.getByText("1 recent watchdog finding")).toBeInTheDocument();
+	});
+
+	it("shows no badge for a control without findings", async () => {
+		const [ac] = frameworkDetail.controls;
+		complianceAPI.getFramework.mockResolvedValue({
+			...frameworkDetail,
+			controls: [{ ...ac, watchdog: { signals: 3, open: 0, total: 0 } }],
+		});
+		show("/compliance/frameworks/cmmc_l2?status=failing");
+		await screen.findByText("AC.L2-3.1.1");
+		expect(screen.queryByText(/watchdog finding/)).not.toBeInTheDocument();
+	});
+
 	it("shows not found for an unknown framework", async () => {
 		complianceAPI.getFramework.mockRejectedValue({ response: { status: 404 } });
 		show("/compliance/frameworks/nope");

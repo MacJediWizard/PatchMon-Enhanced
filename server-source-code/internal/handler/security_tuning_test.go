@@ -43,7 +43,7 @@ func TestSecurityTuningEndpoints(t *testing.T) {
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &old) != nil || old.IntervalS == 0 {
 		t.Fatalf("get: %d %s", w.Code, w.Body)
 	}
-	for _, k := range []string{"ewma_alpha", "anomaly_sigmas", "band_elevated", "band_high", "band_critical", "risk_fire", "risk_clear", "interval_s"} {
+	for _, k := range []string{"ewma_alpha", "anomaly_sigmas", "band_elevated", "band_high", "band_critical", "risk_fire", "risk_clear", "interval_s", "history_days", "history_max", "peer_ip_storage"} {
 		if !strings.Contains(w.Body.String(), `"`+k+`":`) {
 			t.Errorf("GET has no %s: %s", k, w.Body)
 		}
@@ -52,13 +52,13 @@ func TestSecurityTuningEndpoints(t *testing.T) {
 	t.Cleanup(func() { do(r, http.MethodPut, "/settings/security/tuning", string(oldBody), nil) })
 
 	// A partial body keeps the other fields.
-	w = do(r, http.MethodPut, "/settings/security/tuning", `{"anomaly_sigmas":4,"interval_s":600}`, nil)
+	w = do(r, http.MethodPut, "/settings/security/tuning", `{"anomaly_sigmas":4,"interval_s":600,"history_days":14,"history_max":100}`, nil)
 	if w.Code == http.StatusConflict {
 		t.Skip("no settings row in this database")
 	}
 	var got store.SecurityTuning
 	want := old
-	want.AnomalySigmas, want.IntervalS = 4, 600
+	want.AnomalySigmas, want.IntervalS, want.HistoryDays, want.HistoryMax = 4, 600, 14, 100
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got != want {
 		t.Fatalf("put: %d %s", w.Code, w.Body)
 	}
@@ -80,6 +80,10 @@ func TestSecurityTuningEndpoints(t *testing.T) {
 		`{"band_elevated":20,"band_high":20}`:       "band_high",
 		`{"risk_fire":"high"}`:                      "risk_fire",
 		`{"anomaly_sigmas":1,"interval_s":"never"}`: "interval_s",
+		`{"history_days":31}`:                       "history_days",
+		`{"history_max":5}`:                         "history_max",
+		`{"peer_ip_storage":"hashed"}`:              "peer_ip_storage",
+		`{"peer_ip_storage":1}`:                     "peer_ip_storage",
 	} {
 		w := do(r, http.MethodPut, "/settings/security/tuning", body, nil)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), field) {

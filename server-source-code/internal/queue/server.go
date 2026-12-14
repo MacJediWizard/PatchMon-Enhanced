@@ -131,6 +131,7 @@ func Mux(opts MuxOpts) *asynq.ServeMux {
 	aiInsights := NewAIInsights(db, opts.PoolCache, redisCmdable(opts.RDB), opts.QueueClient, opts.Emit, ai.NewService(opts.Enc), log)
 	mux.Handle(TypeReportNow, wrap(TypeReportNow, NewReportNowHandler(registry, db, opts.PoolCache, log)))
 	mux.Handle(TypeRefreshIntegrationStatus, wrap(TypeRefreshIntegrationStatus, NewRefreshIntegrationStatusHandler(registry, db, opts.PoolCache, log)))
+	mux.Handle(TypeSecurityCheckNow, wrap(TypeSecurityCheckNow, NewSecurityCheckNowHandler(registry, db, opts.PoolCache, log)))
 	mux.Handle(TypeDockerInventoryRefresh, wrap(TypeDockerInventoryRefresh, NewDockerInventoryRefreshHandler(registry, db, opts.PoolCache, log)))
 	mux.Handle(TypeUpdateAgent, wrap(TypeUpdateAgent, NewUpdateAgentHandler(registry, db, opts.PoolCache, log)))
 	dbResolver := &hostctx.DBResolver{Default: db}

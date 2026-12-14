@@ -44,6 +44,7 @@ const REPORT_TYPE_OPTIONS = [
 const COMMON_JOB_OPTIONS = [
 	{ value: "report_now", label: "Report Now" },
 	{ value: "refresh_integration_status", label: "Refresh Integration Status" },
+	{ value: "security_check_now", label: "Security Check Now" },
 	{ value: "docker_inventory_refresh", label: "Docker Inventory Refresh" },
 	{ value: "update_agent", label: "Agent Update" },
 	{ value: "run_scan", label: "Compliance Scan" },

@@ -119,6 +119,19 @@ func (q *Queries) CountOtherHostsWithBaselineKey(ctx context.Context, arg CountO
 	return i, err
 }
 
+const countWatchedHosts = `-- name: CountWatchedHosts :one
+SELECT COUNT(*)::INTEGER FROM hosts
+WHERE security_enabled AND ($1::TEXT IS NULL OR id = $1::TEXT)
+`
+
+// Hosts whose watchdog is on; host_id narrows it to one host.
+func (q *Queries) CountWatchedHosts(ctx context.Context, hostID *string) (int32, error) {
+	row := q.db.QueryRow(ctx, countWatchedHosts, hostID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const deleteHostSecurityBaselineKey = `-- name: DeleteHostSecurityBaselineKey :execrows
 DELETE FROM host_security_baseline_keys WHERE host_id = $1 AND kind = $2 AND key = $3
 `
@@ -232,6 +245,28 @@ DELETE FROM host_security_hourly WHERE hour < $1
 
 func (q *Queries) DeleteOldHostSecurityHourly(ctx context.Context, hour pgtype.Timestamp) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteOldHostSecurityHourly, hour)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteOldHostSecurityReportDetails = `-- name: DeleteOldHostSecurityReportDetails :execrows
+DELETE FROM host_security_report_details WHERE report_id IN (
+    SELECT d.report_id FROM host_security_report_details d
+    WHERE d.received_at < $1::TIMESTAMP - make_interval(days => COALESCE((SELECT st.security_history_days FROM settings st LIMIT 1), 7))
+    LIMIT $2::INT
+)
+`
+
+type DeleteOldHostSecurityReportDetailsParams struct {
+	Now        pgtype.Timestamp `json:"now"`
+	BatchLimit int32            `json:"batch_limit"`
+}
+
+// Batched: snapshots of hosts that stopped reporting, past the history days.
+func (q *Queries) DeleteOldHostSecurityReportDetails(ctx context.Context, arg DeleteOldHostSecurityReportDetailsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldHostSecurityReportDetails, arg.Now, arg.BatchLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -514,6 +549,54 @@ func (q *Queries) GetHostSecurityExtraPaths(ctx context.Context, id string) ([]b
 	return security_extra_paths, err
 }
 
+const getHostSecurityHistoryReport = `-- name: GetHostSecurityHistoryReport :one
+SELECT r.id, r.collected_at, r.received_at, r.risk_score, r.posture, r.coverage_ok, r.coverage_total,
+       r.factors, r.collector_status, r.metrics, r.collector_reasons, d.detail
+FROM host_security_reports r
+LEFT JOIN host_security_report_details d ON d.report_id = r.id
+WHERE r.host_id = $1::TEXT AND r.id = $2::TEXT
+`
+
+type GetHostSecurityHistoryReportParams struct {
+	HostID string `json:"host_id"`
+	ID     string `json:"id"`
+}
+
+type GetHostSecurityHistoryReportRow struct {
+	ID               string           `json:"id"`
+	CollectedAt      pgtype.Timestamp `json:"collected_at"`
+	ReceivedAt       pgtype.Timestamp `json:"received_at"`
+	RiskScore        *int32           `json:"risk_score"`
+	Posture          string           `json:"posture"`
+	CoverageOk       int32            `json:"coverage_ok"`
+	CoverageTotal    int32            `json:"coverage_total"`
+	Factors          []byte           `json:"factors"`
+	CollectorStatus  []byte           `json:"collector_status"`
+	Metrics          []byte           `json:"metrics"`
+	CollectorReasons []byte           `json:"collector_reasons"`
+	Detail           []byte           `json:"detail"`
+}
+
+func (q *Queries) GetHostSecurityHistoryReport(ctx context.Context, arg GetHostSecurityHistoryReportParams) (GetHostSecurityHistoryReportRow, error) {
+	row := q.db.QueryRow(ctx, getHostSecurityHistoryReport, arg.HostID, arg.ID)
+	var i GetHostSecurityHistoryReportRow
+	err := row.Scan(
+		&i.ID,
+		&i.CollectedAt,
+		&i.ReceivedAt,
+		&i.RiskScore,
+		&i.Posture,
+		&i.CoverageOk,
+		&i.CoverageTotal,
+		&i.Factors,
+		&i.CollectorStatus,
+		&i.Metrics,
+		&i.CollectorReasons,
+		&i.Detail,
+	)
+	return i, err
+}
+
 const getHostSecuritySalt = `-- name: GetHostSecuritySalt :one
 
 SELECT host_id, salt_id, salt, created_at FROM host_security_salts WHERE host_id = $1
@@ -743,9 +826,33 @@ func (q *Queries) GetSecurityIncident(ctx context.Context, id string) (GetSecuri
 	return i, err
 }
 
+const getSecurityPeerIPKey = `-- name: GetSecurityPeerIPKey :one
+SELECT key FROM security_peer_ip_key WHERE id = 1
+`
+
+func (q *Queries) GetSecurityPeerIPKey(ctx context.Context) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getSecurityPeerIPKey)
+	var key []byte
+	err := row.Scan(&key)
+	return key, err
+}
+
+const getSecurityPeerIPStorage = `-- name: GetSecurityPeerIPStorage :one
+SELECT COALESCE((SELECT security_peer_ip_storage FROM settings LIMIT 1), 'full')::TEXT AS mode
+`
+
+// No settings row means full.
+func (q *Queries) GetSecurityPeerIPStorage(ctx context.Context) (string, error) {
+	row := q.db.QueryRow(ctx, getSecurityPeerIPStorage)
+	var mode string
+	err := row.Scan(&mode)
+	return mode, err
+}
+
 const getSecurityTuning = `-- name: GetSecurityTuning :one
 SELECT security_ewma_alpha, security_anomaly_sigmas, security_band_elevated, security_band_high, security_band_critical,
-       security_risk_fire, security_risk_clear, security_interval_s
+       security_risk_fire, security_risk_clear, security_interval_s,
+       security_history_days, security_history_max, security_peer_ip_storage
 FROM settings LIMIT 1
 `
 
@@ -758,6 +865,9 @@ type GetSecurityTuningRow struct {
 	SecurityRiskFire      int32   `json:"security_risk_fire"`
 	SecurityRiskClear     int32   `json:"security_risk_clear"`
 	SecurityIntervalS     int32   `json:"security_interval_s"`
+	SecurityHistoryDays   int32   `json:"security_history_days"`
+	SecurityHistoryMax    int32   `json:"security_history_max"`
+	SecurityPeerIpStorage string  `json:"security_peer_ip_storage"`
 }
 
 // Scoring and baseline tuning. No settings row means the defaults (ErrNoRows).
@@ -773,6 +883,9 @@ func (q *Queries) GetSecurityTuning(ctx context.Context) (GetSecurityTuningRow, 
 		&i.SecurityRiskFire,
 		&i.SecurityRiskClear,
 		&i.SecurityIntervalS,
+		&i.SecurityHistoryDays,
+		&i.SecurityHistoryMax,
+		&i.SecurityPeerIpStorage,
 	)
 	return i, err
 }
@@ -858,6 +971,48 @@ func (q *Queries) InsertHostSecurityReport(ctx context.Context, arg InsertHostSe
 	return err
 }
 
+const insertHostSecurityReportDetail = `-- name: InsertHostSecurityReportDetail :exec
+INSERT INTO host_security_report_details (report_id, host_id, collected_at, detail)
+SELECT $1::TEXT, $2::TEXT, $3::TIMESTAMP, jsonb_build_object(
+    'latest', $4::JSONB,
+    'listeners', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('proto', l.proto, 'addr', l.addr, 'port', l.port, 'proc', l.proc, 'pkg', l.pkg)
+                         ORDER BY l.proto, l.port, l.addr)
+        FROM host_security_listeners l WHERE l.host_id = $2::TEXT), '[]'::JSONB),
+    'files', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('kind', f.kind, 'path', f.path, 'sha256', f.sha256, 'mode', f.mode, 'owner', f.owner)
+                         ORDER BY f.kind, f.path)
+        FROM host_security_file_attrs f WHERE f.host_id = $2::TEXT), '[]'::JSONB),
+    'events', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('id', e.id, 'type', e.type, 'severity', e.severity, 'evidence', e.evidence,
+                         'first_seen', to_char(e.first_seen, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+                         ORDER BY e.first_seen DESC, e.id)
+        FROM (SELECT id, type, severity, evidence, first_seen FROM host_security_events
+              WHERE host_id = $2::TEXT AND resolved_at IS NULL
+              ORDER BY first_seen DESC, id LIMIT 200) e), '[]'::JSONB)
+)
+`
+
+type InsertHostSecurityReportDetailParams struct {
+	ReportID    string           `json:"report_id"`
+	HostID      string           `json:"host_id"`
+	CollectedAt pgtype.Timestamp `json:"collected_at"`
+	Latest      []byte           `json:"latest"`
+}
+
+// The history snapshot of one report: the latest detail as just stored, and
+// the host's listeners, watched files and open events (newest 200) after the
+// report was read. Times are UTC RFC 3339.
+func (q *Queries) InsertHostSecurityReportDetail(ctx context.Context, arg InsertHostSecurityReportDetailParams) error {
+	_, err := q.db.Exec(ctx, insertHostSecurityReportDetail,
+		arg.ReportID,
+		arg.HostID,
+		arg.CollectedAt,
+		arg.Latest,
+	)
+	return err
+}
+
 const insertHostSecuritySaltIfMissing = `-- name: InsertHostSecuritySaltIfMissing :one
 INSERT INTO host_security_salts (host_id, salt_id, salt, created_at)
 VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
@@ -881,6 +1036,16 @@ func (q *Queries) InsertHostSecuritySaltIfMissing(ctx context.Context, arg Inser
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const insertSecurityPeerIPKey = `-- name: InsertSecurityPeerIPKey :exec
+INSERT INTO security_peer_ip_key (id, key) VALUES (1, $1::BYTEA) ON CONFLICT (id) DO NOTHING
+`
+
+// The first writer wins; every caller then reads the stored key.
+func (q *Queries) InsertSecurityPeerIPKey(ctx context.Context, key []byte) error {
+	_, err := q.db.Exec(ctx, insertSecurityPeerIPKey, key)
+	return err
 }
 
 const listFleetAttackerIPsAmong = `-- name: ListFleetAttackerIPsAmong :many
@@ -1285,6 +1450,62 @@ func (q *Queries) ListFleetSecurityTrend(ctx context.Context, arg ListFleetSecur
 			&i.AuthFailures,
 			&i.Events,
 			&i.Hosts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFullHostSecurityPeers = `-- name: ListFullHostSecurityPeers :many
+SELECT host_id, exe, raddr, rport FROM host_security_peers
+WHERE position('#' IN raddr) = 0
+  AND (host_id, exe, raddr, rport) > ($1::TEXT, $2::TEXT, $3::TEXT, $4::INT)
+ORDER BY host_id, exe, raddr, rport
+LIMIT $5::INT
+`
+
+type ListFullHostSecurityPeersParams struct {
+	AfterHost  string `json:"after_host"`
+	AfterExe   string `json:"after_exe"`
+	AfterRaddr string `json:"after_raddr"`
+	AfterRport int32  `json:"after_rport"`
+	RowLimit   int32  `json:"row_limit"`
+}
+
+type ListFullHostSecurityPeersRow struct {
+	HostID string `json:"host_id"`
+	Exe    string `json:"exe"`
+	Raddr  string `json:"raddr"`
+	Rport  int32  `json:"rport"`
+}
+
+// Peers whose address is still stored in full (redacted ones carry '#'),
+// in key order after the given row so a caller can page through them.
+func (q *Queries) ListFullHostSecurityPeers(ctx context.Context, arg ListFullHostSecurityPeersParams) ([]ListFullHostSecurityPeersRow, error) {
+	rows, err := q.db.Query(ctx, listFullHostSecurityPeers,
+		arg.AfterHost,
+		arg.AfterExe,
+		arg.AfterRaddr,
+		arg.AfterRport,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFullHostSecurityPeersRow
+	for rows.Next() {
+		var i ListFullHostSecurityPeersRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.Exe,
+			&i.Raddr,
+			&i.Rport,
 		); err != nil {
 			return nil, err
 		}
@@ -1730,6 +1951,71 @@ func (q *Queries) ListHostSecurityFileAttrs(ctx context.Context, hostID string) 
 	return items, nil
 }
 
+const listHostSecurityHistory = `-- name: ListHostSecurityHistory :many
+SELECT r.id, r.collected_at, r.received_at, r.risk_score, r.posture, r.coverage_ok, r.coverage_total,
+       jsonb_array_length(r.factors)::INT AS factor_count,
+       (d.report_id IS NOT NULL)::BOOLEAN AS has_detail,
+       COALESCE(jsonb_array_length(d.detail->'events'), 0)::INT AS open_events
+FROM host_security_reports r
+LEFT JOIN host_security_report_details d ON d.report_id = r.id
+WHERE r.host_id = $1::TEXT
+  AND ($2::TIMESTAMP IS NULL OR r.received_at < $2::TIMESTAMP)
+ORDER BY r.received_at DESC, r.id DESC
+LIMIT $3::INT
+`
+
+type ListHostSecurityHistoryParams struct {
+	HostID   string           `json:"host_id"`
+	Before   pgtype.Timestamp `json:"before"`
+	RowLimit int32            `json:"row_limit"`
+}
+
+type ListHostSecurityHistoryRow struct {
+	ID            string           `json:"id"`
+	CollectedAt   pgtype.Timestamp `json:"collected_at"`
+	ReceivedAt    pgtype.Timestamp `json:"received_at"`
+	RiskScore     *int32           `json:"risk_score"`
+	Posture       string           `json:"posture"`
+	CoverageOk    int32            `json:"coverage_ok"`
+	CoverageTotal int32            `json:"coverage_total"`
+	FactorCount   int32            `json:"factor_count"`
+	HasDetail     bool             `json:"has_detail"`
+	OpenEvents    int32            `json:"open_events"`
+}
+
+// Newest first; before (exclusive) pages back. Reports older than the
+// history days have no snapshot but keep their summary.
+func (q *Queries) ListHostSecurityHistory(ctx context.Context, arg ListHostSecurityHistoryParams) ([]ListHostSecurityHistoryRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecurityHistory, arg.HostID, arg.Before, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecurityHistoryRow
+	for rows.Next() {
+		var i ListHostSecurityHistoryRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CollectedAt,
+			&i.ReceivedAt,
+			&i.RiskScore,
+			&i.Posture,
+			&i.CoverageOk,
+			&i.CoverageTotal,
+			&i.FactorCount,
+			&i.HasDetail,
+			&i.OpenEvents,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityHourly = `-- name: ListHostSecurityHourly :many
 SELECT host_id, hour, max_risk, risk_sum, reports, auth_failures, events, coverage_ok, coverage_total
 FROM host_security_hourly
@@ -1979,6 +2265,41 @@ func (q *Queries) ListHostSecurityUpdatePackageNames(ctx context.Context, hostID
 	return items, nil
 }
 
+const listMonitoredAddressesAmong = `-- name: ListMonitoredAddressesAmong :many
+SELECT DISTINCT x.addr::TEXT AS addr
+FROM unnest($1::TEXT[]) AS x(addr)
+WHERE EXISTS (SELECT 1 FROM hosts h WHERE h.ip = x.addr)
+   OR EXISTS (
+        SELECT 1 FROM hosts h,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(h.network_interfaces) = 'array' THEN h.network_interfaces ELSE '[]'::jsonb END) i,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(i->'addresses') = 'array' THEN i->'addresses' ELSE '[]'::jsonb END) a
+        WHERE a->>'address' = x.addr)
+ORDER BY 1
+`
+
+// The addresses among addrs that a monitored host has as its primary IP or
+// on an interface. Redacted peer storage keeps these in full: they are on
+// the hosts rows already.
+func (q *Queries) ListMonitoredAddressesAmong(ctx context.Context, addrs []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listMonitoredAddressesAmong, addrs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var addr string
+		if err := rows.Scan(&addr); err != nil {
+			return nil, err
+		}
+		items = append(items, addr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOpenHostSecurityEventKeys = `-- name: ListOpenHostSecurityEventKeys :many
 SELECT id, condition_key FROM host_security_events WHERE host_id = $1 AND resolved_at IS NULL
 `
@@ -2108,6 +2429,45 @@ func (q *Queries) ListOpenSecurityEventsSince(ctx context.Context, arg ListOpenS
 			&i.FirstSeen,
 			&i.LastSeen,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSecurityCheckTargets = `-- name: ListSecurityCheckTargets :many
+SELECT id, api_id, friendly_name FROM hosts
+WHERE security_enabled AND ($1::BOOLEAN OR id = ANY($2::TEXT[]))
+ORDER BY friendly_name, id
+`
+
+type ListSecurityCheckTargetsParams struct {
+	AllHosts bool     `json:"all_hosts"`
+	HostIds  []string `json:"host_ids"`
+}
+
+type ListSecurityCheckTargetsRow struct {
+	ID           string `json:"id"`
+	ApiID        string `json:"api_id"`
+	FriendlyName string `json:"friendly_name"`
+}
+
+// Hosts a check-now request can reach: the watchdog is on, and the host is
+// one of host_ids, or any host when all_hosts.
+func (q *Queries) ListSecurityCheckTargets(ctx context.Context, arg ListSecurityCheckTargetsParams) ([]ListSecurityCheckTargetsRow, error) {
+	rows, err := q.db.Query(ctx, listSecurityCheckTargets, arg.AllHosts, arg.HostIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSecurityCheckTargetsRow
+	for rows.Next() {
+		var i ListSecurityCheckTargetsRow
+		if err := rows.Scan(&i.ID, &i.ApiID, &i.FriendlyName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -2323,6 +2683,117 @@ func (q *Queries) ListSecurityTimelineEvents(ctx context.Context, arg ListSecuri
 	return items, nil
 }
 
+const listWatchdogEvidenceEvents = `-- name: ListWatchdogEvidenceEvents :many
+SELECT e.type, e.host_id, h.friendly_name, h.hostname,
+       COUNT(*) FILTER (WHERE e.resolved_at IS NULL)::INTEGER AS open,
+       COUNT(*)::INTEGER AS total,
+       MAX(e.last_seen)::TIMESTAMP(3) AS last_seen
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE h.security_enabled
+  AND e.type = ANY($1::TEXT[])
+  AND (e.resolved_at IS NULL OR e.last_seen >= $2::TIMESTAMP(3))
+  AND ($3::TEXT IS NULL OR e.host_id = $3::TEXT)
+GROUP BY e.type, e.host_id, h.friendly_name, h.hostname
+`
+
+type ListWatchdogEvidenceEventsParams struct {
+	Types  []string         `json:"types"`
+	Since  pgtype.Timestamp `json:"since"`
+	HostID *string          `json:"host_id"`
+}
+
+type ListWatchdogEvidenceEventsRow struct {
+	Type         string           `json:"type"`
+	HostID       string           `json:"host_id"`
+	FriendlyName string           `json:"friendly_name"`
+	Hostname     *string          `json:"hostname"`
+	Open         int32            `json:"open"`
+	Total        int32            `json:"total"`
+	LastSeen     pgtype.Timestamp `json:"last_seen"`
+}
+
+// Watchdog findings of the given types per watched host: events still open or
+// seen since the cut-off. host_id narrows it to one host.
+func (q *Queries) ListWatchdogEvidenceEvents(ctx context.Context, arg ListWatchdogEvidenceEventsParams) ([]ListWatchdogEvidenceEventsRow, error) {
+	rows, err := q.db.Query(ctx, listWatchdogEvidenceEvents, arg.Types, arg.Since, arg.HostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWatchdogEvidenceEventsRow
+	for rows.Next() {
+		var i ListWatchdogEvidenceEventsRow
+		if err := rows.Scan(
+			&i.Type,
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.Open,
+			&i.Total,
+			&i.LastSeen,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWatchdogEvidenceFactors = `-- name: ListWatchdogEvidenceFactors :many
+SELECT DISTINCT (f->>'code')::TEXT AS code, s.host_id, h.friendly_name, h.hostname, s.last_report_at
+FROM host_security_state s
+JOIN hosts h ON h.id = s.host_id
+CROSS JOIN LATERAL jsonb_array_elements(s.last_factors) f
+WHERE h.security_enabled
+  AND jsonb_typeof(s.last_factors) = 'array'
+  AND f->>'code' = ANY($1::TEXT[])
+  AND ($2::TEXT IS NULL OR s.host_id = $2::TEXT)
+`
+
+type ListWatchdogEvidenceFactorsParams struct {
+	Codes  []string `json:"codes"`
+	HostID *string  `json:"host_id"`
+}
+
+type ListWatchdogEvidenceFactorsRow struct {
+	Code         string           `json:"code"`
+	HostID       string           `json:"host_id"`
+	FriendlyName string           `json:"friendly_name"`
+	Hostname     *string          `json:"hostname"`
+	LastReportAt pgtype.Timestamp `json:"last_report_at"`
+}
+
+// Watched hosts whose latest score carries one of the given factor codes.
+func (q *Queries) ListWatchdogEvidenceFactors(ctx context.Context, arg ListWatchdogEvidenceFactorsParams) ([]ListWatchdogEvidenceFactorsRow, error) {
+	rows, err := q.db.Query(ctx, listWatchdogEvidenceFactors, arg.Codes, arg.HostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWatchdogEvidenceFactorsRow
+	for rows.Next() {
+		var i ListWatchdogEvidenceFactorsRow
+		if err := rows.Scan(
+			&i.Code,
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.LastReportAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockHostForSecurityIngest = `-- name: LockHostForSecurityIngest :one
 SELECT id FROM hosts WHERE id = $1 FOR UPDATE
 `
@@ -2332,6 +2803,36 @@ func (q *Queries) LockHostForSecurityIngest(ctx context.Context, id string) (str
 	row := q.db.QueryRow(ctx, lockHostForSecurityIngest, id)
 	err := row.Scan(&id)
 	return id, err
+}
+
+const redactHostSecurityPeers = `-- name: RedactHostSecurityPeers :execrows
+WITH input AS (
+    SELECT e->>'host_id' AS host_id, e->>'exe' AS exe, e->>'raddr' AS raddr,
+           (e->>'rport')::INTEGER AS rport, e->>'new_raddr' AS new_raddr
+    FROM jsonb_array_elements($1::JSONB) AS e
+), old AS (
+    DELETE FROM host_security_peers p USING input i
+    WHERE p.host_id = i.host_id AND p.exe = i.exe AND p.raddr = i.raddr AND p.rport = i.rport
+    RETURNING p.host_id, p.exe, p.comm, p.raddr, p.rport, p.last_seen
+)
+INSERT INTO host_security_peers (host_id, exe, comm, raddr, rport, last_seen)
+SELECT o.host_id, o.exe, (array_agg(o.comm ORDER BY o.last_seen DESC))[1], i.new_raddr, o.rport, max(o.last_seen)
+FROM old o
+JOIN input i ON i.host_id = o.host_id AND i.exe = o.exe AND i.raddr = o.raddr AND i.rport = o.rport
+GROUP BY o.host_id, o.exe, i.new_raddr, o.rport
+ON CONFLICT (host_id, exe, raddr, rport) DO UPDATE
+SET last_seen = GREATEST(host_security_peers.last_seen, EXCLUDED.last_seen),
+    comm = CASE WHEN EXCLUDED.last_seen >= host_security_peers.last_seen THEN EXCLUDED.comm ELSE host_security_peers.comm END
+`
+
+// rows: [{host_id, exe, raddr, rport, new_raddr}]. Moves each full-address
+// row to its redacted address, merging with a row already there.
+func (q *Queries) RedactHostSecurityPeers(ctx context.Context, rows []byte) (int64, error) {
+	result, err := q.db.Exec(ctx, redactHostSecurityPeers, rows)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const refreshHostSecurityBaselineKey = `-- name: RefreshHostSecurityBaselineKey :execrows
@@ -2631,6 +3132,34 @@ func (q *Queries) TouchOpenSecurityIncident(ctx context.Context, arg TouchOpenSe
 	return result.RowsAffected(), nil
 }
 
+const trimHostSecurityReportDetails = `-- name: TrimHostSecurityReportDetails :execrows
+DELETE FROM host_security_report_details d
+WHERE d.host_id = $1::TEXT AND (
+    d.received_at < $2::TIMESTAMP - make_interval(days => COALESCE((SELECT st.security_history_days FROM settings st LIMIT 1), 7))
+    OR d.report_id IN (
+        SELECT k.report_id FROM host_security_report_details k
+        WHERE k.host_id = $1::TEXT
+        ORDER BY k.received_at DESC, k.report_id DESC
+        OFFSET COALESCE((SELECT st.security_history_max FROM settings st LIMIT 1), 500)
+    )
+)
+`
+
+type TrimHostSecurityReportDetailsParams struct {
+	HostID string           `json:"host_id"`
+	Now    pgtype.Timestamp `json:"now"`
+}
+
+// Keeps the host's snapshots inside the history settings: newer than
+// security_history_days and at most security_history_max of them.
+func (q *Queries) TrimHostSecurityReportDetails(ctx context.Context, arg TrimHostSecurityReportDetailsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, trimHostSecurityReportDetails, arg.HostID, arg.Now)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateHostSecurityBaselineKeySource = `-- name: UpdateHostSecurityBaselineKeySource :execrows
 UPDATE host_security_baseline_keys SET source = $4, accepted_by_user_id = $5
 WHERE host_id = $1 AND kind = $2 AND key = $3
@@ -2684,6 +3213,9 @@ UPDATE settings SET
     security_risk_fire = $6::INTEGER,
     security_risk_clear = $7::INTEGER,
     security_interval_s = $8::INTEGER,
+    security_history_days = $9::INTEGER,
+    security_history_max = $10::INTEGER,
+    security_peer_ip_storage = $11::TEXT,
     updated_at = NOW()
 `
 
@@ -2696,6 +3228,9 @@ type UpdateSecurityTuningParams struct {
 	RiskFire      int32   `json:"risk_fire"`
 	RiskClear     int32   `json:"risk_clear"`
 	IntervalS     int32   `json:"interval_s"`
+	HistoryDays   int32   `json:"history_days"`
+	HistoryMax    int32   `json:"history_max"`
+	PeerIpStorage string  `json:"peer_ip_storage"`
 }
 
 func (q *Queries) UpdateSecurityTuning(ctx context.Context, arg UpdateSecurityTuningParams) (int64, error) {
@@ -2708,6 +3243,9 @@ func (q *Queries) UpdateSecurityTuning(ctx context.Context, arg UpdateSecurityTu
 		arg.RiskFire,
 		arg.RiskClear,
 		arg.IntervalS,
+		arg.HistoryDays,
+		arg.HistoryMax,
+		arg.PeerIpStorage,
 	)
 	if err != nil {
 		return 0, err

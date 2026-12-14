@@ -629,7 +629,8 @@ UPDATE host_security_state SET anomaly_state = sqlc.arg(state)::JSONB WHERE host
 -- name: GetSecurityTuning :one
 -- Scoring and baseline tuning. No settings row means the defaults (ErrNoRows).
 SELECT security_ewma_alpha, security_anomaly_sigmas, security_band_elevated, security_band_high, security_band_critical,
-       security_risk_fire, security_risk_clear, security_interval_s
+       security_risk_fire, security_risk_clear, security_interval_s,
+       security_history_days, security_history_max, security_peer_ip_storage
 FROM settings LIMIT 1;
 
 -- name: UpdateSecurityTuning :execrows
@@ -642,6 +643,9 @@ UPDATE settings SET
     security_risk_fire = sqlc.arg(risk_fire)::INTEGER,
     security_risk_clear = sqlc.arg(risk_clear)::INTEGER,
     security_interval_s = sqlc.arg(interval_s)::INTEGER,
+    security_history_days = sqlc.arg(history_days)::INTEGER,
+    security_history_max = sqlc.arg(history_max)::INTEGER,
+    security_peer_ip_storage = sqlc.arg(peer_ip_storage)::TEXT,
     updated_at = NOW();
 
 -- name: DeleteHostSecurityBaselinesForReset :exec
@@ -667,3 +671,163 @@ UPDATE host_security_state SET
     anomaly_state = sqlc.arg(anomaly_state)::JSONB,
     updated_at = CURRENT_TIMESTAMP
 WHERE host_id = sqlc.arg(host_id)::TEXT;
+
+-- name: ListSecurityCheckTargets :many
+-- Hosts a check-now request can reach: the watchdog is on, and the host is
+-- one of host_ids, or any host when all_hosts.
+SELECT id, api_id, friendly_name FROM hosts
+WHERE security_enabled AND (sqlc.arg(all_hosts)::BOOLEAN OR id = ANY(sqlc.arg(host_ids)::TEXT[]))
+ORDER BY friendly_name, id;
+
+-- name: ListWatchdogEvidenceEvents :many
+-- Watchdog findings of the given types per watched host: events still open or
+-- seen since the cut-off. host_id narrows it to one host.
+SELECT e.type, e.host_id, h.friendly_name, h.hostname,
+       COUNT(*) FILTER (WHERE e.resolved_at IS NULL)::INTEGER AS open,
+       COUNT(*)::INTEGER AS total,
+       MAX(e.last_seen)::TIMESTAMP(3) AS last_seen
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE h.security_enabled
+  AND e.type = ANY(sqlc.arg(types)::TEXT[])
+  AND (e.resolved_at IS NULL OR e.last_seen >= sqlc.arg(since)::TIMESTAMP(3))
+  AND (sqlc.narg(host_id)::TEXT IS NULL OR e.host_id = sqlc.narg(host_id)::TEXT)
+GROUP BY e.type, e.host_id, h.friendly_name, h.hostname;
+
+-- name: ListWatchdogEvidenceFactors :many
+-- Watched hosts whose latest score carries one of the given factor codes.
+SELECT DISTINCT (f->>'code')::TEXT AS code, s.host_id, h.friendly_name, h.hostname, s.last_report_at
+FROM host_security_state s
+JOIN hosts h ON h.id = s.host_id
+CROSS JOIN LATERAL jsonb_array_elements(s.last_factors) f
+WHERE h.security_enabled
+  AND jsonb_typeof(s.last_factors) = 'array'
+  AND f->>'code' = ANY(sqlc.arg(codes)::TEXT[])
+  AND (sqlc.narg(host_id)::TEXT IS NULL OR s.host_id = sqlc.narg(host_id)::TEXT);
+
+-- name: CountWatchedHosts :one
+-- Hosts whose watchdog is on; host_id narrows it to one host.
+SELECT COUNT(*)::INTEGER FROM hosts
+WHERE security_enabled AND (sqlc.narg(host_id)::TEXT IS NULL OR id = sqlc.narg(host_id)::TEXT);
+
+-- name: InsertHostSecurityReportDetail :exec
+-- The history snapshot of one report: the latest detail as just stored, and
+-- the host's listeners, watched files and open events (newest 200) after the
+-- report was read. Times are UTC RFC 3339.
+INSERT INTO host_security_report_details (report_id, host_id, collected_at, detail)
+SELECT sqlc.arg(report_id)::TEXT, sqlc.arg(host_id)::TEXT, sqlc.arg(collected_at)::TIMESTAMP, jsonb_build_object(
+    'latest', sqlc.narg(latest)::JSONB,
+    'listeners', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('proto', l.proto, 'addr', l.addr, 'port', l.port, 'proc', l.proc, 'pkg', l.pkg)
+                         ORDER BY l.proto, l.port, l.addr)
+        FROM host_security_listeners l WHERE l.host_id = sqlc.arg(host_id)::TEXT), '[]'::JSONB),
+    'files', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('kind', f.kind, 'path', f.path, 'sha256', f.sha256, 'mode', f.mode, 'owner', f.owner)
+                         ORDER BY f.kind, f.path)
+        FROM host_security_file_attrs f WHERE f.host_id = sqlc.arg(host_id)::TEXT), '[]'::JSONB),
+    'events', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('id', e.id, 'type', e.type, 'severity', e.severity, 'evidence', e.evidence,
+                         'first_seen', to_char(e.first_seen, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+                         ORDER BY e.first_seen DESC, e.id)
+        FROM (SELECT id, type, severity, evidence, first_seen FROM host_security_events
+              WHERE host_id = sqlc.arg(host_id)::TEXT AND resolved_at IS NULL
+              ORDER BY first_seen DESC, id LIMIT 200) e), '[]'::JSONB)
+);
+
+-- name: TrimHostSecurityReportDetails :execrows
+-- Keeps the host's snapshots inside the history settings: newer than
+-- security_history_days and at most security_history_max of them.
+DELETE FROM host_security_report_details d
+WHERE d.host_id = sqlc.arg(host_id)::TEXT AND (
+    d.received_at < sqlc.arg(now)::TIMESTAMP - make_interval(days => COALESCE((SELECT st.security_history_days FROM settings st LIMIT 1), 7))
+    OR d.report_id IN (
+        SELECT k.report_id FROM host_security_report_details k
+        WHERE k.host_id = sqlc.arg(host_id)::TEXT
+        ORDER BY k.received_at DESC, k.report_id DESC
+        OFFSET COALESCE((SELECT st.security_history_max FROM settings st LIMIT 1), 500)
+    )
+);
+
+-- name: DeleteOldHostSecurityReportDetails :execrows
+-- Batched: snapshots of hosts that stopped reporting, past the history days.
+DELETE FROM host_security_report_details WHERE report_id IN (
+    SELECT d.report_id FROM host_security_report_details d
+    WHERE d.received_at < sqlc.arg(now)::TIMESTAMP - make_interval(days => COALESCE((SELECT st.security_history_days FROM settings st LIMIT 1), 7))
+    LIMIT sqlc.arg(batch_limit)::INT
+);
+
+-- name: ListHostSecurityHistory :many
+-- Newest first; before (exclusive) pages back. Reports older than the
+-- history days have no snapshot but keep their summary.
+SELECT r.id, r.collected_at, r.received_at, r.risk_score, r.posture, r.coverage_ok, r.coverage_total,
+       jsonb_array_length(r.factors)::INT AS factor_count,
+       (d.report_id IS NOT NULL)::BOOLEAN AS has_detail,
+       COALESCE(jsonb_array_length(d.detail->'events'), 0)::INT AS open_events
+FROM host_security_reports r
+LEFT JOIN host_security_report_details d ON d.report_id = r.id
+WHERE r.host_id = sqlc.arg(host_id)::TEXT
+  AND (sqlc.narg(before)::TIMESTAMP IS NULL OR r.received_at < sqlc.narg(before)::TIMESTAMP)
+ORDER BY r.received_at DESC, r.id DESC
+LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: GetHostSecurityHistoryReport :one
+SELECT r.id, r.collected_at, r.received_at, r.risk_score, r.posture, r.coverage_ok, r.coverage_total,
+       r.factors, r.collector_status, r.metrics, r.collector_reasons, d.detail
+FROM host_security_reports r
+LEFT JOIN host_security_report_details d ON d.report_id = r.id
+WHERE r.host_id = sqlc.arg(host_id)::TEXT AND r.id = sqlc.arg(id)::TEXT;
+
+-- name: GetSecurityPeerIPStorage :one
+-- No settings row means full.
+SELECT COALESCE((SELECT security_peer_ip_storage FROM settings LIMIT 1), 'full')::TEXT AS mode;
+
+-- name: GetSecurityPeerIPKey :one
+SELECT key FROM security_peer_ip_key WHERE id = 1;
+
+-- name: InsertSecurityPeerIPKey :exec
+-- The first writer wins; every caller then reads the stored key.
+INSERT INTO security_peer_ip_key (id, key) VALUES (1, sqlc.arg(key)::BYTEA) ON CONFLICT (id) DO NOTHING;
+
+-- name: ListFullHostSecurityPeers :many
+-- Peers whose address is still stored in full (redacted ones carry '#'),
+-- in key order after the given row so a caller can page through them.
+SELECT host_id, exe, raddr, rport FROM host_security_peers
+WHERE position('#' IN raddr) = 0
+  AND (host_id, exe, raddr, rport) > (sqlc.arg(after_host)::TEXT, sqlc.arg(after_exe)::TEXT, sqlc.arg(after_raddr)::TEXT, sqlc.arg(after_rport)::INT)
+ORDER BY host_id, exe, raddr, rport
+LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: RedactHostSecurityPeers :execrows
+-- rows: [{host_id, exe, raddr, rport, new_raddr}]. Moves each full-address
+-- row to its redacted address, merging with a row already there.
+WITH input AS (
+    SELECT e->>'host_id' AS host_id, e->>'exe' AS exe, e->>'raddr' AS raddr,
+           (e->>'rport')::INTEGER AS rport, e->>'new_raddr' AS new_raddr
+    FROM jsonb_array_elements(sqlc.arg(rows)::JSONB) AS e
+), old AS (
+    DELETE FROM host_security_peers p USING input i
+    WHERE p.host_id = i.host_id AND p.exe = i.exe AND p.raddr = i.raddr AND p.rport = i.rport
+    RETURNING p.host_id, p.exe, p.comm, p.raddr, p.rport, p.last_seen
+)
+INSERT INTO host_security_peers (host_id, exe, comm, raddr, rport, last_seen)
+SELECT o.host_id, o.exe, (array_agg(o.comm ORDER BY o.last_seen DESC))[1], i.new_raddr, o.rport, max(o.last_seen)
+FROM old o
+JOIN input i ON i.host_id = o.host_id AND i.exe = o.exe AND i.raddr = o.raddr AND i.rport = o.rport
+GROUP BY o.host_id, o.exe, i.new_raddr, o.rport
+ON CONFLICT (host_id, exe, raddr, rport) DO UPDATE
+SET last_seen = GREATEST(host_security_peers.last_seen, EXCLUDED.last_seen),
+    comm = CASE WHEN EXCLUDED.last_seen >= host_security_peers.last_seen THEN EXCLUDED.comm ELSE host_security_peers.comm END;
+
+-- name: ListMonitoredAddressesAmong :many
+-- The addresses among addrs that a monitored host has as its primary IP or
+-- on an interface. Redacted peer storage keeps these in full: they are on
+-- the hosts rows already.
+SELECT DISTINCT x.addr::TEXT AS addr
+FROM unnest(sqlc.arg(addrs)::TEXT[]) AS x(addr)
+WHERE EXISTS (SELECT 1 FROM hosts h WHERE h.ip = x.addr)
+   OR EXISTS (
+        SELECT 1 FROM hosts h,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(h.network_interfaces) = 'array' THEN h.network_interfaces ELSE '[]'::jsonb END) i,
+             jsonb_array_elements(CASE WHEN jsonb_typeof(i->'addresses') = 'array' THEN i->'addresses' ELSE '[]'::jsonb END) a
+        WHERE a->>'address' = x.addr)
+ORDER BY 1;

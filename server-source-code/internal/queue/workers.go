@@ -876,6 +876,23 @@ func cleanupHostSecurity(ctx context.Context, d *database.DB, now time.Time) (in
 			break
 		}
 	}
+	// History snapshots of hosts that stopped reporting; a reporting host
+	// trims its own on every report.
+	for i := 0; i < agentReportsMaxBatches; i++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, err := d.Queries.DeleteOldHostSecurityReportDetails(ctx, db.DeleteOldHostSecurityReportDetailsParams{
+			Now: pgtime.From(now), BatchLimit: agentReportsDeleteBatchSize,
+		})
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < agentReportsDeleteBatchSize {
+			break
+		}
+	}
 	for _, del := range []func() (int64, error){
 		func() (int64, error) {
 			return d.Queries.DeleteOldResolvedHostSecurityEvents(ctx, pgtime.From(now.Add(-securityEventRetention)))

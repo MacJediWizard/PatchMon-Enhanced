@@ -137,12 +137,20 @@ type Runner struct {
 	mu       sync.Mutex
 	accepted map[string]string // check -> hash the server last accepted
 	saltID   string
+	lastRun  time.Time // when the last tick started
+
+	// trigger asks Run for a tick ahead of schedule; see RequestNow.
+	trigger chan struct{}
 }
+
+// minManualGap is the shortest time between a tick and one asked for with
+// RequestNow, so repeated requests cannot keep a host busy collecting.
+const minManualGap = 30 * time.Second
 
 // NewRunner creates a Runner. enabled reports whether the server supports
 // the watchdog; while it returns false the runner makes no requests.
 func NewRunner(host Host, server Server, enabled func() bool, log *logrus.Logger) *Runner {
-	return &Runner{host: host, server: server, enabled: enabled, log: log, now: time.Now, accepted: map[string]string{}}
+	return &Runner{host: host, server: server, enabled: enabled, log: log, now: time.Now, accepted: map[string]string{}, trigger: make(chan struct{}, 1)}
 }
 
 // Run ticks until ctx is done. The first tick waits a short delay so it
@@ -156,13 +164,44 @@ func (r *Runner) Run(ctx context.Context, firstDelay time.Duration) {
 			return
 		case <-timer.C:
 			timer.Reset(r.Tick(ctx))
+		case <-r.trigger:
+			if r.tooSoon() {
+				r.log.Debug("security: check-now ignored; the last check was under 30s ago")
+				continue
+			}
+			timer.Stop()
+			timer.Reset(r.Tick(ctx))
 		}
 	}
+}
+
+// RequestNow asks the running loop to check at once instead of waiting for
+// the next interval. It never blocks: a request made while one is already
+// waiting is merged into it. It reports false when the request was dropped
+// because the last check started under 30 seconds ago.
+func (r *Runner) RequestNow() bool {
+	if r.tooSoon() {
+		return false
+	}
+	select {
+	case r.trigger <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (r *Runner) tooSoon() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.lastRun.IsZero() && r.now().Sub(r.lastRun) < minManualGap
 }
 
 // Tick fetches the config, runs the enabled checks and sends one report.
 // It returns how long to wait before the next tick.
 func (r *Runner) Tick(ctx context.Context) time.Duration {
+	r.mu.Lock()
+	r.lastRun = r.now()
+	r.mu.Unlock()
 	if !r.enabled() {
 		r.reset()
 		return idleInterval

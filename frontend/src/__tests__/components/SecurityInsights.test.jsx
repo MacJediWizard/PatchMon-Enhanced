@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import SecurityInsights from "../../components/security/SecurityInsights";
 import SecurityPostureCard from "../../components/security/SecurityPostureCard";
+import { ToastProvider } from "../../contexts/ToastContext";
 
 global.ResizeObserver = vi.fn().mockImplementation(() => ({
 	observe: vi.fn(),
@@ -29,6 +30,7 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		askCatalogue: vi.fn(),
 		askRun: vi.fn(),
 		askInterpret: vi.fn(),
+		checkNow: vi.fn(),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },
@@ -134,7 +136,9 @@ function renderWith(node) {
 	});
 	return render(
 		<QueryClientProvider client={queryClient}>
-			<MemoryRouter>{node}</MemoryRouter>
+			<MemoryRouter>
+				<ToastProvider>{node}</ToastProvider>
+			</MemoryRouter>
 		</QueryClientProvider>,
 	);
 }
@@ -151,6 +155,28 @@ describe("SecurityInsights", () => {
 			data: { version: "1", ai_available: false, queries: [] },
 		});
 		mockAi();
+	});
+
+	it("Check all now asks every watched host and reports the counts", async () => {
+		securityAPI.checkNow.mockResolvedValue({
+			data: { queued: 2, already_queued: 0, offline: 1, failed: 0 },
+		});
+		renderWith(<SecurityInsights canManage />);
+		fireEvent.click(
+			await screen.findByRole("button", { name: /Check all now/ }),
+		);
+		expect(
+			await screen.findByText("2 hosts asked to check now, 1 offline."),
+		).toBeInTheDocument();
+		expect(securityAPI.checkNow).toHaveBeenCalledWith();
+	});
+
+	it("offers no Check all now to people who cannot manage hosts", async () => {
+		renderWith(<SecurityInsights />);
+		await screen.findByText("3 of 5");
+		expect(
+			screen.queryByRole("button", { name: /Check all now/ }),
+		).not.toBeInTheDocument();
 	});
 
 	it("renders ask box", async () => {

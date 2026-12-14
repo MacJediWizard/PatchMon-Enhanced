@@ -173,6 +173,12 @@ export const dashboardAPI = {
 // Security watchdog across every host (Reporting > Insights, dashboard card).
 export const securityAPI = {
 	getSummary: (days = 30) => api.get("/security/summary", { params: { days } }),
+	// Check now on several hosts: pass host ids, or nothing for every watched host.
+	checkNow: (hostIds) =>
+		api.post(
+			"/security/check-now",
+			hostIds ? { host_ids: hostIds } : { all: true },
+		),
 	// AI Insights: nightly AI observations and the on-demand AI brief.
 	getAiReviews: (params = {}) => api.get("/security/ai-reviews", { params }),
 	dismissAiReview: (id) => api.post(`/security/ai-reviews/${id}/dismiss`),
@@ -240,6 +246,16 @@ export const adminHostsAPI = {
 	resetSecurityBaseline: (hostId, keepAccepted) =>
 		api.post(`/hosts/${hostId}/security/baseline/reset`, {
 			keep_accepted: keepAccepted,
+		}),
+	// The agent runs its security checks now instead of at the next interval.
+	securityCheckNow: (hostId) => api.post(`/hosts/${hostId}/security/check-now`),
+	// Report history, newest first; params.before pages to older reports.
+	getSecurityHistory: (hostId, params = {}) =>
+		api.get(`/hosts/${hostId}/security/history`, { params }),
+	// What changed between two of the host's reports (oldest first).
+	compareSecurityHistory: (hostId, from, to) =>
+		api.get(`/hosts/${hostId}/security/history/compare`, {
+			params: { from, to },
 		}),
 	installAuditRules: (hostId, { installAuditd = false } = {}) =>
 		api.post(`/hosts/${hostId}/security/audit-rules/install`, {

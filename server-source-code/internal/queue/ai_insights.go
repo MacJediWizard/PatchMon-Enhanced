@@ -452,6 +452,14 @@ func buildHostContext(ctx context.Context, q *db.Queries, hostID, skipEventID, p
 		}
 		hc.Recent = append(hc.Recent, toInsightsEvent(ev))
 	}
+
+	comp, err := store.ComplianceForAI(ctx, q, []string{hostID})
+	if err != nil {
+		return hc, err
+	}
+	if c, ok := comp[hostID]; ok {
+		hc.Compliance = &c
+	}
 	return hc, nil
 }
 
@@ -580,6 +588,9 @@ func (a *AIInsights) nameIncidents(ctx context.Context, q *db.Queries, s *models
 		}
 		for _, ev := range events {
 			in.Events = append(in.Events, toInsightsEvent(ev))
+		}
+		if in.Compliance, err = store.ComplianceList(ctx, q, inc.HostIds); err != nil {
+			return named, err
 		}
 		run := eng.NameIncident(ctx, s, in, insights.NewAliaser(names))
 		saveRun(ctx, q, run, a.log)

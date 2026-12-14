@@ -13,6 +13,7 @@ import {
 	ControlStatusBadge,
 	Disclaimer,
 } from "../../components/compliance/FrameworksTab";
+import WatchdogEvidence from "../../components/compliance/WatchdogEvidence";
 import { complianceAPI } from "../../utils/complianceApi";
 
 const SEVERITY_COLORS = {
@@ -341,6 +342,8 @@ export default function ControlDetail() {
 					<HostsTable hosts={hosts} />
 				)}
 			</div>
+
+			<WatchdogEvidence watchdog={data.watchdog} />
 		</div>
 	);
 }

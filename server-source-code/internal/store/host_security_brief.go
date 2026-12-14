@@ -129,6 +129,13 @@ func (s *SecurityStore) Brief(ctx context.Context, hours int, scope map[string]s
 	for _, a := range out.Attackers {
 		b.Input.Attackers = append(b.Input.Attackers, insights.Attacker{IP: a.IP, HostIDs: a.HostIDs, Failures: a.Failures})
 	}
+	watched := make([]string, 0, len(out.Hosts))
+	for _, h := range out.Hosts {
+		watched = append(watched, h.HostID)
+	}
+	if b.Input.Compliance, err = ComplianceList(ctx, s.db.DB(ctx).Queries, watched); err != nil {
+		return nil, err
+	}
 	return b, nil
 }
 

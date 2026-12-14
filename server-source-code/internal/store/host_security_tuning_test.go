@@ -12,7 +12,7 @@ import (
 
 func TestDefaultSecurityTuningMatchesConstants(t *testing.T) {
 	want := SecurityTuning{EWMAAlpha: 0.02, AnomalySigmas: 3, BandElevated: 16, BandHigh: 40, BandCritical: 70,
-		RiskFire: 16, RiskClear: 12, IntervalS: 300}
+		RiskFire: 16, RiskClear: 12, IntervalS: 300, HistoryDays: 7, HistoryMax: 500, PeerIPStorage: PeerIPStorageFull}
 	if got := DefaultSecurityTuning(); got != want {
 		t.Fatalf("defaults %+v", got)
 	}
@@ -38,6 +38,11 @@ func TestValidateSecurityTuning(t *testing.T) {
 		{"risk_clear", func(t *SecurityTuning) { t.RiskClear = 16 }},
 		{"interval_s", func(t *SecurityTuning) { t.IntervalS = 59 }},
 		{"interval_s", func(t *SecurityTuning) { t.IntervalS = 3601 }},
+		{"history_days", func(t *SecurityTuning) { t.HistoryDays = 0 }},
+		{"history_days", func(t *SecurityTuning) { t.HistoryDays = 31 }},
+		{"history_max", func(t *SecurityTuning) { t.HistoryMax = 9 }},
+		{"history_max", func(t *SecurityTuning) { t.HistoryMax = 2001 }},
+		{"peer_ip_storage", func(t *SecurityTuning) { t.PeerIPStorage = "hashed" }},
 	}
 	for _, c := range cases {
 		tu := DefaultSecurityTuning()
@@ -57,7 +62,8 @@ func TestSecurityTuningAndIntervals(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.SetTuning(ctx, old) })
-	next := SecurityTuning{EWMAAlpha: 0.05, AnomalySigmas: 4, BandElevated: 20, BandHigh: 45, BandCritical: 80, RiskFire: 20, RiskClear: 10, IntervalS: 600}
+	next := SecurityTuning{EWMAAlpha: 0.05, AnomalySigmas: 4, BandElevated: 20, BandHigh: 45, BandCritical: 80, RiskFire: 20, RiskClear: 10, IntervalS: 600,
+		HistoryDays: 14, HistoryMax: 50, PeerIPStorage: PeerIPStorageFull}
 	if err := s.SetTuning(ctx, next); errors.Is(err, ErrNoSettingsRow) {
 		t.Skip("no settings row in this database")
 	} else if err != nil {

@@ -547,3 +547,111 @@ func (q *Queries) ListComplianceResultsByScan(ctx context.Context, arg ListCompl
 	}
 	return items, nil
 }
+
+const listFailedRulesForScans = `-- name: ListFailedRulesForScans :many
+SELECT scan_id, rule_ref, title, severity
+FROM (
+    SELECT cr.scan_id, crules.rule_ref, crules.title, crules.severity,
+           ROW_NUMBER() OVER (
+               PARTITION BY cr.scan_id
+               ORDER BY CASE crules.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
+                        crules.rule_ref
+           ) AS rn
+    FROM compliance_results cr
+    JOIN compliance_rules crules ON crules.id = cr.rule_id
+    WHERE cr.scan_id = ANY($1::TEXT[])
+      AND cr.status IN ('fail', 'failed', 'failure')
+      AND crules.severity IN ('critical', 'high', 'medium')
+) ranked
+WHERE rn <= $2::INT
+ORDER BY scan_id, rn
+`
+
+type ListFailedRulesForScansParams struct {
+	ScanIds []string `json:"scan_ids"`
+	PerScan int32    `json:"per_scan"`
+}
+
+type ListFailedRulesForScansRow struct {
+	ScanID   string  `json:"scan_id"`
+	RuleRef  string  `json:"rule_ref"`
+	Title    string  `json:"title"`
+	Severity *string `json:"severity"`
+}
+
+// Up to per_scan failed critical, high and medium rules of each
+// scan, worst first.
+func (q *Queries) ListFailedRulesForScans(ctx context.Context, arg ListFailedRulesForScansParams) ([]ListFailedRulesForScansRow, error) {
+	rows, err := q.db.Query(ctx, listFailedRulesForScans, arg.ScanIds, arg.PerScan)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFailedRulesForScansRow
+	for rows.Next() {
+		var i ListFailedRulesForScansRow
+		if err := rows.Scan(
+			&i.ScanID,
+			&i.RuleRef,
+			&i.Title,
+			&i.Severity,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLatestOpenSCAPScansForHosts = `-- name: ListLatestOpenSCAPScansForHosts :many
+SELECT DISTINCT ON (cs.host_id)
+       cs.id, cs.host_id, cs.completed_at, cs.passed, cs.failed, cs.score,
+       cp.name AS profile_name
+FROM compliance_scans cs
+JOIN compliance_profiles cp ON cp.id = cs.profile_id
+WHERE cs.host_id = ANY($1::TEXT[])
+  AND cs.status = 'completed' AND cp.type = 'openscap'
+ORDER BY cs.host_id, cs.completed_at DESC
+`
+
+type ListLatestOpenSCAPScansForHostsRow struct {
+	ID          string           `json:"id"`
+	HostID      string           `json:"host_id"`
+	CompletedAt pgtype.Timestamp `json:"completed_at"`
+	Passed      int32            `json:"passed"`
+	Failed      int32            `json:"failed"`
+	Score       *float64         `json:"score"`
+	ProfileName string           `json:"profile_name"`
+}
+
+// The newest completed OpenSCAP scan of each host, for the AI's context.
+func (q *Queries) ListLatestOpenSCAPScansForHosts(ctx context.Context, hostIds []string) ([]ListLatestOpenSCAPScansForHostsRow, error) {
+	rows, err := q.db.Query(ctx, listLatestOpenSCAPScansForHosts, hostIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLatestOpenSCAPScansForHostsRow
+	for rows.Next() {
+		var i ListLatestOpenSCAPScansForHostsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.HostID,
+			&i.CompletedAt,
+			&i.Passed,
+			&i.Failed,
+			&i.Score,
+			&i.ProfileName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

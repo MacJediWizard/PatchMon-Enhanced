@@ -587,6 +587,14 @@ type HostSecurityReport struct {
 	CollectorReasons []byte           `json:"collector_reasons"`
 }
 
+type HostSecurityReportDetail struct {
+	ReportID    string           `json:"report_id"`
+	HostID      string           `json:"host_id"`
+	CollectedAt pgtype.Timestamp `json:"collected_at"`
+	ReceivedAt  pgtype.Timestamp `json:"received_at"`
+	Detail      []byte           `json:"detail"`
+}
+
 type HostSecuritySalt struct {
 	HostID    string           `json:"host_id"`
 	SaltID    string           `json:"salt_id"`
@@ -887,6 +895,12 @@ type SecurityIncident struct {
 	CreatedAt  pgtype.Timestamp `json:"created_at"`
 }
 
+type SecurityPeerIpKey struct {
+	ID        int16            `json:"id"`
+	Key       []byte           `json:"key"`
+	CreatedAt pgtype.Timestamp `json:"created_at"`
+}
+
 type Setting struct {
 	ID                              string           `json:"id"`
 	ServerUrl                       string           `json:"server_url"`
@@ -1012,6 +1026,9 @@ type Setting struct {
 	SecurityIntervalS               int32            `json:"security_interval_s"`
 	AiPolicyLevel                   string           `json:"ai_policy_level"`
 	AiCommandAllowlist              []byte           `json:"ai_command_allowlist"`
+	SecurityHistoryDays             int32            `json:"security_history_days"`
+	SecurityHistoryMax              int32            `json:"security_history_max"`
+	SecurityPeerIpStorage           string           `json:"security_peer_ip_storage"`
 }
 
 type SystemStatistic struct {

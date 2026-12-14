@@ -118,3 +118,34 @@ FROM compliance_results cr
 JOIN compliance_scans cs ON cs.id = cr.scan_id
 JOIN hosts h ON h.id = cs.host_id
 WHERE cr.rule_id = $1 AND cs.id = ANY($2::text[]);
+
+-- name: ListLatestOpenSCAPScansForHosts :many
+-- The newest completed OpenSCAP scan of each host, for the AI's context.
+SELECT DISTINCT ON (cs.host_id)
+       cs.id, cs.host_id, cs.completed_at, cs.passed, cs.failed, cs.score,
+       cp.name AS profile_name
+FROM compliance_scans cs
+JOIN compliance_profiles cp ON cp.id = cs.profile_id
+WHERE cs.host_id = ANY(sqlc.arg(host_ids)::TEXT[])
+  AND cs.status = 'completed' AND cp.type = 'openscap'
+ORDER BY cs.host_id, cs.completed_at DESC;
+
+-- name: ListFailedRulesForScans :many
+-- Up to per_scan failed critical, high and medium rules of each
+-- scan, worst first.
+SELECT scan_id, rule_ref, title, severity
+FROM (
+    SELECT cr.scan_id, crules.rule_ref, crules.title, crules.severity,
+           ROW_NUMBER() OVER (
+               PARTITION BY cr.scan_id
+               ORDER BY CASE crules.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
+                        crules.rule_ref
+           ) AS rn
+    FROM compliance_results cr
+    JOIN compliance_rules crules ON crules.id = cr.rule_id
+    WHERE cr.scan_id = ANY(sqlc.arg(scan_ids)::TEXT[])
+      AND cr.status IN ('fail', 'failed', 'failure')
+      AND crules.severity IN ('critical', 'high', 'medium')
+) ranked
+WHERE rn <= sqlc.arg(per_scan)::INT
+ORDER BY scan_id, rn;

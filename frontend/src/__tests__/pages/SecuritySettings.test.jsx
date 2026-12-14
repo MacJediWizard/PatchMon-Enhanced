@@ -28,6 +28,9 @@ const TUNING = {
 	risk_fire: 16,
 	risk_clear: 12,
 	interval_s: 300,
+	history_days: 7,
+	history_max: 500,
+	peer_ip_storage: "full",
 };
 
 function renderPage() {

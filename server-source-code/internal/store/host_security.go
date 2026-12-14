@@ -950,30 +950,36 @@ func peerName(p secPeer) string {
 // checkConnections finds outbound connections to addresses that failed
 // logins on a watched host (attacker_contact) and programs connecting to a
 // remote port they have not used before (new_outbound). While learning, new
-// pairs join the baseline instead.
-func checkConnections(ctx context.Context, q *db.Queries, hostID string, cd *secConnectionsData, listening map[int]bool, learning bool,
-	observe func(kind, key string, explained bool) bool, in *security.Input, now time.Time) ([]secEvent, error) {
+// pairs join the baseline instead. With redacted peer storage it returns the
+// redactor it stored the peers with, for the report's connections view.
+func checkConnections(ctx context.Context, q *db.Queries, hostID string, cd *secConnectionsData, listening map[int]bool, learning, redacted bool,
+	observe func(kind, key string, explained bool) bool, in *security.Input, now time.Time) ([]secEvent, *peerRedactor, error) {
 	var events []secEvent
 	var outbound []secPeer
-	var ips []string
+	// outIPs are the public outbound addresses, checked for attacker
+	// contact. Redacted storage also checks inbound ones: an attacker's
+	// address is kept in full wherever it appears.
+	var outIPs, allIPs []string
 	for _, p := range cd.Peers {
 		a, _ := netip.ParseAddr(p.RAddr)
+		// Only public addresses: a LAN machine whose user once mistyped a
+		// password is on the attack list too, and this host talking to it
+		// is normal.
+		public := a.IsGlobalUnicast() && !a.IsPrivate()
+		if public {
+			allIPs = append(allIPs, p.RAddr)
+		}
 		if a.IsLoopback() || a.IsUnspecified() || inboundPeer(p, listening) {
 			continue
 		}
 		outbound = append(outbound, p)
-		// Only public addresses: a LAN machine whose user once mistyped a
-		// password is on the attack list too, and this host talking to it
-		// is normal.
-		if a.IsGlobalUnicast() && !a.IsPrivate() {
-			ips = append(ips, p.RAddr)
+		if public {
+			outIPs = append(outIPs, p.RAddr)
 		}
 	}
-	if err := upsertHostSecurityPeers(ctx, q, hostID, outbound); err != nil {
-		return nil, err
-	}
-	if len(outbound) == 0 {
-		return nil, nil
+	ips := outIPs
+	if redacted {
+		ips = allIPs
 	}
 	attacker := map[string]bool{}
 	if len(ips) > 0 {
@@ -982,11 +988,31 @@ func checkConnections(ctx context.Context, q *db.Queries, hostID string, cd *sec
 			Ips: slices.Compact(ips), Since: pgtime.From(now.Add(-attackContactWindow)), MinHosts: 1,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, ip := range hits {
 			attacker[ip] = true
 		}
+	}
+	var red *peerRedactor
+	stored := outbound
+	if redacted {
+		addrs := make([]string, 0, len(cd.Peers))
+		for _, p := range cd.Peers {
+			addrs = append(addrs, p.RAddr)
+		}
+		var err error
+		if red, err = newPeerRedactor(ctx, q, addrs, attacker); err != nil {
+			return nil, nil, err
+		}
+		stored = make([]secPeer, len(outbound))
+		for i, p := range outbound {
+			p.RAddr = red.addr(p.RAddr)
+			stored[i] = p
+		}
+	}
+	if err := upsertHostSecurityPeers(ctx, q, hostID, stored); err != nil {
+		return nil, nil, err
 	}
 	// One event per address and per key; the first peer (the agent sorts
 	// them) supplies the evidence.
@@ -1011,10 +1037,11 @@ func checkConnections(ctx context.Context, q *db.Queries, hostID string, cd *sec
 			continue
 		}
 		ev := peerEvidence(p)
+		ev["ip"] = red.addr(p.RAddr)
 		ev["key"] = key
 		events = append(events, secEvent{"new_outbound", "warning", "out:" + hostID + ":" + key, ev})
 	}
-	return events, nil
+	return events, red, nil
 }
 
 // maxNewOutboundEvents caps the new_outbound events one report opens, so a
@@ -1922,11 +1949,17 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		// The outbound baseline calibrates on its own: an agent upgraded after
 		// the host's learning window must not report every program it talks to.
 		learning := autoLearn || security.AutoLearnKeys(stats["connection_count"].N)
-		connEvents, err := checkConnections(ctx, q, hostID, conns, listening, learning, observe, &in, now)
+		connEvents, red, err := checkConnections(ctx, q, hostID, conns, listening, learning,
+			tuningRow.PeerIPStorage == PeerIPStorageRedacted, observe, &in, now)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, connEvents...)
+		if red != nil && detail.Connections != nil {
+			for i := range detail.Connections.Peers {
+				detail.Connections.Peers[i].Raddr = red.addr(detail.Connections.Peers[i].Raddr)
+			}
+		}
 	}
 
 	risk, factors := security.Score(in)
@@ -2083,8 +2116,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if rep.SaltID != "" {
 		saltID = &rep.SaltID
 	}
+	reportID := uuid.NewString()
 	if err := q.InsertHostSecurityReport(ctx, db.InsertHostSecurityReportParams{
-		ID: uuid.NewString(), HostID: hostID, CollectedAt: pgtime.From(rep.CollectedAt), SchemaVersion: int32(rep.Schema),
+		ID: reportID, HostID: hostID, CollectedAt: pgtime.From(rep.CollectedAt), SchemaVersion: int32(rep.Schema),
 		SaltID: saltID, CoverageOk: int32(coverageOK), CoverageTotal: int32(len(enabled)), RiskScore: &risk32,
 		Posture: posture, Factors: factorsJSON, CollectorStatus: statusJSON, Metrics: metricsJSON,
 		CollectorReasons: reasonsJSON,
@@ -2156,6 +2190,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		}
 	}
 	if err := q.SetHostSecurityLatestDetail(ctx, db.SetHostSecurityLatestDetailParams{HostID: hostID, LatestDetail: detailJSON}); err != nil {
+		return nil, err
+	}
+	if err := saveReportSnapshot(ctx, q, hostID, reportID, rep.CollectedAt, detailJSON, now); err != nil {
 		return nil, err
 	}
 	if err := q.UpsertHostSecurityHourly(ctx, db.UpsertHostSecurityHourlyParams{

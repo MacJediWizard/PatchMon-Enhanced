@@ -50,6 +50,13 @@ describe("checkTuning", () => {
 		[{ band_high: "40.5" }, "band_high", "Enter a whole number"],
 		[{ ewma_alpha: "" }, "ewma_alpha", "Enter a value"],
 		[{ ewma_alpha: "abc" }, "ewma_alpha", "Enter a number"],
+		[{ history_days: "0" }, "history_days", "Between 1 and 30"],
+		[{ history_days: "31" }, "history_days", "Between 1 and 30"],
+		[{ history_max: "9" }, "history_max", "Between 10 and 2000"],
+		[{ history_max: "2001" }, "history_max", "Between 10 and 2000"],
+		[{ history_max: "50.5" }, "history_max", "Enter a whole number"],
+		[{ peer_ip_storage: "hashed" }, "peer_ip_storage", "Choose one"],
+		[{ peer_ip_storage: undefined }, "peer_ip_storage", "Choose one"],
 	])("refuses %o", (change, field, message) => {
 		const { errors } = checkTuning(form(change));
 		expect(errors[field]).toBe(message);
@@ -66,6 +73,9 @@ describe("checkTuning", () => {
 				risk_fire: "100",
 				risk_clear: "99",
 				interval_s: "3600",
+				history_days: "30",
+				history_max: "2000",
+				peer_ip_storage: "redacted",
 			}),
 		);
 		expect(errors).toEqual({});
@@ -92,11 +102,18 @@ describe("toTuningForm and sameTuning", () => {
 	it("fills missing values with the defaults", () => {
 		expect(toTuningForm({ risk_fire: 20 }).risk_fire).toBe("20");
 		expect(toTuningForm(undefined).interval_s).toBe("300");
+		expect(toTuningForm(undefined).peer_ip_storage).toBe("full");
 	});
 	it("compares by value", () => {
 		expect(sameTuning(DEFAULT_TUNING, { ...DEFAULT_TUNING })).toBe(true);
 		expect(
 			sameTuning(DEFAULT_TUNING, { ...DEFAULT_TUNING, risk_fire: 17 }),
+		).toBe(false);
+		expect(
+			sameTuning(DEFAULT_TUNING, {
+				...DEFAULT_TUNING,
+				peer_ip_storage: "redacted",
+			}),
 		).toBe(false);
 		expect(sameTuning(DEFAULT_TUNING, undefined)).toBe(false);
 	});

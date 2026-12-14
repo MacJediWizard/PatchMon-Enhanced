@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { formatError, formatRelativeTime, securityAPI } from "../../utils/api";
 import { AiWarning, SecurityAiCard } from "./AiInsights";
+import CheckNowButton from "./CheckNowButton";
 import { HostHealthCard } from "./HostHealthCard";
 import { IncidentTimeline } from "./IncidentTimeline";
 import { FleetPatchPriorityCard } from "./PatchPriorityCard";
@@ -454,6 +455,11 @@ export default function SecurityInsights({ canManage = false }) {
 
 	return (
 		<div className="space-y-6">
+			{canManage && (
+				<div className="flex justify-end">
+					<CheckNowButton refreshKeys={[["security-summary"]]} />
+				</div>
+			)}
 			<SecurityAsk />
 			<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
 				<Tile

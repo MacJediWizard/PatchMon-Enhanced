@@ -51,9 +51,9 @@ export function ScoringTuningCard() {
 				Scoring and baselines
 			</h2>
 			<p className="mt-1 text-sm text-secondary-600 dark:text-secondary-300">
-				How PatchMon learns what is normal on each host and how it turns what it
-				finds into a risk score. Changes apply to new reports only. The defaults
-				suit most fleets.
+				How PatchMon learns what is normal on each host, how it turns what it
+				finds into a risk score, and how much report history it keeps. Changes
+				apply to new reports only. The defaults suit most hosts.
 			</p>
 			{isLoading ? (
 				<p className="mt-3 text-sm text-secondary-500">Loading…</p>
@@ -81,19 +81,38 @@ export function ScoringTuningCard() {
 									>
 										{f.label}
 									</label>
-									<input
-										id={id}
-										type="number"
-										inputMode={f.whole ? "numeric" : "decimal"}
-										step={f.step}
-										value={form[f.key]}
-										aria-invalid={!!problem}
-										aria-describedby={`${id}-help`}
-										onChange={(e) =>
-											setEdits({ ...form, [f.key]: e.target.value })
-										}
-										className={`${inputClass} mt-1`}
-									/>
+									{f.options ? (
+										<select
+											id={id}
+											value={form[f.key]}
+											aria-invalid={!!problem}
+											aria-describedby={`${id}-help`}
+											onChange={(e) =>
+												setEdits({ ...form, [f.key]: e.target.value })
+											}
+											className={`${inputClass} mt-1`}
+										>
+											{f.options.map((o) => (
+												<option key={o.value} value={o.value}>
+													{o.label}
+												</option>
+											))}
+										</select>
+									) : (
+										<input
+											id={id}
+											type="number"
+											inputMode={f.whole ? "numeric" : "decimal"}
+											step={f.step}
+											value={form[f.key]}
+											aria-invalid={!!problem}
+											aria-describedby={`${id}-help`}
+											onChange={(e) =>
+												setEdits({ ...form, [f.key]: e.target.value })
+											}
+											className={`${inputClass} mt-1`}
+										/>
+									)}
 									<p
 										id={`${id}-help`}
 										className={`mt-1 text-xs ${problem ? "text-red-600 dark:text-red-400" : "text-secondary-500 dark:text-secondary-400"}`}
