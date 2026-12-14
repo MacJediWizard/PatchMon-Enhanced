@@ -738,6 +738,9 @@ func TestGapChecksRegistered(t *testing.T) {
 		"mac_denial":            "warning",
 		"config_perm_change":    "warning",
 		"sensitive_file_change": "warning",
+		"process_surge":         "warning",
+		"connection_surge":      "warning",
+		"audit_anomaly":         "warning",
 	}
 	types := SecurityAlertTypes()
 	for ev, sev := range want {
@@ -923,5 +926,97 @@ func TestSecurityIncidentKindPermChange(t *testing.T) {
 	if title != "/etc/shadow got the same permissions on 2 hosts" ||
 		msg != "/etc/shadow changed mode (now 0666) or owner the same way on web1, web2, with its content unchanged. Fine if you rolled it out yourself." {
 		t.Fatalf("perm: %q / %q", title, msg)
+	}
+}
+
+// Staleness uses the host's effective interval: three missed checks.
+func TestIsSecurityStaleUsesEffectiveInterval(t *testing.T) {
+	now := time.Now()
+	h := db.ListHostSecurityMonitorRowsRow{LastReportAt: pgtype.Timestamp{Time: now.Add(-20 * time.Minute), Valid: true}}
+	for _, c := range []struct {
+		interval int32
+		want     bool
+	}{{300, true}, {600, false}, {0, true}} { // 0: the 5 minute default
+		h.EffectiveIntervalS = c.interval
+		if got := isSecurityStale(h, now); got != c.want {
+			t.Errorf("interval %d: stale %v, want %v", c.interval, got, c.want)
+		}
+	}
+}
+
+func TestRiskSeverityFollowsTuning(t *testing.T) {
+	tn := security.Tuning{Alpha: 0.02, Sigmas: 3, Bands: security.Bands{Elevated: 30, High: 60, Critical: 90}, RiskFire: 30, RiskClear: 20}
+	cases := map[int]string{20: "", 55: "warning", 70: "error", 95: "critical"}
+	for risk, want := range cases {
+		if got := riskSeverityWith(tn, risk); got != want {
+			t.Errorf("riskSeverityWith(%d) = %q, want %q", risk, got, want)
+		}
+	}
+}
+
+func TestAnomalyAlertText(t *testing.T) {
+	cases := []struct {
+		text      func(string, evidence) (string, string)
+		ev        evidence
+		title, ms string
+	}{
+		{auditAnomalyText, evidence{"metric": "file_access_total", "count": 40.0, "baseline": 2.4}, "Unusual audit activity on web1",
+			"Sensitive files were accessed 40 times on web1 in one report; usually about 2."},
+		{auditAnomalyText, evidence{"metric": "privesc_su_total", "count": 30.0, "baseline": 3.0}, "Unusual audit activity on web1",
+			"sudo, su or pkexec ran 30 times on web1 in one report; usually about 3."},
+		{auditAnomalyText, evidence{"metric": "mac_denials_total", "count": 12.0, "baseline": 0.6}, "Unusual audit activity on web1",
+			"SELinux or AppArmor blocked 12 actions on web1 in one report; usually about 1."},
+	}
+	for _, c := range cases {
+		title, msg := c.text("web1", c.ev)
+		if title != c.title || msg != c.ms {
+			t.Errorf("got %q / %q", title, msg)
+		}
+	}
+}
+
+func TestSecurityMonitor_SurgeAndAuditAnomaly(t *testing.T) {
+	e := newMonitorEnv(t)
+	proc := "anom:" + e.host + ":process_surge"
+	audit := "anom:" + e.host + ":audit_anomaly:mac_denials_total"
+	e.sql(`INSERT INTO host_security_events (id, host_id, type, severity, condition_key, evidence) VALUES
+		('evp', $1, 'process_surge', 'warning', $2, '{"count":420,"baseline":180.4}'),
+		('eva', $1, 'audit_anomaly', 'warning', $3, '{"metric":"mac_denials_total","count":25,"baseline":1.2}')`,
+		e.host, proc, audit)
+	got := e.run(0)
+	if len(got) != 2 {
+		t.Fatalf("want two notifications, got %v", eventTypes(got))
+	}
+	for _, p := range got {
+		switch p.EventType {
+		case "security_process_surge":
+			if p.Title != "Unusual number of processes on web1" || p.Message != "420 processes are running on web1; it usually runs about 180." {
+				t.Errorf("process surge %q / %q", p.Title, p.Message)
+			}
+		case "security_audit_anomaly":
+			if p.ReferenceID != audit || !strings.Contains(p.Message, "SELinux or AppArmor blocked 25 actions") {
+				t.Errorf("audit anomaly %q / %q", p.ReferenceID, p.Message)
+			}
+		default:
+			t.Errorf("unexpected %s", p.EventType)
+		}
+	}
+	e.sql(`UPDATE host_security_events SET resolved_at = now() WHERE id = 'evp'`)
+	got = e.run(time.Minute)
+	if len(got) != 1 || got[0].EventType != "security_process_surge_resolved" {
+		t.Fatalf("resolve run: %v", eventTypes(got))
+	}
+}
+
+func TestSecurityMonitor_RiskHighUsesTunedBands(t *testing.T) {
+	e := newMonitorEnv(t)
+	e.sql(`UPDATE settings SET security_band_elevated = 30, security_band_high = 60, security_band_critical = 90`)
+	e.sql(`UPDATE host_security_state SET risk_score = 55, posture = 'ELEVATED', risk_high_since = $2 WHERE host_id = $1`, e.host, e.start)
+	got := e.run(0)
+	if len(got) != 1 || got[0].EventType != "security_risk_high" || got[0].Severity != "warning" {
+		t.Fatalf("want a warning risk alert for 55 under raised bands, got %+v", got)
+	}
+	if !strings.Contains(got[0].Message, "(ELEVATED)") {
+		t.Errorf("message %q", got[0].Message)
 	}
 }

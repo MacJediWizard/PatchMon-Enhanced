@@ -371,7 +371,7 @@ func TestExtractCommandsCap(t *testing.T) {
 
 func TestReviewResponse(t *testing.T) {
 	text := "Free space first:\n```\ndf -h\n```\nIf you really want to start over:\n```\nsudo rm -rf /\n```\nOr restart it:\n```\nsystemctl restart nginx\n```"
-	got := ReviewResponse(text)
+	got := ReviewResponse(text, DefaultPolicyConfig())
 	if len(got) != 3 {
 		t.Fatalf("got %d commands, want 3: %+v", len(got), got)
 	}
@@ -390,7 +390,7 @@ func TestReviewResponse(t *testing.T) {
 	if w := Worst(nil); w != VerdictSafe {
 		t.Errorf("Worst(nil) = %s, want safe", w)
 	}
-	if empty := ReviewResponse("No commands here."); empty == nil || len(empty) != 0 {
+	if empty := ReviewResponse("No commands here.", DefaultPolicyConfig()); empty == nil || len(empty) != 0 {
 		t.Errorf("ReviewResponse with no commands = %#v, want an empty non-nil slice", empty)
 	}
 }
@@ -400,7 +400,7 @@ func TestPolicyJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(b), `{"command":"df -h","policy":{"verdict":"safe","reasons":[]}}`; got != want {
+	if got, want := string(b), `{"command":"df -h","policy":{"verdict":"safe","base_verdict":"safe","reasons":[]}}`; got != want {
 		t.Errorf("JSON = %s, want %s", got, want)
 	}
 }
@@ -419,5 +419,148 @@ func TestProtectedPath(t *testing.T) {
 		if got := protectedPath(tt.p); got != tt.want {
 			t.Errorf("protectedPath(%q) = %v, want %v", tt.p, got, tt.want)
 		}
+	}
+}
+
+func TestApplyPolicy(t *testing.T) {
+	warn := Policy{Verdict: VerdictWarning, BaseVerdict: VerdictWarning, Reasons: []string{"restarts a service"}}
+	block := Policy{Verdict: VerdictBlocked, BaseVerdict: VerdictBlocked, Reasons: []string{"deletes the root file system"}}
+	safe := Policy{Verdict: VerdictSafe, BaseVerdict: VerdictSafe, Reasons: []string{}}
+	allow := []AllowEntry{
+		{Pattern: "systemctl restart nginx", Match: AllowMatchExact},
+		{Pattern: "journalctl -u", Match: AllowMatchPrefix},
+		{Pattern: "rm", Match: AllowMatchPrefix},
+		{Pattern: "docker ps", Match: ""}, // an empty match is exact
+		{Pattern: "apt", Match: "regex"},  // an unknown match never matches
+	}
+	cfg := func(level string) PolicyConfig { return PolicyConfig{Level: level, Allowlist: allow} }
+	const normal, strict, permissive = PolicyLevelNormal, PolicyLevelStrict, PolicyLevelPermissive
+
+	tests := []struct {
+		name   string
+		cmd    string
+		base   Policy
+		cfg    PolicyConfig
+		want   Verdict
+		reason string // a reason that must be present, when set
+		by     string
+	}{
+		{"normal warning unchanged", "systemctl restart redis", warn, cfg(normal), VerdictWarning, "", ""},
+		{"normal safe unchanged", "uptime", safe, cfg(normal), VerdictSafe, "", ""},
+		{"unknown level is normal", "systemctl restart redis", warn, cfg("loose"), VerdictWarning, "", ""},
+
+		{"exact allow", "systemctl restart nginx", warn, cfg(normal), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"exact allow extra spaces", "  systemctl   restart\tnginx ", warn, cfg(normal), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"exact allow copied prompt", "$ systemctl restart nginx", warn, cfg(normal), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"exact needs whole command", "systemctl restart nginx now", warn, cfg(normal), VerdictWarning, "", ""},
+		{"exact is case sensitive", "Systemctl restart nginx", warn, cfg(normal), VerdictWarning, "", ""},
+		{"empty match is exact", "docker ps", warn, cfg(normal), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"empty match is not prefix", "docker ps -a", warn, cfg(normal), VerdictWarning, "", ""},
+		{"unknown match ignored", "apt", warn, cfg(normal), VerdictWarning, "", ""},
+		{"prefix allow", "journalctl -u nginx --since today", warn, cfg(normal), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"prefix equals whole", "journalctl -u", warn, cfg(normal), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"prefix word boundary", "journalctl -until", warn, cfg(normal), VerdictWarning, "", ""},
+		{"prefix word boundary rm", "rmdir /tmp/x", warn, cfg(normal), VerdictWarning, "", ""},
+
+		{"operator ;", "systemctl restart nginx; reboot", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator &&", "journalctl -u nginx && reboot", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator &", "journalctl -u nginx & reboot", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator ||", "journalctl -u nginx || reboot", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator |", "journalctl -u nginx | sh", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator backtick", "journalctl -u `reboot`", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator $(", "journalctl -u $(reboot)", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator >", "journalctl -u nginx > /etc/passwd", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator <", "journalctl -u nginx < x", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator newline", "systemctl restart nginx\nreboot", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator other control", "journalctl -u nginx\x00", warn, cfg(normal), VerdictWarning, "", ""},
+		{"operator under strict blocks", "systemctl restart nginx; reboot", warn, cfg(strict), VerdictBlocked, reasonStrict, AdjustedByLevel},
+
+		{"blocked never allow listed", "rm -rf /", block, cfg(normal), VerdictBlocked, "deletes the root file system", ""},
+		{"blocked never permissive", "rm -rf /", block, cfg(permissive), VerdictBlocked, "deletes the root file system", ""},
+		{"blocked under strict", "rm -rf /", block, cfg(strict), VerdictBlocked, "deletes the root file system", ""},
+
+		{"strict blocks warning", "systemctl restart redis", warn, cfg(strict), VerdictBlocked, reasonStrict, AdjustedByLevel},
+		{"strict keeps reasons", "systemctl restart redis", warn, cfg(strict), VerdictBlocked, "restarts a service", AdjustedByLevel},
+		{"strict safe stays safe", "uptime", safe, cfg(strict), VerdictSafe, "", ""},
+		{"strict allow list wins", "systemctl restart nginx", warn, cfg(strict), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+
+		{"permissive allows warning", "systemctl restart redis", warn, cfg(permissive), VerdictSafe, reasonPermissive, AdjustedByLevel},
+		{"permissive keeps reasons", "systemctl restart redis", warn, cfg(permissive), VerdictSafe, "restarts a service", AdjustedByLevel},
+		{"permissive allow list first", "systemctl restart nginx", warn, cfg(permissive), VerdictSafe, reasonAllowlisted, AdjustedByAllowlist},
+		{"no allow list", "systemctl restart nginx", warn, PolicyConfig{Level: normal}, VerdictWarning, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, by := applyPolicy(tt.cmd, tt.base, tt.cfg)
+			if got.Verdict != tt.want || by != tt.by {
+				t.Fatalf("got %s by %q (%v), want %s by %q", got.Verdict, by, got.Reasons, tt.want, tt.by)
+			}
+			if got.BaseVerdict != tt.base.Verdict {
+				t.Errorf("base_verdict %s, want %s", got.BaseVerdict, tt.base.Verdict)
+			}
+			if tt.reason != "" && !slices.Contains(got.Reasons, tt.reason) {
+				t.Errorf("reasons %v lack %q", got.Reasons, tt.reason)
+			}
+			if !slices.Equal(got.Reasons[:len(tt.base.Reasons)], tt.base.Reasons) {
+				t.Errorf("base reasons not kept: %v", got.Reasons)
+			}
+			if by == "" && len(got.Reasons) != len(tt.base.Reasons) {
+				t.Errorf("an unchanged verdict gained reasons: %v", got.Reasons)
+			}
+			if p := ApplyPolicy(tt.cmd, tt.base, tt.cfg); p.Verdict != got.Verdict || !slices.Equal(p.Reasons, got.Reasons) {
+				t.Error("ApplyPolicy disagrees with applyPolicy")
+			}
+		})
+	}
+	// The caller's reasons slice is never written to.
+	before := slices.Clone(warn.Reasons)
+	_ = ApplyPolicy("systemctl restart redis", warn, cfg(strict))
+	if !slices.Equal(warn.Reasons, before) {
+		t.Errorf("base reasons changed: %v", warn.Reasons)
+	}
+}
+
+// The real classifier with the policy: a blocked command stays blocked even
+// when an allow list entry and the permissive level would cover it.
+func TestReviewCommandWithPolicy(t *testing.T) {
+	cfg := PolicyConfig{Level: PolicyLevelPermissive, Allowlist: []AllowEntry{
+		{Pattern: "rm -rf", Match: AllowMatchPrefix},
+		{Pattern: "sudo", Match: AllowMatchPrefix},
+	}}
+	for _, cmd := range []string{"rm -rf /", "sudo rm -rf /etc", `sudo sh -c "rm -rf /"`} {
+		if got := ReviewCommand(cmd, cfg); got.Policy.Verdict != VerdictBlocked || got.Policy.BaseVerdict != VerdictBlocked || got.AdjustedBy != "" {
+			t.Errorf("%q: %+v by %q, want blocked and unchanged", cmd, got.Policy, got.AdjustedBy)
+		}
+	}
+	got := ReviewCommand("rm -rf /tmp/build", cfg)
+	if got.Policy.Verdict != VerdictSafe || got.Policy.BaseVerdict != VerdictWarning || got.AdjustedBy != AdjustedByAllowlist {
+		t.Errorf("allow listed warning: %+v by %q", got.Policy, got.AdjustedBy)
+	}
+	if got := ReviewCommand("uptime", PolicyConfig{Level: PolicyLevelStrict}); got.Policy.Verdict != VerdictSafe || got.AdjustedBy != "" {
+		t.Errorf("strict read-only: %+v", got.Policy)
+	}
+
+	text := "```\ndf -h\n```\n```\nsystemctl restart nginx\n```\n```\nsudo rm -rf /\n```"
+	strict := ReviewResponse(text, PolicyConfig{Level: PolicyLevelStrict})
+	if len(strict) != 3 {
+		t.Fatalf("got %d commands: %+v", len(strict), strict)
+	}
+	for i, v := range []Verdict{VerdictSafe, VerdictBlocked, VerdictBlocked} {
+		if strict[i].Policy.Verdict != v {
+			t.Errorf("strict %q = %s, want %s", strict[i].Command, strict[i].Policy.Verdict, v)
+		}
+	}
+	if WorstBase(strict) != VerdictBlocked || WorstBase(strict[:2]) != VerdictWarning || Worst(strict[:2]) != VerdictBlocked {
+		t.Errorf("WorstBase or Worst wrong: %+v", strict)
+	}
+	if WorstBase([]SuggestedCommand{{Policy: Policy{Verdict: VerdictWarning}}}) != VerdictWarning {
+		t.Error("WorstBase must fall back to the verdict when base_verdict is empty")
+	}
+	b, err := json.Marshal(strict[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"verdict":"blocked","base_verdict":"warning"`) || strings.Contains(string(b), "adjusted") {
+		t.Errorf("JSON %s", b)
 	}
 }

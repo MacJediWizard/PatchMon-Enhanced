@@ -25,21 +25,8 @@ const (
 	StaleIntervals = 3
 )
 
-// Band maps a risk score to its posture band.
-func Band(risk int) string {
-	switch {
-	case risk <= 0:
-		return PostureHealthy
-	case risk < 16:
-		return PostureLow
-	case risk < 40:
-		return PostureElevated
-	case risk < 70:
-		return PostureHigh
-	default:
-		return PostureCritical
-	}
-}
+// Band maps a risk score to its posture band with the default tuning.
+func Band(risk int) string { return DefaultTuning().Band(risk) }
 
 // PostureInput is what decides the posture shown for a host.
 type PostureInput struct {
@@ -51,24 +38,9 @@ type PostureInput struct {
 	Now         time.Time
 }
 
-// Posture returns the displayed posture. Overrides win over the score band in
-// this order: unsupported, stale, then learning/calibrating (the score is
-// still shown beside those, it just is not trusted yet).
-func Posture(in PostureInput) string {
-	if !in.Supported {
-		return PostureUnsupported
-	}
-	if IsStale(in.LastReport, in.Interval, in.Now) {
-		return PostureStale
-	}
-	switch PhaseFor(in.SampleCount) {
-	case PhaseLearning:
-		return PostureLearning
-	case PhaseCalibrating:
-		return PostureCalibrating
-	}
-	return Band(in.Risk)
-}
+// Posture returns the displayed posture with the default tuning (see
+// Tuning.Posture).
+func Posture(in PostureInput) string { return DefaultTuning().Posture(in) }
 
 // IsStale reports whether a host has missed StaleIntervals report intervals.
 // A host that has never reported is stale.
@@ -82,22 +54,9 @@ func IsStale(last time.Time, interval time.Duration, now time.Time) bool {
 	return now.Sub(last) > StaleIntervals*interval
 }
 
-// NextRiskHigh advances the risk_high alert state by one report and returns
-// the new state. belowCount counts consecutive reports under RiskHighClear
+// NextRiskHigh advances the risk_high alert state by one report with the
+// default tuning. belowCount counts consecutive reports under RiskHighClear
 // while the alert is active.
 func NextRiskHigh(active bool, belowCount, risk int) (bool, int) {
-	if !active {
-		if risk >= RiskHighFire {
-			return true, 0
-		}
-		return false, 0
-	}
-	if risk >= RiskHighClear {
-		return true, 0
-	}
-	belowCount++
-	if belowCount >= RiskHighClearReports {
-		return false, 0
-	}
-	return true, belowCount
+	return DefaultTuning().NextRiskHigh(active, belowCount, risk)
 }

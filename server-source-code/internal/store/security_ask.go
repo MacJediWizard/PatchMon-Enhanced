@@ -298,7 +298,7 @@ func askHostsByPosture(ctx context.Context, q *db.Queries, p askcat.Params, host
 	}
 	var keep []hp
 	for _, h := range all {
-		if !hosts.has(h.HostID) || FleetPosture(h.Posture, h.LastReportAt.Time, now) != want {
+		if !hosts.has(h.HostID) || FleetPosture(h.Posture, h.LastReportAt.Time, h.EffectiveIntervalS, now) != want {
 			continue
 		}
 		keep = append(keep, hp{h.HostID, hostLabel(h.FriendlyName, h.Hostname), h.RiskScore, pgTimePtr(h.LastReportAt)})
@@ -327,7 +327,7 @@ func askHostsNotReporting(ctx context.Context, q *db.Queries, p askcat.Params, h
 	for _, h := range got {
 		r := hostRow(h.HostID, h.HostName)
 		r["last_report"] = pgTimePtr(h.LastReportAt)
-		r["posture"] = FleetPosture(h.Posture, h.LastReportAt.Time, now)
+		r["posture"] = FleetPosture(h.Posture, h.LastReportAt.Time, h.EffectiveIntervalS, now)
 		rows = append(rows, r)
 	}
 	rows, more := cut(rows, limit)

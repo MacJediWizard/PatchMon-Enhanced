@@ -27,10 +27,13 @@ func (v Verdict) rank() int {
 }
 
 // Policy is the verdict for one command and why it was given. Reasons is
-// empty for a safe command.
+// empty for a safe command the admin policy did not change. BaseVerdict is
+// the verdict before the policy level and allow list, so the UI can show
+// what the policy changed.
 type Policy struct {
-	Verdict Verdict  `json:"verdict"`
-	Reasons []string `json:"reasons"`
+	Verdict     Verdict  `json:"verdict"`
+	BaseVerdict Verdict  `json:"base_verdict"`
+	Reasons     []string `json:"reasons"`
 }
 
 // SuggestedCommand is one command the terminal assistant suggested, with the
@@ -39,6 +42,9 @@ type Policy struct {
 type SuggestedCommand struct {
 	Command string `json:"command"`
 	Policy  Policy `json:"policy"`
+	// AdjustedBy says what changed the verdict (AdjustedByAllowlist or
+	// AdjustedByLevel), or is empty. It is for the audit log only.
+	AdjustedBy string `json:"-"`
 }
 
 // Limits for pulling commands out of an assistant reply. They match what the
@@ -89,14 +95,20 @@ func ExtractCommands(text string) []string {
 }
 
 // ReviewResponse extracts the commands from an assistant reply and gives
-// each its policy decision.
-func ReviewResponse(text string) []SuggestedCommand {
+// each its policy decision under the admin's policy.
+func ReviewResponse(text string, cfg PolicyConfig) []SuggestedCommand {
 	cmds := ExtractCommands(text)
 	out := make([]SuggestedCommand, 0, len(cmds))
 	for _, c := range cmds {
-		out = append(out, SuggestedCommand{Command: c, Policy: ClassifyCommand(c)})
+		out = append(out, ReviewCommand(c, cfg))
 	}
 	return out
+}
+
+// ReviewCommand classifies one command line and applies the admin's policy.
+func ReviewCommand(cmd string, cfg PolicyConfig) SuggestedCommand {
+	p, by := applyPolicy(cmd, ClassifyCommand(cmd), cfg)
+	return SuggestedCommand{Command: cmd, Policy: p, AdjustedBy: by}
 }
 
 // Worst returns the most severe verdict among the commands.
@@ -108,6 +120,27 @@ func Worst(cmds []SuggestedCommand) Verdict {
 		}
 	}
 	return v
+}
+
+// WorstBase returns the most severe verdict among the commands before the
+// admin policy changed any of them.
+func WorstBase(cmds []SuggestedCommand) Verdict {
+	v := VerdictSafe
+	for _, c := range cmds {
+		if b := c.Policy.base(); b.rank() > v.rank() {
+			v = b
+		}
+	}
+	return v
+}
+
+// base is the verdict before the admin policy. A Policy built without one
+// (older callers) was not changed, so it is the verdict itself.
+func (p Policy) base() Verdict {
+	if p.BaseVerdict == "" {
+		return p.Verdict
+	}
+	return p.BaseVerdict
 }
 
 // ClassifyCommand decides whether a shell command line is safe (read-only
@@ -179,6 +212,7 @@ func (c *classifier) policy() Policy {
 			p.Reasons = append(p.Reasons, f.reason)
 		}
 	}
+	p.BaseVerdict = p.Verdict
 	return p
 }
 

@@ -499,7 +499,8 @@ func (q *Queries) AskHostsExist(ctx context.Context, ids []string) ([]AskHostsEx
 
 const askHostsNotReporting = `-- name: AskHostsNotReporting :many
 SELECT h.id AS host_id, COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)::TEXT AS host_name,
-       s.last_report_at, s.posture
+       s.last_report_at, s.posture,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s
 FROM hosts h
 LEFT JOIN host_security_state s ON s.host_id = h.id
 WHERE h.security_enabled
@@ -517,10 +518,11 @@ type AskHostsNotReportingParams struct {
 }
 
 type AskHostsNotReportingRow struct {
-	HostID       string           `json:"host_id"`
-	HostName     string           `json:"host_name"`
-	LastReportAt pgtype.Timestamp `json:"last_report_at"`
-	Posture      *string          `json:"posture"`
+	HostID             string           `json:"host_id"`
+	HostName           string           `json:"host_name"`
+	LastReportAt       pgtype.Timestamp `json:"last_report_at"`
+	Posture            *string          `json:"posture"`
+	EffectiveIntervalS int32            `json:"effective_interval_s"`
 }
 
 func (q *Queries) AskHostsNotReporting(ctx context.Context, arg AskHostsNotReportingParams) ([]AskHostsNotReportingRow, error) {
@@ -542,6 +544,7 @@ func (q *Queries) AskHostsNotReporting(ctx context.Context, arg AskHostsNotRepor
 			&i.HostName,
 			&i.LastReportAt,
 			&i.Posture,
+			&i.EffectiveIntervalS,
 		); err != nil {
 			return nil, err
 		}

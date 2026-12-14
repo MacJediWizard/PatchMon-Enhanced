@@ -1007,7 +1007,7 @@ func fdKey(h secHighFD) string {
 // be above it and above its own normal. Deleted and temp-folder programs
 // keep the fixed rule, since that is where an impostor would sit. samples
 // are this report's per-program maxima, learned as baseline-only metrics.
-func highFDProcs(list []secHighFD, stats map[string]security.Stats, fdThreshold int) (procs []string, samples map[string]float64, err error) {
+func highFDProcs(list []secHighFD, stats map[string]security.Stats, fdThreshold int, tuning security.Tuning) (procs []string, samples map[string]float64, err error) {
 	fdMax := map[string]secHighFD{}
 	var noBaseline []secHighFD
 	for _, h := range list {
@@ -1054,7 +1054,7 @@ func highFDProcs(list []secHighFD, stats map[string]security.Stats, fdThreshold 
 			}
 			tracked++
 		}
-		if h.FDs > fdThreshold && st.Excess(float64(h.FDs)) > 0 {
+		if h.FDs > fdThreshold && tuning.Excess(st, float64(h.FDs)) > 0 {
 			procs = append(procs, h.Name)
 		}
 		samples[k] = float64(h.FDs)

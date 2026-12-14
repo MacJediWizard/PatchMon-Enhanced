@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ type securityData struct {
 	hosts    []db.ListHostSecurityMonitorRowsRow
 	hostDown map[string]bool
 	now      time.Time
+	tuning   security.Tuning // the admin's score bands; zero means the defaults
 
 	attackers []db.ListFleetAttackersRow
 	incidents []db.ListSecurityIncidentsRow // open only
@@ -105,6 +107,17 @@ var securityChecks = []securityCheck{
 			return fmt.Sprintf("Unusual sudo or su use on %s", host),
 				fmt.Sprintf("sudo, su or pkexec ran %s times on %s in one report; it usually runs about %s times.", ev.num("count"), host, ev.num("baseline"))
 		}),
+	eventCheck("process_surge", "warning", "Unusual number of processes", "The number of processes is back to normal",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Unusual number of processes on %s", host),
+				fmt.Sprintf("%s processes are running on %s; it usually runs about %s.", ev.num("count"), host, ev.about("baseline"))
+		}),
+	eventCheck("connection_surge", "warning", "Unusual number of connections", "The number of connections is back to normal",
+		func(host string, ev evidence) (string, string) {
+			return fmt.Sprintf("Unusual number of connections on %s", host),
+				fmt.Sprintf("%s has %s connections open; it usually has about %s.", host, ev.num("count"), ev.about("baseline"))
+		}),
+	eventCheck("audit_anomaly", "warning", "Unusual audit activity", "Audit activity is back to normal", auditAnomalyText),
 	eventCheck("config_world_writable", "warning", "Config file anyone can change", "The file is no longer writable by everyone",
 		func(host string, ev evidence) (string, string) {
 			return fmt.Sprintf("Config file anyone can change on %s", host),
@@ -407,11 +420,30 @@ func connectionProgram(ev evidence) string {
 	return "A program"
 }
 
-// riskSeverity maps a risk score to an alert severity. While the alert is
-// held open by hysteresis the score can sit in the LOW band; the configured
-// severity is used then.
-func riskSeverity(risk int) string {
-	switch security.Band(risk) {
+// auditAnomalyText words an audit_anomaly event by the total that rose.
+func auditAnomalyText(host string, ev evidence) (string, string) {
+	title := fmt.Sprintf("Unusual audit activity on %s", host)
+	n, usual := ev.num("count"), ev.about("baseline")
+	switch ev.opt("metric") {
+	case security.AuditFileAccess:
+		return title, fmt.Sprintf("Sensitive files were accessed %s times on %s in one report; usually about %s.", n, host, usual)
+	case security.AuditPrivescSu:
+		return title, fmt.Sprintf("sudo, su or pkexec ran %s times on %s in one report; usually about %s.", n, host, usual)
+	case security.AuditMacDenials:
+		return title, fmt.Sprintf("SELinux or AppArmor blocked %s actions on %s in one report; usually about %s.", n, host, usual)
+	}
+	return title, fmt.Sprintf("%s recorded %s audit events in one report; usually about %s.", host, n, usual)
+}
+
+// riskSeverity maps a risk score to an alert severity with the default
+// bands.
+func riskSeverity(risk int) string { return riskSeverityWith(security.Tuning{}, risk) }
+
+// riskSeverityWith maps a risk score to an alert severity by the admin's
+// bands. While the alert is held open by hysteresis the score can sit in the
+// LOW band; the configured severity is used then.
+func riskSeverityWith(t security.Tuning, risk int) string {
+	switch t.Band(risk) {
 	case security.PostureCritical:
 		return "critical"
 	case security.PostureHigh:
@@ -431,10 +463,10 @@ func riskHighConditions(data securityData, _ map[string]activeSecurityAlert) []s
 		host := displayName(h.FriendlyName, h.Hostname, h.HostID)
 		risk := int(*h.RiskScore)
 		out = append(out, securityCondition{
-			ref: "risk:" + h.HostID, hostID: h.HostID, hostName: host, severity: riskSeverity(risk),
+			ref: "risk:" + h.HostID, hostID: h.HostID, hostName: host, severity: riskSeverityWith(data.tuning, risk),
 			title:   fmt.Sprintf("High security risk on %s (score %d)", host, risk),
-			message: fmt.Sprintf("%s has a security risk score of %d (%s) since %s. Open the host's Security tab to see why.", host, risk, security.Band(risk), h.RiskHighSince.Time.UTC().Format(time.RFC3339)),
-			meta:    map[string]interface{}{"risk_score": risk, "band": security.Band(risk), "since": h.RiskHighSince.Time.UTC().Format(time.RFC3339)},
+			message: fmt.Sprintf("%s has a security risk score of %d (%s) since %s. Open the host's Security tab to see why.", host, risk, data.tuning.Band(risk), h.RiskHighSince.Time.UTC().Format(time.RFC3339)),
+			meta:    map[string]interface{}{"risk_score": risk, "band": data.tuning.Band(risk), "since": h.RiskHighSince.Time.UTC().Format(time.RFC3339)},
 			hold:    isSecurityStale(h, data.now),
 		})
 	}
@@ -442,7 +474,7 @@ func riskHighConditions(data securityData, _ map[string]activeSecurityAlert) []s
 }
 
 func isSecurityStale(h db.ListHostSecurityMonitorRowsRow, now time.Time) bool {
-	return security.IsStale(h.LastReportAt.Time, time.Duration(store.DefaultSecurityIntervalS)*time.Second, now)
+	return security.IsStale(h.LastReportAt.Time, store.SecurityInterval(h.EffectiveIntervalS), now)
 }
 
 // staleConditions flags hosts whose agent stopped sending security reports.
@@ -755,6 +787,9 @@ func loadSecurityData(ctx context.Context, d *database.DB, due []dueSecurityChec
 		if data.hosts, err = d.Queries.ListHostSecurityMonitorRows(ctx); err != nil {
 			return data, err
 		}
+		if data.tuning, err = store.LoadSecurityScoring(ctx, d.Queries); err != nil {
+			return data, err
+		}
 		down, err := activeAlertsByHostID(ctx, d, "host_down")
 		if err != nil {
 			return data, err
@@ -1006,6 +1041,14 @@ func (ev evidence) str(k string) string {
 		return s
 	}
 	return "?"
+}
+
+// about is num rounded to a whole number, for "usually about N".
+func (ev evidence) about(k string) string {
+	if v, ok := ev[k].(float64); ok {
+		return fmt.Sprintf("%.0f", math.Round(v))
+	}
+	return ev.num(k)
 }
 
 // opt is str for optional fields: empty, not "?", when missing.

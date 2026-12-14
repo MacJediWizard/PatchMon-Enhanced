@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -21,6 +22,7 @@ const (
 	auditEventSecurityAccept   = "security_baseline_accept"
 	auditEventSecurityResolve  = "security_event_resolve"
 	auditEventSecurityBaseline = "security_baseline_change"
+	auditEventSecurityReset    = "security_baseline_reset"
 )
 
 // WithAuditLog records Security tab changes in the audit log.
@@ -153,6 +155,34 @@ func (h *SecurityHandler) ChangeBaseline(w http.ResponseWriter, r *http.Request)
 	if !h.securityChangeFailed(w, r, err, auditEventSecurityBaseline, meta) {
 		h.recordAudit(r, auditEventSecurityBaseline, true, meta)
 		JSON(w, http.StatusOK, map[string]any{"success": true})
+	}
+}
+
+type baselineResetRequest struct {
+	KeepAccepted *bool `json:"keep_accepted"`
+}
+
+// ResetBaseline handles POST /api/v1/hosts/{hostId}/security/baseline/reset
+// with {"keep_accepted": bool}: the host learns its baseline again. Keys the
+// operator accepted or pinned are kept unless keep_accepted is false; left
+// out means keep, so an operator's choices are never lost by accident.
+func (h *SecurityHandler) ResetBaseline(w http.ResponseWriter, r *http.Request) {
+	hostID := chi.URLParam(r, "hostId")
+	var req baselineResetRequest
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		Error(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	keep := req.KeepAccepted == nil || *req.KeepAccepted
+	host, ok := loadHost(w, r, h.hosts, hostID)
+	if !ok {
+		return
+	}
+	err := h.security.ResetHostSecurityBaseline(r.Context(), hostID, keep)
+	meta := map[string]any{"host_id": hostID, "host_name": host.FriendlyName, "keep_accepted": keep}
+	if !h.securityChangeFailed(w, r, err, auditEventSecurityReset, meta) {
+		h.recordAudit(r, auditEventSecurityReset, true, meta)
+		JSON(w, http.StatusOK, map[string]any{"reset": true})
 	}
 }
 

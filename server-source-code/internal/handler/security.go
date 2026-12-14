@@ -119,17 +119,47 @@ func (h *SecurityHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	JSON(w, http.StatusOK, map[string]any{
-		"enabled":     settings.Enabled,
-		"collectors":  settings.Collectors,
-		"available":   store.SecurityCollectors,
-		"recommended": store.RecommendedSecurityCollectors,
+		"enabled":              settings.Enabled,
+		"collectors":           settings.Collectors,
+		"available":            store.SecurityCollectors,
+		"recommended":          store.RecommendedSecurityCollectors,
+		"interval_s":           settings.IntervalS,
+		"effective_interval_s": settings.EffectiveIntervalS,
 	})
+}
+
+// securitySettingsRequest is the PUT /hosts/{hostId}/security body.
+// interval_s is three-way: left out keeps the host's interval, null clears
+// it (the host uses the global one), a number sets it.
+type securitySettingsRequest struct {
+	Enabled    bool            `json:"enabled"`
+	Collectors map[string]bool `json:"collectors"`
+	IntervalS  json.RawMessage `json:"interval_s"`
+}
+
+// intervalChange reads interval_s: set reports whether it was sent at all,
+// and v is nil for null.
+func (req securitySettingsRequest) intervalChange() (v *int, set bool, err error) {
+	if len(req.IntervalS) == 0 {
+		return nil, false, nil
+	}
+	if string(req.IntervalS) == "null" {
+		return nil, true, nil
+	}
+	var n int
+	if json.Unmarshal(req.IntervalS, &n) != nil {
+		return nil, true, &store.SecurityValidationError{Msg: "interval_s must be a whole number of seconds or null"}
+	}
+	if err := store.ValidateSecurityInterval("interval_s", n); err != nil {
+		return nil, true, err
+	}
+	return &n, true, nil
 }
 
 // UpdateSettings handles PUT /api/v1/hosts/{hostId}/security.
 func (h *SecurityHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	hostID := chi.URLParam(r, "hostId")
-	var req store.SecuritySettings
+	var req securitySettingsRequest
 	if err := decodeJSON(r, &req); err != nil {
 		Error(w, http.StatusBadRequest, "Invalid request body")
 		return
@@ -140,7 +170,18 @@ func (h *SecurityHandler) UpdateSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	meta := map[string]any{"host_id": hostID, "host_name": existing.FriendlyName, "enabled": req.Enabled, "collectors": req.Collectors}
-	if err := h.security.UpdateSettings(r.Context(), hostID, req); err != nil {
+	// Check the interval before saving anything, so a bad one changes nothing.
+	interval, intervalSet, err := req.intervalChange()
+	if intervalSet {
+		meta["interval_s"] = interval
+	}
+	if err == nil {
+		err = h.security.UpdateSettings(r.Context(), hostID, store.SecuritySettings{Enabled: req.Enabled, Collectors: req.Collectors})
+	}
+	if err == nil && intervalSet {
+		err = h.security.SetHostInterval(r.Context(), hostID, interval)
+	}
+	if err != nil {
 		var invalid *store.SecurityValidationError
 		if errors.As(err, &invalid) {
 			meta["error"] = invalid.Msg

@@ -72,40 +72,87 @@ func (h *AIHandler) auditLog() *store.AuditLogsStore {
 	return h.audit
 }
 
-// recordCommandPolicy writes one audit record for the blocked and warning
-// commands in an assistant reply or completion. Safe commands are not
-// recorded. The record is marked unsuccessful when a command was blocked.
-// A client that went away must not lose the record, so it does not use the
-// request's cancellation.
-func (h *AIHandler) recordCommandPolicy(r *http.Request, endpoint string, cmds []ai.SuggestedCommand) {
-	var flagged []map[string]any
-	blocked, warned := 0, 0
+// commandPolicy loads the admin's command policy. If it cannot be read the
+// strict level is used, so a failed read never lets a warning through as
+// safe.
+func (h *AIHandler) commandPolicy(ctx context.Context) ai.PolicyConfig {
+	cfg, err := h.settings.AICommandPolicy(ctx)
+	if err != nil {
+		slog.Error("ai: load command policy failed, using strict", "error", err)
+		return ai.PolicyConfig{Level: ai.PolicyLevelStrict, Allowlist: []ai.AllowEntry{}}
+	}
+	return cfg
+}
+
+// reviewReply gives every command in an assistant reply its verdict under
+// the admin's policy and records the decisions.
+func (h *AIHandler) reviewReply(r *http.Request, reply string) []ai.SuggestedCommand {
+	cfg := h.commandPolicy(r.Context())
+	cmds := ai.ReviewResponse(reply, cfg)
+	h.recordCommandPolicy(r, "assist", cfg, cmds)
+	return cmds
+}
+
+// reviewLine gives a completed command line its verdict under the admin's
+// policy and records the decision.
+func (h *AIHandler) reviewLine(r *http.Request, line string) ai.Policy {
+	cfg := h.commandPolicy(r.Context())
+	c := ai.ReviewCommand(line, cfg)
+	h.recordCommandPolicy(r, "complete", cfg, []ai.SuggestedCommand{c})
+	return c.Policy
+}
+
+// recordCommandPolicy writes one audit record for the commands in an
+// assistant reply or completion that are blocked or warned, or whose
+// verdict the admin policy changed (including ones it made safe). Plain
+// safe commands are not recorded. The record is marked unsuccessful when a
+// command was blocked. A client that went away must not lose the record,
+// so it does not use the request's cancellation.
+func (h *AIHandler) recordCommandPolicy(r *http.Request, endpoint string, cfg ai.PolicyConfig, cmds []ai.SuggestedCommand) {
+	var logged []map[string]any
+	blocked, warned, adjusted, allowlisted := 0, 0, 0, 0
 	for _, c := range cmds {
 		switch c.Policy.Verdict {
 		case ai.VerdictBlocked:
 			blocked++
 		case ai.VerdictWarning:
 			warned++
-		default:
+		}
+		if c.AdjustedBy != "" {
+			adjusted++
+			if c.AdjustedBy == ai.AdjustedByAllowlist {
+				allowlisted++
+			}
+		}
+		if c.Policy.Verdict == ai.VerdictSafe && c.AdjustedBy == "" {
 			continue
 		}
-		flagged = append(flagged, map[string]any{
-			"command": truncateForLog(c.Command, maxAuditedCommandLen),
-			"verdict": c.Policy.Verdict,
-			"reasons": c.Policy.Reasons,
-		})
+		entry := map[string]any{
+			"command":      truncateForLog(c.Command, maxAuditedCommandLen),
+			"verdict":      c.Policy.Verdict,
+			"base_verdict": ai.WorstBase([]ai.SuggestedCommand{c}),
+			"reasons":      c.Policy.Reasons,
+		}
+		if c.AdjustedBy != "" {
+			entry["adjusted_by"] = c.AdjustedBy
+		}
+		logged = append(logged, entry)
 	}
 	audit := h.auditLog()
-	if len(flagged) == 0 || audit == nil {
+	if len(logged) == 0 || audit == nil {
 		return
 	}
 	actorID, _ := r.Context().Value(middleware.UserIDKey).(string)
 	meta := map[string]any{
-		"endpoint": endpoint,
-		"verdict":  ai.Worst(cmds),
-		"blocked":  blocked,
-		"warning":  warned,
-		"commands": flagged,
+		"endpoint":     endpoint,
+		"level":        cfg.Level,
+		"verdict":      ai.Worst(cmds),
+		"base_verdict": ai.WorstBase(cmds),
+		"blocked":      blocked,
+		"warning":      warned,
+		"adjusted":     adjusted,
+		"allowlisted":  allowlisted,
+		"commands":     logged,
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer cancel()
@@ -494,8 +541,7 @@ func (h *AIHandler) Assist(w http.ResponseWriter, r *http.Request) {
 	}
 	// Every command the reply offers carries its policy decision; the
 	// terminal must not offer a blocked one for insertion.
-	commands := ai.ReviewResponse(response)
-	h.recordCommandPolicy(r, "assist", commands)
+	commands := h.reviewReply(r, response)
 	JSON(w, http.StatusOK, map[string]interface{}{"response": response, "commands": commands})
 }
 
@@ -553,8 +599,7 @@ func (h *AIHandler) Complete(w http.ResponseWriter, r *http.Request) {
 	// The policy covers the whole line the completion would produce. A
 	// blocked completion is withheld; the policy says why.
 	line := req.Input + completion
-	policy := ai.ClassifyCommand(line)
-	h.recordCommandPolicy(r, "complete", []ai.SuggestedCommand{{Command: line, Policy: policy}})
+	policy := h.reviewLine(r, line)
 	if policy.Verdict == ai.VerdictBlocked {
 		completion = ""
 	}

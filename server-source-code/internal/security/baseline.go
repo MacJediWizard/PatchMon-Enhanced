@@ -47,29 +47,9 @@ type Stats struct {
 	EWMAVar  float64
 }
 
-// Update folds x into the statistic: Welford's exact mean and variance for
-// the first WelfordSamples values, then an EWMA seeded from them so the
-// baseline keeps following slow change.
-func (s Stats) Update(x float64) Stats {
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		return s
-	}
-	s.N++
-	if s.N <= WelfordSamples {
-		d := x - s.Mean
-		s.Mean += d / float64(s.N)
-		s.M2 += d * (x - s.Mean)
-		if s.N == WelfordSamples {
-			s.EWMAMean, s.EWMAVar = s.Mean, s.welfordVar()
-		}
-		return s
-	}
-	d := x - s.EWMAMean
-	inc := EWMAAlpha * d
-	s.EWMAMean += inc
-	s.EWMAVar = (1 - EWMAAlpha) * (s.EWMAVar + d*inc)
-	return s
-}
+// Update folds x into the statistic with the default tuning (see
+// Tuning.Update).
+func (s Stats) Update(x float64) Stats { return DefaultTuning().Update(s, x) }
 
 func (s Stats) welfordVar() float64 {
 	if s.N < 2 {
@@ -104,21 +84,13 @@ func (s Stats) EffectiveSigma() float64 {
 	return max(s.Sigma(), 1, 0.25*s.Mu())
 }
 
-// Threshold is the value above which x is anomalous.
-func (s Stats) Threshold() float64 { return s.Mu() + AnomalySigmas*s.EffectiveSigma() }
+// Threshold is the value above which x is anomalous, with the default
+// tuning.
+func (s Stats) Threshold() float64 { return DefaultTuning().Threshold(s) }
 
-// Excess returns how many whole units x is above the anomaly threshold, or 0.
-// It is always 0 until the baseline is learned.
-func (s Stats) Excess(x float64) int {
-	if PhaseFor(s.N) != PhaseLearned {
-		return 0
-	}
-	t := s.Threshold()
-	if x <= t {
-		return 0
-	}
-	return int(math.Ceil(x - t))
-}
+// Excess returns how many whole units x is above the anomaly threshold, or 0,
+// with the default tuning. It is always 0 until the baseline is learned.
+func (s Stats) Excess(x float64) int { return DefaultTuning().Excess(s, x) }
 
 // SuExcess returns how many su runs are above the usual for the host, or 0
 // while su_count is still learning. Unlike Excess it has no sigma floor: a

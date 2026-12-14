@@ -13,7 +13,7 @@ var storeEventTypes = []string{
 	"kernel_taint", "listener_missing", "mac_denial", "new_auth_source", "new_kernel_module",
 	"new_listener", "new_outbound", "password_change", "persistence_note", "privesc_anomaly",
 	"salt_rotated", "sensitive_file_change", "setuid_change", "ssh_key_change", "suspicious_process",
-	"tmp_exec", "unit_change",
+	"tmp_exec", "unit_change", "process_surge", "connection_surge", "audit_anomaly",
 }
 
 func TestEventStageTable(t *testing.T) {

@@ -13,18 +13,23 @@ func TestFleetPosture(t *testing.T) {
 	now := time.Now().UTC()
 	fresh, old := now.Add(-time.Minute), now.Add(-24*time.Hour)
 	cases := []struct {
-		name    string
-		posture *string
-		last    time.Time
-		want    string
+		name     string
+		posture  *string
+		last     time.Time
+		interval int32
+		want     string
 	}{
-		{"never reported", nil, time.Time{}, PostureWaiting},
-		{"unsupported stays unsupported even when old", strp(security.PostureUnsupported), old, security.PostureUnsupported},
-		{"healthy but old is stale", strp(security.PostureHealthy), old, security.PostureStale},
-		{"fresh keeps its posture", strp(security.PostureHigh), fresh, security.PostureHigh},
+		{"never reported", nil, time.Time{}, 300, PostureWaiting},
+		{"unsupported stays unsupported even when old", strp(security.PostureUnsupported), old, 300, security.PostureUnsupported},
+		{"healthy but old is stale", strp(security.PostureHealthy), old, 300, security.PostureStale},
+		{"fresh keeps its posture", strp(security.PostureHigh), fresh, 300, security.PostureHigh},
+		// Stale is three missed intervals of the host's own interval.
+		{"20 minutes late on a 5 minute interval is stale", strp(security.PostureHigh), now.Add(-20 * time.Minute), 300, security.PostureStale},
+		{"20 minutes late on a 10 minute interval is not", strp(security.PostureHigh), now.Add(-20 * time.Minute), 600, security.PostureHigh},
+		{"40 minutes late on a 10 minute interval is stale", strp(security.PostureHigh), now.Add(-40 * time.Minute), 600, security.PostureStale},
 	}
 	for _, c := range cases {
-		if got := FleetPosture(c.posture, c.last, now); got != c.want {
+		if got := FleetPosture(c.posture, c.last, c.interval, now); got != c.want {
 			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
 		}
 	}

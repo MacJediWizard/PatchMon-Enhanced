@@ -265,6 +265,12 @@ type Querier interface {
 	DeleteHostRepositoriesByHostID(ctx context.Context, hostID string) error
 	DeleteHostSecurityBaselineKey(ctx context.Context, arg DeleteHostSecurityBaselineKeyParams) (int64, error)
 	DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg DeleteHostSecurityBaselineKeysByKindParams) error
+	// Baseline reset: learned keys always go; accepted and pinned ones only when
+	// keep_accepted is false.
+	DeleteHostSecurityBaselineKeysForReset(ctx context.Context, arg DeleteHostSecurityBaselineKeysForResetParams) error
+	// Baseline reset: forgets every learned number. A pending SSH key relearn
+	// after a salt rotation is a marker, not a baseline, so it stays.
+	DeleteHostSecurityBaselinesForReset(ctx context.Context, arg DeleteHostSecurityBaselinesForResetParams) error
 	// Drops config files the host no longer reports.
 	DeleteHostSecurityConfigsNotIn(ctx context.Context, arg DeleteHostSecurityConfigsNotInParams) error
 	DeleteHostSecurityFileAttrsNotIn(ctx context.Context, arg DeleteHostSecurityFileAttrsNotInParams) error
@@ -341,6 +347,8 @@ type Querier interface {
 	FindSessionByUserAndDeviceID(ctx context.Context, arg FindSessionByUserAndDeviceIDParams) (UserSession, error)
 	FindSessionWithTfaBypass(ctx context.Context, arg FindSessionWithTfaBypassParams) (FindSessionWithTfaBypassRow, error)
 	FindValidTrustedDevice(ctx context.Context, arg FindValidTrustedDeviceParams) (UserTrustedDevice, error)
+	// How suggested commands are judged. No settings row means normal with no allow list (ErrNoRows).
+	GetAICommandPolicy(ctx context.Context) (GetAICommandPolicyRow, error)
 	GetAcceptedVersionsByUserID(ctx context.Context, userID string) ([]string, error)
 	GetAlertActionByName(ctx context.Context, name string) (AlertAction, error)
 	GetAlertByID(ctx context.Context, id string) (GetAlertByIDRow, error)
@@ -460,6 +468,7 @@ type Querier interface {
 	GetHostSecurityExtraPaths(ctx context.Context, id string) ([]byte, error)
 	// Host security watchdog (000067).
 	GetHostSecuritySalt(ctx context.Context, hostID string) (HostSecuritySalt, error)
+	// effective_interval_s is the host's own interval, else the global one, else 300.
 	GetHostSecuritySettings(ctx context.Context, id string) (GetHostSecuritySettingsRow, error)
 	GetHostSecurityState(ctx context.Context, hostID string) (HostSecurityState, error)
 	GetHostSecurityStateForUpdate(ctx context.Context, hostID string) (HostSecurityState, error)
@@ -554,6 +563,8 @@ type Querier interface {
 	// Fleet-wide extra watched paths. No settings row means none.
 	GetSecurityExtraConfigPaths(ctx context.Context) ([]byte, error)
 	GetSecurityIncident(ctx context.Context, id string) (GetSecurityIncidentRow, error)
+	// Scoring and baseline tuning. No settings row means the defaults (ErrNoRows).
+	GetSecurityTuning(ctx context.Context) (GetSecurityTuningRow, error)
 	GetSessionAuthState(ctx context.Context, arg GetSessionAuthStateParams) (GetSessionAuthStateRow, error)
 	GetSessionByID(ctx context.Context, arg GetSessionByIDParams) (UserSession, error)
 	GetSessionByRefreshToken(ctx context.Context, refreshToken string) (UserSession, error)
@@ -846,6 +857,9 @@ type Querier interface {
 	ReissueHostApiKey(ctx context.Context, arg ReissueHostApiKeyParams) (int64, error)
 	RemoveHostGroupMemberships(ctx context.Context, arg RemoveHostGroupMembershipsParams) error
 	RequeuePatchRun(ctx context.Context, arg RequeuePatchRunParams) (int64, error)
+	// Baseline reset: back to learning. Accepted hashes go so the agent resends
+	// every check in full and the keys are learned again.
+	ResetHostSecurityStateLearning(ctx context.Context, arg ResetHostSecurityStateLearningParams) (int64, error)
 	ResetUserTfa(ctx context.Context, id string) (bool, error)
 	ResolveDockerImageIDs(ctx context.Context, arg ResolveDockerImageIDsParams) ([]ResolveDockerImageIDsRow, error)
 	ResolveHostSecurityEvent(ctx context.Context, arg ResolveHostSecurityEventParams) (int64, error)
@@ -861,9 +875,13 @@ type Querier interface {
 	RevokeTrustedDeviceByID(ctx context.Context, arg RevokeTrustedDeviceByIDParams) error
 	SetHostAwaitingPostPatchReport(ctx context.Context, arg SetHostAwaitingPostPatchReportParams) error
 	SetHostPatchRebootPending(ctx context.Context, arg SetHostPatchRebootPendingParams) error
+	// Per metric {"open": bool, "below": int} for surge and audit anomaly hysteresis.
+	SetHostSecurityAnomalyState(ctx context.Context, arg SetHostSecurityAnomalyStateParams) error
 	// Accepting never downgrades a pinned key.
 	SetHostSecurityBaselineKeySource(ctx context.Context, arg SetHostSecurityBaselineKeySourceParams) error
 	SetHostSecurityExtraPaths(ctx context.Context, arg SetHostSecurityExtraPathsParams) (int64, error)
+	// NULL clears the host's own interval so it uses the global one.
+	SetHostSecurityInterval(ctx context.Context, arg SetHostSecurityIntervalParams) (int64, error)
 	SetHostSecurityLatestDetail(ctx context.Context, arg SetHostSecurityLatestDetailParams) error
 	SetHostSecurityListenerFailures(ctx context.Context, arg SetHostSecurityListenerFailuresParams) (int32, error)
 	// Expected listener key -> reports in a row it was missing.
@@ -888,6 +906,7 @@ type Querier interface {
 	// indicator, without opening a new one.
 	TouchOpenSecurityIncident(ctx context.Context, arg TouchOpenSecurityIncidentParams) (int64, error)
 	TouchTrustedDeviceLastUsed(ctx context.Context, arg TouchTrustedDeviceLastUsedParams) error
+	UpdateAICommandPolicy(ctx context.Context, arg UpdateAICommandPolicyParams) (int64, error)
 	// Writes only the AI columns, so saving AI settings cannot touch any other
 	// setting.
 	UpdateAISettings(ctx context.Context, arg UpdateAISettingsParams) error
@@ -977,6 +996,7 @@ type Querier interface {
 	UpdateRepository(ctx context.Context, arg UpdateRepositoryParams) error
 	UpdateScheduledReport(ctx context.Context, arg UpdateScheduledReportParams) (ScheduledReport, error)
 	UpdateScheduledReportRunTimes(ctx context.Context, arg UpdateScheduledReportRunTimesParams) error
+	UpdateSecurityTuning(ctx context.Context, arg UpdateSecurityTuningParams) (int64, error)
 	UpdateSessionActivity(ctx context.Context, id string) error
 	UpdateSessionOnLogin(ctx context.Context, arg UpdateSessionOnLoginParams) error
 	UpdateSettings(ctx context.Context, arg UpdateSettingsParams) error

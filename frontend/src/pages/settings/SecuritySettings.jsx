@@ -2,13 +2,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { ExtraPathsEditor } from "../../components/security/ExtraPathsEditor";
+import { ScoringTuningCard } from "../../components/security/ScoringTuningCard";
 import { useToast } from "../../contexts/ToastContext";
 import { formatError, securityAPI } from "../../utils/api";
 
 const extraPathsKey = ["security-extra-paths"];
 
 // Settings > Security watchdog: extra config files every host with the
-// configs check watches. Each host can add its own on its Security tab.
+// configs check watches (each host can add its own on its Security tab),
+// and the scoring and baseline tuning.
 export default function SecuritySettings() {
 	const toast = useToast();
 	const queryClient = useQueryClient();
@@ -60,6 +62,7 @@ export default function SecuritySettings() {
 					/>
 				)}
 			</div>
+			<ScoringTuningCard />
 		</div>
 	);
 }

@@ -66,6 +66,7 @@ func (x *securityViewHarness) router(role string) chi.Router {
 	manage.Post("/hosts/{hostId}/security/events/{eventId}/accept", x.h.AcceptEvent)
 	manage.Post("/hosts/{hostId}/security/events/{eventId}/resolve", x.h.ResolveEvent)
 	manage.Post("/hosts/{hostId}/security/baseline", x.h.ChangeBaseline)
+	manage.Post("/hosts/{hostId}/security/baseline/reset", x.h.ResetBaseline)
 	return r
 }
 
@@ -259,6 +260,7 @@ func TestSecurityTabPermissions(t *testing.T) {
 		{http.MethodPost, base + "/events/e1/accept", ""},
 		{http.MethodPost, base + "/events/e1/resolve", ""},
 		{http.MethodPost, base + "/baseline", `{"kind":"listener","key":"tcp:22","action":"remove"}`},
+		{http.MethodPost, base + "/baseline/reset", `{"keep_accepted":false}`},
 	}
 	for _, role := range []string{"readonly", ""} {
 		want := http.StatusForbidden
@@ -334,5 +336,70 @@ func TestSecuritySummaryEndpoint(t *testing.T) {
 	}
 	if w := do(x.router(""), http.MethodGet, "/security/summary", "", nil); w.Code != http.StatusUnauthorized {
 		t.Fatalf("no role summary: %d", w.Code)
+	}
+}
+
+func TestSecurityBaselineReset(t *testing.T) {
+	x := newSecurityViewHarness(t)
+	r := x.router("admin")
+	ctx := context.Background()
+	base := "/hosts/" + x.host + "/security"
+	if w := do(r, http.MethodPut, base, `{"enabled":true,"collectors":{"listeners":true}}`, nil); w.Code != http.StatusOK {
+		t.Fatalf("enable: %d %s", w.Code, w.Body)
+	}
+	x.sendReport(t, r, 0)
+	if _, err := x.d.Exec(ctx, `UPDATE host_security_state SET sample_count = 60, phase = 'learned' WHERE host_id = $1`, x.host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.d.Exec(ctx, `INSERT INTO host_security_baseline_keys (host_id, kind, key, source) VALUES ($1, 'listener', 'tcp:4444', 'accepted')`, x.host); err != nil {
+		t.Fatal(err)
+	}
+	count := func(q string) int {
+		t.Helper()
+		var n int
+		if err := x.d.RawQueryRow(ctx, q, x.host).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	if w := do(r, http.MethodPost, "/hosts/missing/security/baseline/reset", `{"keep_accepted":true}`, nil); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown host: %d", w.Code)
+	}
+	if w := do(r, http.MethodPost, base+"/baseline/reset", `{`, nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad json: %d", w.Code)
+	}
+	w := do(r, http.MethodPost, base+"/baseline/reset", `{"keep_accepted":true}`, nil)
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"reset":true}` {
+		t.Fatalf("reset: %d %s", w.Code, w.Body)
+	}
+	if a := x.lastAudit(t); a.Event != auditEventSecurityReset || !a.Success || a.Details["keep_accepted"] != true || a.Details["host_id"] != x.host {
+		t.Fatalf("reset audit: %+v", a)
+	}
+	if n := count(`SELECT sample_count FROM host_security_state WHERE host_id = $1`); n != 0 {
+		t.Fatalf("sample_count %d after reset", n)
+	}
+	if n := count(`SELECT count(*) FROM host_security_baseline_keys WHERE host_id = $1 AND source = 'learned'`); n != 0 {
+		t.Fatalf("%d learned keys survived a reset", n)
+	}
+	if n := count(`SELECT count(*) FROM host_security_baseline_keys WHERE host_id = $1 AND source = 'accepted'`); n != 1 {
+		t.Fatalf("keep_accepted lost the accepted key: %d", n)
+	}
+
+	// Left out means keep.
+	if w := do(r, http.MethodPost, base+"/baseline/reset", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("empty body: %d %s", w.Code, w.Body)
+	}
+	if n := count(`SELECT count(*) FROM host_security_baseline_keys WHERE host_id = $1`); n != 1 {
+		t.Fatalf("an empty body must keep accepted keys: %d", n)
+	}
+	if w := do(r, http.MethodPost, base+"/baseline/reset", `{"keep_accepted":false}`, nil); w.Code != http.StatusOK {
+		t.Fatalf("reset all: %d %s", w.Code, w.Body)
+	}
+	if a := x.lastAudit(t); a.Event != auditEventSecurityReset || a.Details["keep_accepted"] != false {
+		t.Fatalf("reset-all audit: %+v", a)
+	}
+	if n := count(`SELECT count(*) FROM host_security_baseline_keys WHERE host_id = $1`); n != 0 {
+		t.Fatalf("%d keys survived a full reset", n)
 	}
 }

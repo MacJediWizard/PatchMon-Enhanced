@@ -20,7 +20,7 @@ import (
 
 // Version changes whenever any query, parameter, enum value, column or note
 // changes. Cache keys include it.
-const Version = "4"
+const Version = "5"
 
 // Row limits and the per-run time limit.
 const (

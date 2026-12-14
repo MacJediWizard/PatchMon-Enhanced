@@ -23,6 +23,7 @@ import {
 // Note: Auth is handled via httpOnly cookies - no need for useAuth token
 import { useSidebar } from "../contexts/SidebarContext";
 import { aiAPI, settingsAPI } from "../utils/api";
+import { policyChangeNote } from "../utils/commandPolicy";
 import { isWindowsOs } from "../utils/windowsPatching";
 import ModalPortal from "./ui/ModalPortal";
 
@@ -1494,6 +1495,10 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 																	const style =
 																		policyStyles[policy?.verdict] ?? null;
 																	const reasons = policy?.reasons ?? [];
+																	// The admin policy can turn a warning safe or
+																	// blocked; the reasons stay visible either way.
+																	const changed = policyChangeNote(policy);
+																	const safe = policy?.verdict === "safe";
 																	return (
 																		<div
 																			key={`cmd-${command}`}
@@ -1514,7 +1519,7 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 																					blocked
 																						? `Blocked: ${reasons.join("; ")}`
 																						: reasons.length > 0
-																							? `Click to send to terminal. Check first: ${reasons.join("; ")}`
+																							? `Click to send to terminal. ${safe ? "Note" : "Check first"}: ${reasons.join("; ")}`
 																							: "Click to send command to terminal"
 																				}
 																			>
@@ -1541,17 +1546,24 @@ const SshTerminal = ({ host, isOpen, onClose, embedded = false }) => {
 																					</span>
 																				)}
 																			</button>
-																			{reasons.length > 0 && (
+																			{(reasons.length > 0 || changed) && (
 																				<ul
 																					className={`pl-5 text-[11px] list-disc ${
 																						blocked
 																							? "text-red-300"
-																							: "text-amber-300"
+																							: safe
+																								? "text-secondary-300"
+																								: "text-amber-300"
 																					}`}
 																				>
 																					{reasons.map((reason) => (
 																						<li key={reason}>{reason}</li>
 																					))}
+																					{changed && (
+																						<li key="policy-change">
+																							{changed}
+																						</li>
+																					)}
 																				</ul>
 																			)}
 																		</div>

@@ -151,6 +151,39 @@ func (q *Queries) DeleteHostSecurityBaselineKeysByKind(ctx context.Context, arg 
 	return err
 }
 
+const deleteHostSecurityBaselineKeysForReset = `-- name: DeleteHostSecurityBaselineKeysForReset :exec
+DELETE FROM host_security_baseline_keys
+WHERE host_id = $1::TEXT AND (source = 'learned' OR NOT $2::BOOLEAN)
+`
+
+type DeleteHostSecurityBaselineKeysForResetParams struct {
+	HostID       string `json:"host_id"`
+	KeepAccepted bool   `json:"keep_accepted"`
+}
+
+// Baseline reset: learned keys always go; accepted and pinned ones only when
+// keep_accepted is false.
+func (q *Queries) DeleteHostSecurityBaselineKeysForReset(ctx context.Context, arg DeleteHostSecurityBaselineKeysForResetParams) error {
+	_, err := q.db.Exec(ctx, deleteHostSecurityBaselineKeysForReset, arg.HostID, arg.KeepAccepted)
+	return err
+}
+
+const deleteHostSecurityBaselinesForReset = `-- name: DeleteHostSecurityBaselinesForReset :exec
+DELETE FROM host_security_baselines WHERE host_id = $1::TEXT AND metric <> $2::TEXT
+`
+
+type DeleteHostSecurityBaselinesForResetParams struct {
+	HostID     string `json:"host_id"`
+	KeepMetric string `json:"keep_metric"`
+}
+
+// Baseline reset: forgets every learned number. A pending SSH key relearn
+// after a salt rotation is a marker, not a baseline, so it stays.
+func (q *Queries) DeleteHostSecurityBaselinesForReset(ctx context.Context, arg DeleteHostSecurityBaselinesForResetParams) error {
+	_, err := q.db.Exec(ctx, deleteHostSecurityBaselinesForReset, arg.HostID, arg.KeepMetric)
+	return err
+}
+
 const deleteHostSecurityFileAttrsNotIn = `-- name: DeleteHostSecurityFileAttrsNotIn :exec
 DELETE FROM host_security_file_attrs
 WHERE host_id = $1::TEXT AND kind = $2::TEXT AND NOT (path = ANY($3::TEXT[]))
@@ -500,24 +533,35 @@ func (q *Queries) GetHostSecuritySalt(ctx context.Context, hostID string) (HostS
 }
 
 const getHostSecuritySettings = `-- name: GetHostSecuritySettings :one
-SELECT security_enabled, security_collectors, os_type FROM hosts WHERE id = $1
+SELECT h.security_enabled, h.security_collectors, h.os_type, h.security_interval_s,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s
+FROM hosts h WHERE h.id = $1
 `
 
 type GetHostSecuritySettingsRow struct {
 	SecurityEnabled    bool   `json:"security_enabled"`
 	SecurityCollectors []byte `json:"security_collectors"`
 	OsType             string `json:"os_type"`
+	SecurityIntervalS  *int32 `json:"security_interval_s"`
+	EffectiveIntervalS int32  `json:"effective_interval_s"`
 }
 
+// effective_interval_s is the host's own interval, else the global one, else 300.
 func (q *Queries) GetHostSecuritySettings(ctx context.Context, id string) (GetHostSecuritySettingsRow, error) {
 	row := q.db.QueryRow(ctx, getHostSecuritySettings, id)
 	var i GetHostSecuritySettingsRow
-	err := row.Scan(&i.SecurityEnabled, &i.SecurityCollectors, &i.OsType)
+	err := row.Scan(
+		&i.SecurityEnabled,
+		&i.SecurityCollectors,
+		&i.OsType,
+		&i.SecurityIntervalS,
+		&i.EffectiveIntervalS,
+	)
 	return i, err
 }
 
 const getHostSecurityState = `-- name: GetHostSecurityState :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures, listener_misses FROM host_security_state WHERE host_id = $1
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures, listener_misses, anomaly_state FROM host_security_state WHERE host_id = $1
 `
 
 func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -539,12 +583,13 @@ func (q *Queries) GetHostSecurityState(ctx context.Context, hostID string) (Host
 		&i.LatestDetail,
 		&i.ListenerFailures,
 		&i.ListenerMisses,
+		&i.AnomalyState,
 	)
 	return i, err
 }
 
 const getHostSecurityStateForUpdate = `-- name: GetHostSecurityStateForUpdate :one
-SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures, listener_misses FROM host_security_state WHERE host_id = $1 FOR UPDATE
+SELECT host_id, last_report_at, sample_count, phase, risk_score, posture, risk_high_since, below_clear_count, accepted_hashes, expected_salt_id, last_factors, updated_at, latest_detail, listener_failures, listener_misses, anomaly_state FROM host_security_state WHERE host_id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID string) (HostSecurityState, error) {
@@ -566,6 +611,7 @@ func (q *Queries) GetHostSecurityStateForUpdate(ctx context.Context, hostID stri
 		&i.LatestDetail,
 		&i.ListenerFailures,
 		&i.ListenerMisses,
+		&i.AnomalyState,
 	)
 	return i, err
 }
@@ -693,6 +739,40 @@ func (q *Queries) GetSecurityIncident(ctx context.Context, id string) (GetSecuri
 		&i.AiTitle,
 		&i.AiSummary,
 		&i.HostNames,
+	)
+	return i, err
+}
+
+const getSecurityTuning = `-- name: GetSecurityTuning :one
+SELECT security_ewma_alpha, security_anomaly_sigmas, security_band_elevated, security_band_high, security_band_critical,
+       security_risk_fire, security_risk_clear, security_interval_s
+FROM settings LIMIT 1
+`
+
+type GetSecurityTuningRow struct {
+	SecurityEwmaAlpha     float64 `json:"security_ewma_alpha"`
+	SecurityAnomalySigmas float64 `json:"security_anomaly_sigmas"`
+	SecurityBandElevated  int32   `json:"security_band_elevated"`
+	SecurityBandHigh      int32   `json:"security_band_high"`
+	SecurityBandCritical  int32   `json:"security_band_critical"`
+	SecurityRiskFire      int32   `json:"security_risk_fire"`
+	SecurityRiskClear     int32   `json:"security_risk_clear"`
+	SecurityIntervalS     int32   `json:"security_interval_s"`
+}
+
+// Scoring and baseline tuning. No settings row means the defaults (ErrNoRows).
+func (q *Queries) GetSecurityTuning(ctx context.Context) (GetSecurityTuningRow, error) {
+	row := q.db.QueryRow(ctx, getSecurityTuning)
+	var i GetSecurityTuningRow
+	err := row.Scan(
+		&i.SecurityEwmaAlpha,
+		&i.SecurityAnomalySigmas,
+		&i.SecurityBandElevated,
+		&i.SecurityBandHigh,
+		&i.SecurityBandCritical,
+		&i.SecurityRiskFire,
+		&i.SecurityRiskClear,
+		&i.SecurityIntervalS,
 	)
 	return i, err
 }
@@ -1089,6 +1169,7 @@ func (q *Queries) ListFleetOpenSecurityEvents(ctx context.Context, limit int32) 
 const listFleetSecurityHosts = `-- name: ListFleetSecurityHosts :many
 SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors,
        s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s,
        COALESCE(r.coverage_ok, 0)::INTEGER AS coverage_ok, COALESCE(r.coverage_total, 0)::INTEGER AS coverage_total,
        COALESCE(e.open_events, 0)::INTEGER AS open_events,
        COALESCE(e.critical_events, 0)::INTEGER AS critical_events
@@ -1116,6 +1197,7 @@ type ListFleetSecurityHostsRow struct {
 	Phase              *string          `json:"phase"`
 	RiskScore          *int32           `json:"risk_score"`
 	Posture            *string          `json:"posture"`
+	EffectiveIntervalS int32            `json:"effective_interval_s"`
 	CoverageOk         int32            `json:"coverage_ok"`
 	CoverageTotal      int32            `json:"coverage_total"`
 	OpenEvents         int32            `json:"open_events"`
@@ -1143,6 +1225,7 @@ func (q *Queries) ListFleetSecurityHosts(ctx context.Context) ([]ListFleetSecuri
 			&i.Phase,
 			&i.RiskScore,
 			&i.Posture,
+			&i.EffectiveIntervalS,
 			&i.CoverageOk,
 			&i.CoverageTotal,
 			&i.OpenEvents,
@@ -1692,7 +1775,8 @@ func (q *Queries) ListHostSecurityHourly(ctx context.Context, arg ListHostSecuri
 const listHostSecurityMonitorRows = `-- name: ListHostSecurityMonitorRows :many
 SELECT s.host_id, s.last_report_at, s.phase, s.risk_score, s.posture, s.risk_high_since,
        h.friendly_name, h.hostname, h.last_update, h.security_collectors,
-       r.collector_status
+       r.collector_status,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s
 FROM host_security_state s
 JOIN hosts h ON h.id = s.host_id
 LEFT JOIN LATERAL (
@@ -1714,6 +1798,7 @@ type ListHostSecurityMonitorRowsRow struct {
 	LastUpdate         pgtype.Timestamp `json:"last_update"`
 	SecurityCollectors []byte           `json:"security_collectors"`
 	CollectorStatus    []byte           `json:"collector_status"`
+	EffectiveIntervalS int32            `json:"effective_interval_s"`
 }
 
 // One row per host whose watchdog is on and that has reported at least once,
@@ -1739,6 +1824,7 @@ func (q *Queries) ListHostSecurityMonitorRows(ctx context.Context) ([]ListHostSe
 			&i.LastUpdate,
 			&i.SecurityCollectors,
 			&i.CollectorStatus,
+			&i.EffectiveIntervalS,
 		); err != nil {
 			return nil, err
 		}
@@ -1800,7 +1886,7 @@ func (q *Queries) ListHostSecurityReports(ctx context.Context, arg ListHostSecur
 }
 
 const listHostSecurityStates = `-- name: ListHostSecurityStates :many
-SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, s.listener_failures, s.listener_misses, h.friendly_name, h.hostname
+SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, s.listener_failures, s.listener_misses, s.anomaly_state, h.friendly_name, h.hostname
 FROM host_security_state s
 JOIN hosts h ON h.id = s.host_id
 WHERE h.security_enabled
@@ -1823,6 +1909,7 @@ type ListHostSecurityStatesRow struct {
 	LatestDetail     []byte           `json:"latest_detail"`
 	ListenerFailures int32            `json:"listener_failures"`
 	ListenerMisses   []byte           `json:"listener_misses"`
+	AnomalyState     []byte           `json:"anomaly_state"`
 	FriendlyName     string           `json:"friendly_name"`
 	Hostname         *string          `json:"hostname"`
 }
@@ -1852,6 +1939,7 @@ func (q *Queries) ListHostSecurityStates(ctx context.Context) ([]ListHostSecurit
 			&i.LatestDetail,
 			&i.ListenerFailures,
 			&i.ListenerMisses,
+			&i.AnomalyState,
 			&i.FriendlyName,
 			&i.Hostname,
 		); err != nil {
@@ -2287,6 +2375,33 @@ func (q *Queries) RefreshHostSecurityBaselineKeysByKind(ctx context.Context, arg
 	return result.RowsAffected(), nil
 }
 
+const resetHostSecurityStateLearning = `-- name: ResetHostSecurityStateLearning :execrows
+UPDATE host_security_state SET
+    sample_count = 0,
+    phase = 'learning',
+    posture = CASE WHEN posture IN ('UNSUPPORTED', 'STALE') THEN posture ELSE 'LEARNING' END,
+    accepted_hashes = '{}',
+    listener_misses = '{}',
+    anomaly_state = $1::JSONB,
+    updated_at = CURRENT_TIMESTAMP
+WHERE host_id = $2::TEXT
+`
+
+type ResetHostSecurityStateLearningParams struct {
+	AnomalyState []byte `json:"anomaly_state"`
+	HostID       string `json:"host_id"`
+}
+
+// Baseline reset: back to learning. Accepted hashes go so the agent resends
+// every check in full and the keys are learned again.
+func (q *Queries) ResetHostSecurityStateLearning(ctx context.Context, arg ResetHostSecurityStateLearningParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resetHostSecurityStateLearning, arg.AnomalyState, arg.HostID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const resolveHostSecurityEvent = `-- name: ResolveHostSecurityEvent :execrows
 UPDATE host_security_events SET resolved_at = CURRENT_TIMESTAMP
 WHERE host_id = $1 AND condition_key = $2 AND resolved_at IS NULL
@@ -2347,6 +2462,21 @@ func (q *Queries) ResolveQuietSecurityIncidents(ctx context.Context, arg Resolve
 	return result.RowsAffected(), nil
 }
 
+const setHostSecurityAnomalyState = `-- name: SetHostSecurityAnomalyState :exec
+UPDATE host_security_state SET anomaly_state = $1::JSONB WHERE host_id = $2::TEXT
+`
+
+type SetHostSecurityAnomalyStateParams struct {
+	State  []byte `json:"state"`
+	HostID string `json:"host_id"`
+}
+
+// Per metric {"open": bool, "below": int} for surge and audit anomaly hysteresis.
+func (q *Queries) SetHostSecurityAnomalyState(ctx context.Context, arg SetHostSecurityAnomalyStateParams) error {
+	_, err := q.db.Exec(ctx, setHostSecurityAnomalyState, arg.State, arg.HostID)
+	return err
+}
+
 const setHostSecurityBaselineKeySource = `-- name: SetHostSecurityBaselineKeySource :exec
 INSERT INTO host_security_baseline_keys (host_id, kind, key, source, first_seen, last_seen, accepted_by_user_id)
 VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $5)
@@ -2385,6 +2515,24 @@ type SetHostSecurityExtraPathsParams struct {
 
 func (q *Queries) SetHostSecurityExtraPaths(ctx context.Context, arg SetHostSecurityExtraPathsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setHostSecurityExtraPaths, arg.Paths, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setHostSecurityInterval = `-- name: SetHostSecurityInterval :execrows
+UPDATE hosts SET security_interval_s = $1::INTEGER, updated_at = CURRENT_TIMESTAMP WHERE id = $2::TEXT
+`
+
+type SetHostSecurityIntervalParams struct {
+	IntervalS *int32 `json:"interval_s"`
+	ID        string `json:"id"`
+}
+
+// NULL clears the host's own interval so it uses the global one.
+func (q *Queries) SetHostSecurityInterval(ctx context.Context, arg SetHostSecurityIntervalParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setHostSecurityInterval, arg.IntervalS, arg.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -2524,6 +2672,47 @@ type UpdateHostSecuritySettingsParams struct {
 func (q *Queries) UpdateHostSecuritySettings(ctx context.Context, arg UpdateHostSecuritySettingsParams) error {
 	_, err := q.db.Exec(ctx, updateHostSecuritySettings, arg.ID, arg.SecurityEnabled, arg.SecurityCollectors)
 	return err
+}
+
+const updateSecurityTuning = `-- name: UpdateSecurityTuning :execrows
+UPDATE settings SET
+    security_ewma_alpha = $1::DOUBLE PRECISION,
+    security_anomaly_sigmas = $2::DOUBLE PRECISION,
+    security_band_elevated = $3::INTEGER,
+    security_band_high = $4::INTEGER,
+    security_band_critical = $5::INTEGER,
+    security_risk_fire = $6::INTEGER,
+    security_risk_clear = $7::INTEGER,
+    security_interval_s = $8::INTEGER,
+    updated_at = NOW()
+`
+
+type UpdateSecurityTuningParams struct {
+	EwmaAlpha     float64 `json:"ewma_alpha"`
+	AnomalySigmas float64 `json:"anomaly_sigmas"`
+	BandElevated  int32   `json:"band_elevated"`
+	BandHigh      int32   `json:"band_high"`
+	BandCritical  int32   `json:"band_critical"`
+	RiskFire      int32   `json:"risk_fire"`
+	RiskClear     int32   `json:"risk_clear"`
+	IntervalS     int32   `json:"interval_s"`
+}
+
+func (q *Queries) UpdateSecurityTuning(ctx context.Context, arg UpdateSecurityTuningParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateSecurityTuning,
+		arg.EwmaAlpha,
+		arg.AnomalySigmas,
+		arg.BandElevated,
+		arg.BandHigh,
+		arg.BandCritical,
+		arg.RiskFire,
+		arg.RiskClear,
+		arg.IntervalS,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertHostSecurityAttackIP = `-- name: UpsertHostSecurityAttackIP :exec

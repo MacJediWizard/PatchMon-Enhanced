@@ -184,6 +184,24 @@ export const EVENT_TYPES = [
 		value: "security_sensitive_file_change_resolved",
 		label: "Sensitive file changed cleared",
 	},
+	{ value: "security_process_surge", label: "Unusual number of processes" },
+	{
+		value: "security_process_surge_resolved",
+		label: "Unusual number of processes cleared",
+	},
+	{
+		value: "security_connection_surge",
+		label: "Unusual number of connections",
+	},
+	{
+		value: "security_connection_surge_resolved",
+		label: "Unusual number of connections cleared",
+	},
+	{ value: "security_audit_anomaly", label: "Unusual audit activity" },
+	{
+		value: "security_audit_anomaly_resolved",
+		label: "Unusual audit activity cleared",
+	},
 	{ value: "security_report_stale", label: "Security reports stopped" },
 	{
 		value: "security_report_stale_resolved",

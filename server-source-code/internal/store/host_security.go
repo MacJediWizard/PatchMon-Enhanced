@@ -305,6 +305,11 @@ type SecurityIngestResult struct {
 type SecuritySettings struct {
 	Enabled    bool            `json:"enabled"`
 	Collectors map[string]bool `json:"collectors"`
+	// IntervalS is the host's own check interval (nil: the global one) and
+	// EffectiveIntervalS the one in use. UpdateSettings ignores both; see
+	// SetHostInterval.
+	IntervalS          *int `json:"interval_s"`
+	EffectiveIntervalS int  `json:"effective_interval_s"`
 }
 
 // SecurityAgentConfig is what the agent needs to run its collectors.
@@ -350,7 +355,13 @@ func (s *SecurityStore) GetSettings(ctx context.Context, hostID string) (*Securi
 	if err != nil {
 		return nil, err
 	}
-	return &SecuritySettings{Enabled: row.SecurityEnabled, Collectors: parseCollectors(row.SecurityCollectors)}, nil
+	out := &SecuritySettings{Enabled: row.SecurityEnabled, Collectors: parseCollectors(row.SecurityCollectors),
+		EffectiveIntervalS: int(row.EffectiveIntervalS)}
+	if row.SecurityIntervalS != nil {
+		v := int(*row.SecurityIntervalS)
+		out.IntervalS = &v
+	}
+	return out, nil
 }
 
 // UpdateSettings saves a host's watchdog settings and makes sure an enabled
@@ -413,7 +424,7 @@ func (s *SecurityStore) AgentConfig(ctx context.Context, hostID string) (*Securi
 		Collectors:  names,
 		Salt:        base64.StdEncoding.EncodeToString(salt.Salt),
 		SaltID:      salt.SaltID,
-		IntervalS:   DefaultSecurityIntervalS,
+		IntervalS:   int(row.EffectiveIntervalS),
 		ConfigDiffs: diffsOn,
 	}, nil
 }
@@ -1297,13 +1308,27 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if err != nil {
 		return nil, err
 	}
+	// Read inside the transaction: a tuning change applies from the next
+	// report on, never halfway through one.
+	tuningRow, err := loadSecurityTuning(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	tuning := tuningRow.Scoring()
 
 	n := int(state.SampleCount)
 	autoLearn := security.AutoLearnKeys(n)
-	interval := time.Duration(DefaultSecurityIntervalS) * time.Second
+	// The host's own interval, else the global one: it sets staleness and the
+	// quiet windows, and goes back to the agent as next_interval_s.
+	intervalS := int(settings.EffectiveIntervalS)
+	interval := time.Duration(intervalS) * time.Second
 	in := security.Input{
-		SampleCount: n,
-		Collectors:  map[string]string{},
+		SampleCount:   n,
+		Tuning:        tuning,
+		Collectors:    map[string]string{},
+		Audit:         map[string]security.Metric{},
+		SensitiveExes: map[string][]string{},
+		TmpExecPaths:  map[string][]string{},
 		Context: security.Context{
 			ContainerPorts:  containerPorts(portRows),
 			BruteForceHits:  bruteForceHits,
@@ -1314,7 +1339,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	for _, p := range vulnNames {
 		in.Context.VulnerablePkgs[p] = true
 	}
-	res := &SecurityIngestResult{Accepted: true, NextIntervalS: DefaultSecurityIntervalS, ExpectedSaltID: salt.SaltID}
+	res := &SecurityIngestResult{Accepted: true, NextIntervalS: intervalS, ExpectedSaltID: salt.SaltID}
 	metrics := map[string]float64{}
 	var events []secEvent
 	var diffs []secConfigDiff      // config changes whose events this report writes
@@ -1471,6 +1496,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				return nil, invalidf("collector auth: too many sources or negative counts")
 			}
 			in.AuthFailures = a.Failures
+			in.AuthStats = stats["auth_failures"]
 			metrics["auth_failures"] = float64(a.Failures)
 			for _, src := range a.BySource {
 				ip, err := normIP(src.IP)
@@ -1507,6 +1533,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			detail.Privesc = privescView(&p)
 			in.PrivescStats = stats["privesc_count"]
 			metrics["privesc_count"] = in.PrivescEvents
+			// The privesc count already includes su, so its baseline is the
+			// privesc_su_total one AUDIT_ANOMALY checks.
+			in.Audit[security.AuditPrivescSu] = security.Metric{Value: in.PrivescEvents, Stats: in.PrivescStats}
 			if p.Su != nil {
 				// Only a newer agent counts su apart; an older one sends no
 				// split, which must not read as "no su".
@@ -1528,9 +1557,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			total := 0
 			for _, h := range f.Hits {
 				in.SensitiveFiles = append(in.SensitiveFiles, h.Path)
+				in.SensitiveExes[h.Path] = append(in.SensitiveExes[h.Path], h.Exe)
 				total += max(h.Count, 1)
 			}
 			metrics["file_access_count"] = float64(total)
+			in.Audit[security.AuditFileAccess] = security.Metric{Value: float64(total), Stats: stats["file_access_count"]}
 			if f.PermChanges != nil {
 				permTotal := 0
 				for _, h := range f.PermChanges {
@@ -1562,6 +1593,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					id, evidence["sha256"] = e.SHA256, e.SHA256
 				}
 				in.TmpExecs = append(in.TmpExecs, id)
+				in.TmpExecPaths[id] = append(in.TmpExecPaths[id], e.Path)
 				events = append(events, secEvent{"tmp_exec", "critical", "tmp:" + hostID + ":" + id, evidence})
 			}
 		case CollectorListeners:
@@ -1739,6 +1771,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			events = append(events, macEvents...)
 			clean = clean && macClean
 			metrics["mac_denials_total"] = float64(d.Total)
+			in.Audit[security.AuditMacDenials] = security.Metric{Value: float64(d.Total), Stats: stats["mac_denials_total"]}
 			detail.MacDenials = macDenialsView(&d)
 			if note := macDenialsNote(&d); note != "" {
 				if detail.Notes == nil {
@@ -1763,13 +1796,14 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			in.Stuck = p.Stuck
 			detail.Processes = processesView(&p)
 			metrics["process_total"] = float64(max(p.Total, 0))
+			in.Processes = &security.Metric{Value: metrics["process_total"], Stats: stats["process_total"]}
 			metrics["zombies"] = float64(in.Zombies)
 			metrics["stuck_processes"] = float64(p.Stuck)
 			metrics["long_running"] = float64(p.LongRunning)
 			for _, h := range p.HighMem {
 				in.HighMem = append(in.HighMem, highMemLabel(h))
 			}
-			fdProcs, fdSamples, err := highFDProcs(p.HighFD, stats, fdThreshold)
+			fdProcs, fdSamples, err := highFDProcs(p.HighFD, stats, fdThreshold, tuning)
 			if err != nil {
 				return nil, err
 			}
@@ -1815,6 +1849,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			}
 			conns = &cd
 			metrics["connection_count"] = float64(cd.Total)
+			in.Connections = &security.Metric{Value: float64(cd.Total), Stats: stats["connection_count"]}
 			detail.Connections = connectionsView(&cd)
 			// Never accept the hash: the attack list changes between reports,
 			// so the same connections must be checked again each time.
@@ -1903,12 +1938,15 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		events = append(events, secEvent{"suspicious_process", security.ProcWarning, "proc:" + hostID + ":" + security.ShellSurgeKey,
 			map[string]any{"pattern": processShellSurge, "key": security.ShellSurgeKey, "count": in.Shells, "baseline": in.ShellStats.Mu()}})
 	}
+	prevAnomalies := ParseSecurityAnomalyState(state.AnomalyState)
+	anomalyEvents, anomalyResolve, anomalies := stepAnomalies(hostID, in, factors, enabled, prevAnomalies)
+	events = append(events, anomalyEvents...)
 
 	for metric, v := range metrics {
 		baselineOnly[metric] = v
 	}
 	for metric, v := range baselineOnly {
-		st := stats[metric].Update(v)
+		st := tuning.Update(stats[metric], v)
 		if err := q.UpsertHostSecurityBaseline(ctx, db.UpsertHostSecurityBaselineParams{
 			HostID: hostID, Metric: metric, N: int32(min(st.N, 1<<30)), Mean: st.Mean, M2: st.M2, EwmaMean: st.EWMAMean, EwmaVar: st.EWMAVar,
 		}); err != nil {
@@ -1988,6 +2026,9 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	if err := resolveQuietEvents(ctx, q, hostID, enabled, observed, interval); err != nil {
 		return nil, err
 	}
+	if err := resolveAnomalies(ctx, q, hostID, anomalyResolve); err != nil {
+		return nil, err
+	}
 
 	supported := false
 	for _, st := range in.Collectors {
@@ -1996,11 +2037,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		}
 	}
 	sampleCount := n + 1
-	posture := security.Posture(security.PostureInput{
+	posture := tuning.Posture(security.PostureInput{
 		Risk: risk, SampleCount: sampleCount, Supported: supported, LastReport: now, Interval: interval, Now: now,
 	})
 	wasHigh := state.RiskHighSince.Valid
-	high, below := security.NextRiskHigh(wasHigh, int(state.BelowClearCount), risk)
+	high, below := tuning.NextRiskHigh(wasHigh, int(state.BelowClearCount), risk)
 	highSince := state.RiskHighSince
 	switch {
 	case high && !wasHigh:
@@ -2057,6 +2098,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 		ExpectedSaltID: expectedSalt, LastFactors: factorsJSON,
 	}); err != nil {
 		return nil, err
+	}
+	if !maps.Equal(anomalies, prevAnomalies) {
+		if err := SaveSecurityAnomalyState(ctx, q, hostID, anomalies); err != nil {
+			return nil, err
+		}
 	}
 	if !maps.Equal(newMisses, misses) {
 		b, err := json.Marshal(newMisses)

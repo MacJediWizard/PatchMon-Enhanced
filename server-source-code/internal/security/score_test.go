@@ -56,7 +56,9 @@ func TestScoreCapsAndDedup(t *testing.T) {
 	risk, fs := Score(in)
 	c := codes(fs)
 	want := map[string]int{
-		CodeAuthFailures: 30, CodeSensitiveFile: 4, CodeTmpExec: 30, CodeNewAuthSource: 10,
+		// SensitiveFile: 2 per path plus 5 per path, since a temp-folder
+		// program in the same report makes every access suspicious.
+		CodeAuthFailures: 30, CodeSensitiveFile: 14, CodeTmpExec: 30, CodeNewAuthSource: 10,
 		CodeNewListener: 24, CodeHighFD: 10, CodeZombies: 5, CodeCoverageGap: 15, CodeLikelyCompromise: 20,
 	}
 	for k, v := range want {

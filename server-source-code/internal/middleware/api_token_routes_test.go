@@ -41,6 +41,10 @@ func TestApiTokenStillRefusesSensitiveRoutes(t *testing.T) {
 		"PUT /hosts/{hostId}/security/extra-paths",
 		"GET /settings/security/extra-paths",
 		"PUT /settings/security/extra-paths",
+		"GET /settings/security/tuning",
+		"PUT /settings/security/tuning",
+		"GET /settings/ai/command-policy",
+		"PUT /settings/ai/command-policy",
 		// A read route must not open its write methods.
 		"POST /compliance/frameworks",
 		"DELETE /security/ai-reviews/{id}/dismiss",

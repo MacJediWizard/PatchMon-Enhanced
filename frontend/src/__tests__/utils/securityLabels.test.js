@@ -571,3 +571,46 @@ describe("detection checks (listeners, denials, permissions)", () => {
 		).toBe("/etc/sudoers had its permissions or owner changed");
 	});
 });
+
+describe("security labels for surges and audit anomalies", () => {
+	it("names the new factors, events and alert types", () => {
+		for (const [code, type] of [
+			["PROCESS_SURGE", "process_surge"],
+			["CONNECTION_SURGE", "connection_surge"],
+			["AUDIT_ANOMALY", "audit_anomaly"],
+		]) {
+			expect(FACTOR_LABELS[code]).toBeTruthy();
+			expect(FACTOR_EVENT_TYPE[code]).toBe(type);
+			expect(EVENT_TYPES[type]).toBe(FACTOR_LABELS[code]);
+			expect(formatAlertType(`security_${type}`)).toBe(EVENT_TYPES[type]);
+			expect(formatAlertType(`security_${type}_resolved`)).toBe(
+				`${EVENT_TYPES[type]} cleared`,
+			);
+		}
+	});
+
+	it("describes surges with the learned normal", () => {
+		expect(
+			describeEvent("process_surge", { count: 412, baseline: 180.4 }),
+		).toBe("412 processes running (normal is about 180)");
+		expect(describeEvent("connection_surge", { value: 90, mean: 20 })).toBe(
+			"90 connections open (normal is about 20)",
+		);
+		expect(describeEvent("process_surge", {})).toBe("Many processes running");
+	});
+
+	it("names the audit metric", () => {
+		expect(
+			describeEvent("audit_anomaly", {
+				metric: "file_access_total",
+				count: 40,
+				baseline: 8,
+			}),
+		).toBe(
+			"Sensitive file changes: 40 since the last report (normal is about 8)",
+		);
+		expect(describeEvent("audit_anomaly", { metric: "new_metric" })).toBe(
+			"new_metric: Many since the last report",
+		);
+	});
+});

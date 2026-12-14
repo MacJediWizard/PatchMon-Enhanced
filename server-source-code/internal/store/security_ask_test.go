@@ -170,9 +170,12 @@ func TestEnumsMatchSources(t *testing.T) {
 	for _, ts := range securityEventSources {
 		types = append(types, ts...)
 	}
+	for _, a := range securityAnomalyEvents {
+		types = append(types, a.eventType)
+	}
 	sameSet(t, "event types", askcat.EventTypeValues[1:], types)
-	if n := len(askcat.EventTypeValues) - 1; n != 22 {
-		t.Errorf("%d event types, want 22", n)
+	if n := len(askcat.EventTypeValues) - 1; n != 25 {
+		t.Errorf("%d event types, want 25", n)
 	}
 	sameSet(t, "flags", askcat.FlagValues, security.ConfigFlagCodes())
 	tiers := []security.Exposure{security.TierExposedSecurity, security.TierExposed, security.TierKernelOrLibrary,

@@ -109,3 +109,10 @@ UPDATE settings SET
     compliance_body_limit = COALESCE($35, compliance_body_limit),
     agent_ping_body_limit = COALESCE($36, agent_ping_body_limit)
 WHERE id = $37;
+
+-- name: GetAICommandPolicy :one
+-- How suggested commands are judged. No settings row means normal with no allow list (ErrNoRows).
+SELECT ai_policy_level, ai_command_allowlist FROM settings LIMIT 1;
+
+-- name: UpdateAICommandPolicy :execrows
+UPDATE settings SET ai_policy_level = sqlc.arg(level)::TEXT, ai_command_allowlist = sqlc.arg(allowlist)::JSONB, updated_at = NOW();

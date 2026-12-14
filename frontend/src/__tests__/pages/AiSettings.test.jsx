@@ -17,6 +17,8 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		updateSettings: vi.fn(),
 		testConnection: vi.fn(),
 		getUsage: vi.fn(),
+		getCommandPolicy: vi.fn(),
+		updateCommandPolicy: vi.fn(),
 	},
 }));
 
@@ -78,6 +80,15 @@ describe("AiSettings", () => {
 		aiAPI.getSettings.mockResolvedValue({ data: settings() });
 		aiAPI.getProviders.mockResolvedValue({ data: { providers: PROVIDERS } });
 		aiAPI.updateSettings.mockResolvedValue({ data: { success: true } });
+		aiAPI.getCommandPolicy.mockResolvedValue({
+			data: {
+				level: "normal",
+				allowlist: [{ pattern: "systemctl status", match: "prefix" }],
+			},
+		});
+		aiAPI.updateCommandPolicy.mockImplementation((p) =>
+			Promise.resolve({ data: p }),
+		);
 		aiAPI.getUsage.mockResolvedValue({
 			data: {
 				daily_token_budget: 200000,
@@ -350,6 +361,64 @@ describe("AiSettings", () => {
 		renderPage();
 		expect(
 			await screen.findByText(/Also switch on "Turn on AI" above/),
+		).toBeInTheDocument();
+	});
+
+	it("saves the command policy level and allow list", async () => {
+		renderPage();
+		const first = await screen.findByLabelText("Command 1");
+		expect(first).toHaveValue("systemctl status");
+		expect(screen.getByLabelText("Match for command 1")).toHaveValue("prefix");
+		const save = screen.getByRole("button", { name: "Save policy" });
+		expect(save).toBeDisabled();
+		fireEvent.click(screen.getByRole("radio", { name: /Strict/ }));
+		fireEvent.click(screen.getByRole("button", { name: "Add command" }));
+		fireEvent.change(screen.getByLabelText("Command 2"), {
+			target: { value: "  uptime  " },
+		});
+		fireEvent.click(save);
+		await waitFor(() =>
+			expect(aiAPI.updateCommandPolicy).toHaveBeenCalledWith({
+				level: "strict",
+				allowlist: [
+					{ pattern: "systemctl status", match: "prefix" },
+					{ pattern: "uptime", match: "exact" },
+				],
+			}),
+		);
+		expect(await screen.findByText("Saved")).toBeInTheDocument();
+	});
+
+	it("will not save a duplicate or empty allow list entry", async () => {
+		renderPage();
+		await screen.findByLabelText("Command 1");
+		fireEvent.click(screen.getByRole("button", { name: "Add command" }));
+		const save = screen.getByRole("button", { name: "Save policy" });
+		expect(screen.getByText("Enter a command")).toBeInTheDocument();
+		expect(save).toBeDisabled();
+		fireEvent.change(screen.getByLabelText("Command 2"), {
+			target: { value: "systemctl status" },
+		});
+		expect(
+			screen.getByText("This command is already on the list"),
+		).toBeInTheDocument();
+		expect(save).toBeDisabled();
+		fireEvent.click(screen.getByRole("button", { name: "Remove command 2" }));
+		expect(save).toBeDisabled();
+		fireEvent.click(screen.getByRole("button", { name: "Remove command 1" }));
+		fireEvent.click(save);
+		await waitFor(() =>
+			expect(aiAPI.updateCommandPolicy).toHaveBeenCalledWith({
+				level: "normal",
+				allowlist: [],
+			}),
+		);
+	});
+
+	it("says blocked commands are never allowed", async () => {
+		renderPage();
+		expect(
+			await screen.findByText(/Blocked\s+commands are never allowed/),
 		).toBeInTheDocument();
 	});
 });

@@ -16,7 +16,10 @@ ON CONFLICT (host_id) DO UPDATE SET host_id = host_security_salts.host_id
 RETURNING host_id, salt_id, salt, created_at;
 
 -- name: GetHostSecuritySettings :one
-SELECT security_enabled, security_collectors, os_type FROM hosts WHERE id = $1;
+-- effective_interval_s is the host's own interval, else the global one, else 300.
+SELECT h.security_enabled, h.security_collectors, h.os_type, h.security_interval_s,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s
+FROM hosts h WHERE h.id = $1;
 
 -- name: UpdateHostSecuritySettings :exec
 UPDATE hosts SET security_enabled = $2, security_collectors = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1;
@@ -218,6 +221,7 @@ ORDER BY 1;
 -- the latest report's coverage and its open event counts.
 SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors,
        s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s,
        COALESCE(r.coverage_ok, 0)::INTEGER AS coverage_ok, COALESCE(r.coverage_total, 0)::INTEGER AS coverage_total,
        COALESCE(e.open_events, 0)::INTEGER AS open_events,
        COALESCE(e.critical_events, 0)::INTEGER AS critical_events
@@ -311,7 +315,8 @@ ORDER BY e.first_seen;
 -- with the latest report's check statuses.
 SELECT s.host_id, s.last_report_at, s.phase, s.risk_score, s.posture, s.risk_high_since,
        h.friendly_name, h.hostname, h.last_update, h.security_collectors,
-       r.collector_status
+       r.collector_status,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s
 FROM host_security_state s
 JOIN hosts h ON h.id = s.host_id
 LEFT JOIN LATERAL (
@@ -612,3 +617,53 @@ SELECT COALESCE((SELECT security_extra_config_paths FROM settings LIMIT 1), '[]'
 
 -- name: SetSecurityExtraConfigPaths :execrows
 UPDATE settings SET security_extra_config_paths = sqlc.arg(paths)::JSONB, updated_at = NOW();
+
+-- name: SetHostSecurityInterval :execrows
+-- NULL clears the host's own interval so it uses the global one.
+UPDATE hosts SET security_interval_s = sqlc.narg(interval_s)::INTEGER, updated_at = CURRENT_TIMESTAMP WHERE id = sqlc.arg(id)::TEXT;
+
+-- name: SetHostSecurityAnomalyState :exec
+-- Per metric {"open": bool, "below": int} for surge and audit anomaly hysteresis.
+UPDATE host_security_state SET anomaly_state = sqlc.arg(state)::JSONB WHERE host_id = sqlc.arg(host_id)::TEXT;
+
+-- name: GetSecurityTuning :one
+-- Scoring and baseline tuning. No settings row means the defaults (ErrNoRows).
+SELECT security_ewma_alpha, security_anomaly_sigmas, security_band_elevated, security_band_high, security_band_critical,
+       security_risk_fire, security_risk_clear, security_interval_s
+FROM settings LIMIT 1;
+
+-- name: UpdateSecurityTuning :execrows
+UPDATE settings SET
+    security_ewma_alpha = sqlc.arg(ewma_alpha)::DOUBLE PRECISION,
+    security_anomaly_sigmas = sqlc.arg(anomaly_sigmas)::DOUBLE PRECISION,
+    security_band_elevated = sqlc.arg(band_elevated)::INTEGER,
+    security_band_high = sqlc.arg(band_high)::INTEGER,
+    security_band_critical = sqlc.arg(band_critical)::INTEGER,
+    security_risk_fire = sqlc.arg(risk_fire)::INTEGER,
+    security_risk_clear = sqlc.arg(risk_clear)::INTEGER,
+    security_interval_s = sqlc.arg(interval_s)::INTEGER,
+    updated_at = NOW();
+
+-- name: DeleteHostSecurityBaselinesForReset :exec
+-- Baseline reset: forgets every learned number. A pending SSH key relearn
+-- after a salt rotation is a marker, not a baseline, so it stays.
+DELETE FROM host_security_baselines WHERE host_id = sqlc.arg(host_id)::TEXT AND metric <> sqlc.arg(keep_metric)::TEXT;
+
+-- name: DeleteHostSecurityBaselineKeysForReset :exec
+-- Baseline reset: learned keys always go; accepted and pinned ones only when
+-- keep_accepted is false.
+DELETE FROM host_security_baseline_keys
+WHERE host_id = sqlc.arg(host_id)::TEXT AND (source = 'learned' OR NOT sqlc.arg(keep_accepted)::BOOLEAN);
+
+-- name: ResetHostSecurityStateLearning :execrows
+-- Baseline reset: back to learning. Accepted hashes go so the agent resends
+-- every check in full and the keys are learned again.
+UPDATE host_security_state SET
+    sample_count = 0,
+    phase = 'learning',
+    posture = CASE WHEN posture IN ('UNSUPPORTED', 'STALE') THEN posture ELSE 'LEARNING' END,
+    accepted_hashes = '{}',
+    listener_misses = '{}',
+    anomaly_state = sqlc.arg(anomaly_state)::JSONB,
+    updated_at = CURRENT_TIMESTAMP
+WHERE host_id = sqlc.arg(host_id)::TEXT;

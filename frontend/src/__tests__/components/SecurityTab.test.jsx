@@ -30,6 +30,7 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		acceptSecurityEvent: vi.fn(),
 		resolveSecurityEvent: vi.fn(),
 		changeSecurityBaseline: vi.fn(),
+		resetSecurityBaseline: vi.fn(),
 		installAuditRules: vi.fn(),
 		stopExpectingSecurityListener: vi.fn(),
 		getSecurityExtraPaths: vi.fn().mockResolvedValue({
@@ -1231,5 +1232,129 @@ describe("SecurityTab missing listeners and watched files", () => {
 		const sshdRow = screen.getByText("/etc/ssh/sshd_config").closest("tr");
 		expect(sshdRow).toHaveTextContent("0600");
 		expect(sshdRow).toHaveTextContent(formatDate(now));
+	});
+});
+
+describe("SecurityTab check interval and baseline reset", () => {
+	const withInterval = (intervalS, effective) => {
+		const data = overview();
+		data.overview.settings = {
+			...data.overview.settings,
+			interval_s: intervalS,
+			effective_interval_s: effective,
+		};
+		return data;
+	};
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		adminHostsAPI.getPatchPriority.mockResolvedValue({
+			data: { items: [], counts: {} },
+		});
+		aiAPI.getRuns.mockResolvedValue({ data: { runs: [] } });
+		hostHealthAPI.getReport.mockResolvedValue({ data: { checks: [] } });
+		adminHostsAPI.updateSecuritySettings.mockResolvedValue({ data: {} });
+		adminHostsAPI.resetSecurityBaseline.mockResolvedValue({
+			data: { reset: true },
+		});
+	});
+
+	it("shows the effective interval and saves a custom one with the settings", async () => {
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: withInterval(null, 300),
+		});
+		renderTab();
+		expect(await screen.findByText("5 minutes")).toBeInTheDocument();
+		expect(screen.getByText(/the global default\./)).toBeInTheDocument();
+		const save = screen.getByRole("button", { name: "Save interval" });
+		expect(save).toBeDisabled();
+		const seconds = screen.getByLabelText("Seconds between reports");
+		expect(seconds).toBeDisabled();
+		fireEvent.click(screen.getByRole("radio", { name: /Custom/ }));
+		fireEvent.change(seconds, { target: { value: "30" } });
+		expect(screen.getByText("Between 60 and 3600 seconds")).toBeInTheDocument();
+		expect(save).toBeDisabled();
+		fireEvent.change(seconds, { target: { value: "900" } });
+		fireEvent.click(save);
+		await waitFor(() =>
+			expect(adminHostsAPI.updateSecuritySettings).toHaveBeenCalledWith(
+				"host-1",
+				{
+					enabled: true,
+					collectors: { auth: true, listeners: true, file_access: true },
+					interval_s: 900,
+				},
+			),
+		);
+	});
+
+	it("going back to the global default sends null", async () => {
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: withInterval(120, 120),
+		});
+		renderTab();
+		expect(await screen.findByText("2 minutes")).toBeInTheDocument();
+		expect(screen.getByLabelText("Seconds between reports")).toHaveValue(120);
+		fireEvent.click(screen.getByRole("radio", { name: /global default/ }));
+		fireEvent.click(screen.getByRole("button", { name: "Save interval" }));
+		await waitFor(() =>
+			expect(adminHostsAPI.updateSecuritySettings).toHaveBeenCalledWith(
+				"host-1",
+				expect.objectContaining({ interval_s: null }),
+			),
+		);
+	});
+
+	it("hides the interval form from people who cannot manage the host", async () => {
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: withInterval(null, 300),
+		});
+		renderTab(false);
+		expect(await screen.findByText("5 minutes")).toBeInTheDocument();
+		expect(
+			screen.queryByRole("button", { name: "Save interval" }),
+		).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole("button", { name: "Reset baseline" }),
+		).not.toBeInTheDocument();
+	});
+
+	it("asks before resetting the baseline and keeps accepted items by default", async () => {
+		adminHostsAPI.getSecurityOverview.mockResolvedValue({
+			data: withInterval(null, 300),
+		});
+		renderTab();
+		fireEvent.click(
+			await screen.findByRole("button", { name: "Reset baseline" }),
+		);
+		const dialog = screen.getByRole("dialog", {
+			name: "Reset this host's baseline?",
+		});
+		expect(dialog).toHaveTextContent(/starts learning\s+again/);
+		const keep = screen.getByRole("checkbox", {
+			name: /Keep items you accepted or pinned/,
+		});
+		expect(keep).toBeChecked();
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+		expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+		expect(adminHostsAPI.resetSecurityBaseline).not.toHaveBeenCalled();
+
+		fireEvent.click(screen.getByRole("button", { name: "Reset baseline" }));
+		fireEvent.click(
+			screen.getByRole("checkbox", {
+				name: /Keep items you accepted or pinned/,
+			}),
+		);
+		const buttons = screen.getAllByRole("button", { name: "Reset baseline" });
+		fireEvent.click(buttons[buttons.length - 1]);
+		await waitFor(() =>
+			expect(adminHostsAPI.resetSecurityBaseline).toHaveBeenCalledWith(
+				"host-1",
+				false,
+			),
+		);
+		await waitFor(() =>
+			expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+		);
 	});
 });

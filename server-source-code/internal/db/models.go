@@ -384,6 +384,7 @@ type Host struct {
 	SecurityEnabled              bool               `json:"security_enabled"`
 	SecurityCollectors           []byte             `json:"security_collectors"`
 	SecurityExtraPaths           []byte             `json:"security_extra_paths"`
+	SecurityIntervalS            *int32             `json:"security_interval_s"`
 }
 
 type HostDiskSample struct {
@@ -609,6 +610,7 @@ type HostSecurityState struct {
 	LatestDetail     []byte           `json:"latest_detail"`
 	ListenerFailures int32            `json:"listener_failures"`
 	ListenerMisses   []byte           `json:"listener_misses"`
+	AnomalyState     []byte           `json:"anomaly_state"`
 }
 
 type InstallState struct {
@@ -1000,6 +1002,16 @@ type Setting struct {
 	SecurityConfigDiffsEnabled      bool             `json:"security_config_diffs_enabled"`
 	AiSecurityAskEnabled            bool             `json:"ai_security_ask_enabled"`
 	SecurityExtraConfigPaths        []byte           `json:"security_extra_config_paths"`
+	SecurityEwmaAlpha               float64          `json:"security_ewma_alpha"`
+	SecurityAnomalySigmas           float64          `json:"security_anomaly_sigmas"`
+	SecurityBandElevated            int32            `json:"security_band_elevated"`
+	SecurityBandHigh                int32            `json:"security_band_high"`
+	SecurityBandCritical            int32            `json:"security_band_critical"`
+	SecurityRiskFire                int32            `json:"security_risk_fire"`
+	SecurityRiskClear               int32            `json:"security_risk_clear"`
+	SecurityIntervalS               int32            `json:"security_interval_s"`
+	AiPolicyLevel                   string           `json:"ai_policy_level"`
+	AiCommandAllowlist              []byte           `json:"ai_command_allowlist"`
 }
 
 type SystemStatistic struct {
