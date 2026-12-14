@@ -14,11 +14,11 @@ import { ProcessChain } from "../../components/security/ui";
 import { ConfirmProvider } from "../../contexts/ConfirmContext";
 import { ToastProvider } from "../../contexts/ToastContext";
 
-global.ResizeObserver = vi.fn().mockImplementation(() => ({
-	observe: vi.fn(),
-	unobserve: vi.fn(),
-	disconnect: vi.fn(),
-}));
+global.ResizeObserver = class {
+	observe() {}
+	unobserve() {}
+	disconnect() {}
+};
 
 vi.mock("../../utils/api", async (importOriginal) => ({
 	...(await importOriginal()),
@@ -35,6 +35,12 @@ vi.mock("../../utils/api", async (importOriginal) => ({
 		}),
 		updateSecurityExtraPaths: vi.fn(),
 		getSecurityFiles: vi.fn().mockResolvedValue({ data: { files: [] } }),
+		getSecurityListeners: vi.fn().mockResolvedValue({
+			data: { listeners: [], missing: [], missing_after: 3, learning: false },
+		}),
+		getSecurityAuditTimeline: vi.fn().mockResolvedValue({
+			data: { hours: 24, points: [], truncated: false },
+		}),
 	},
 	aiAPI: { getRuns: vi.fn() },
 	hostHealthAPI: { getReport: vi.fn() },

@@ -103,3 +103,18 @@ func TestParsePkgWhich(t *testing.T) {
 		}
 	}
 }
+
+func TestFreeBSDProcState(t *testing.T) {
+	for _, c := range []struct {
+		stat int64
+		disk bool
+		want string
+	}{
+		{1, false, ""}, {sRun, false, "R"}, {sSleep, false, "S"}, {sSleep, true, "D"},
+		{sStop, false, "T"}, {sZomb, false, "Z"}, {sWait, false, "W"}, {sLock, false, "L"}, {99, false, ""},
+	} {
+		if got := freebsdProcState(c.stat, c.disk); got != c.want {
+			t.Errorf("freebsdProcState(%d, %v) = %q, want %q", c.stat, c.disk, got, c.want)
+		}
+	}
+}

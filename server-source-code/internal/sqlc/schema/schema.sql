@@ -1304,6 +1304,8 @@ CREATE TABLE IF NOT EXISTS host_security_file_attrs (
     owner TEXT NOT NULL DEFAULT '',
     mtime TIMESTAMP(3),
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- 000084: the package that owns the file, '' when none or not yet reported.
+    pkg TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (host_id, kind, path)
 );
 

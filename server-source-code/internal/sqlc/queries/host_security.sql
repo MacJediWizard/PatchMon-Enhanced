@@ -219,7 +219,7 @@ ORDER BY 1;
 -- name: ListFleetSecurityHosts :many
 -- Every host with the watchdog on: its state (NULL until the first report),
 -- the latest report's coverage and its open event counts.
-SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors,
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_collectors, h.api_id, h.agent_version,
        s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture,
        COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s,
        COALESCE(r.coverage_ok, 0)::INTEGER AS coverage_ok, COALESCE(r.coverage_total, 0)::INTEGER AS coverage_total,
@@ -590,7 +590,7 @@ SELECT COALESCE((SELECT security_config_diffs_enabled FROM settings LIMIT 1), fa
 UPDATE host_security_state SET listener_misses = sqlc.arg(misses)::JSONB WHERE host_id = sqlc.arg(host_id)::TEXT;
 
 -- name: ListHostSecurityFileAttrs :many
-SELECT kind, path, sha256, mode, owner, mtime, updated_at FROM host_security_file_attrs
+SELECT kind, path, sha256, mode, owner, mtime, pkg, updated_at FROM host_security_file_attrs
 WHERE host_id = $1 ORDER BY kind, path;
 
 -- name: DeleteHostSecurityFileAttrsNotIn :exec
@@ -598,12 +598,14 @@ DELETE FROM host_security_file_attrs
 WHERE host_id = sqlc.arg(host_id)::TEXT AND kind = sqlc.arg(kind)::TEXT AND NOT (path = ANY(sqlc.arg(paths)::TEXT[]));
 
 -- name: UpsertHostSecurityFileAttrs :exec
--- attrs: [{path, sha256, mode, owner, mtime}].
-INSERT INTO host_security_file_attrs (host_id, kind, path, sha256, mode, owner, mtime, updated_at)
-SELECT sqlc.arg(host_id)::TEXT, sqlc.arg(kind)::TEXT, i.path, COALESCE(i.sha256, ''), COALESCE(i.mode, ''), COALESCE(i.owner, ''), i.mtime, CURRENT_TIMESTAMP
-FROM jsonb_to_recordset(sqlc.arg(attrs)::JSONB) AS i(path TEXT, sha256 TEXT, mode TEXT, owner TEXT, mtime TIMESTAMP(3))
+-- attrs: [{path, sha256, mode, owner, mtime, pkg}].
+INSERT INTO host_security_file_attrs (host_id, kind, path, sha256, mode, owner, mtime, pkg, updated_at)
+SELECT sqlc.arg(host_id)::TEXT, sqlc.arg(kind)::TEXT, i.path, COALESCE(i.sha256, ''), COALESCE(i.mode, ''), COALESCE(i.owner, ''), i.mtime,
+       COALESCE(i.pkg, ''), CURRENT_TIMESTAMP
+FROM jsonb_to_recordset(sqlc.arg(attrs)::JSONB) AS i(path TEXT, sha256 TEXT, mode TEXT, owner TEXT, mtime TIMESTAMP(3), pkg TEXT)
 ON CONFLICT (host_id, kind, path) DO UPDATE SET
-    sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, owner = EXCLUDED.owner, mtime = EXCLUDED.mtime, updated_at = EXCLUDED.updated_at;
+    sha256 = EXCLUDED.sha256, mode = EXCLUDED.mode, owner = EXCLUDED.owner, mtime = EXCLUDED.mtime, pkg = EXCLUDED.pkg,
+    updated_at = EXCLUDED.updated_at;
 
 -- name: GetHostSecurityExtraPaths :one
 SELECT security_extra_paths FROM hosts WHERE id = $1;
@@ -675,7 +677,7 @@ WHERE host_id = sqlc.arg(host_id)::TEXT;
 -- name: ListSecurityCheckTargets :many
 -- Hosts a check-now request can reach: the watchdog is on, and the host is
 -- one of host_ids, or any host when all_hosts.
-SELECT id, api_id, friendly_name FROM hosts
+SELECT id, api_id, friendly_name, agent_version FROM hosts
 WHERE security_enabled AND (sqlc.arg(all_hosts)::BOOLEAN OR id = ANY(sqlc.arg(host_ids)::TEXT[]))
 ORDER BY friendly_name, id;
 
@@ -722,7 +724,7 @@ SELECT sqlc.arg(report_id)::TEXT, sqlc.arg(host_id)::TEXT, sqlc.arg(collected_at
                          ORDER BY l.proto, l.port, l.addr)
         FROM host_security_listeners l WHERE l.host_id = sqlc.arg(host_id)::TEXT), '[]'::JSONB),
     'files', COALESCE((
-        SELECT jsonb_agg(jsonb_build_object('kind', f.kind, 'path', f.path, 'sha256', f.sha256, 'mode', f.mode, 'owner', f.owner)
+        SELECT jsonb_agg(jsonb_build_object('kind', f.kind, 'path', f.path, 'sha256', f.sha256, 'mode', f.mode, 'owner', f.owner, 'pkg', f.pkg)
                          ORDER BY f.kind, f.path)
         FROM host_security_file_attrs f WHERE f.host_id = sqlc.arg(host_id)::TEXT), '[]'::JSONB),
     'events', COALESCE((
@@ -768,6 +770,22 @@ LEFT JOIN host_security_report_details d ON d.report_id = r.id
 WHERE r.host_id = sqlc.arg(host_id)::TEXT
   AND (sqlc.narg(before)::TIMESTAMP IS NULL OR r.received_at < sqlc.narg(before)::TIMESTAMP)
 ORDER BY r.received_at DESC, r.id DESC
+LIMIT sqlc.arg(row_limit)::INT;
+
+-- name: ListOpenHostSecurityEventsOfTypes :many
+-- The host's open events of the given types, for the files and listeners
+-- tables. Each condition holds at most one open event.
+SELECT id, type, condition_key, evidence FROM host_security_events
+WHERE host_id = sqlc.arg(host_id)::TEXT AND resolved_at IS NULL AND type = ANY(sqlc.arg(types)::TEXT[])
+ORDER BY first_seen, id;
+
+-- name: ListHostSecurityAuditCounts :many
+-- The audit counts of each report collected since a time, newest first, for
+-- the audit timeline: past row_limit the oldest are left out. Filtered and
+-- ordered by collected_at so it uses idx_host_security_reports_host_collected.
+SELECT id, collected_at, metrics FROM host_security_reports
+WHERE host_id = sqlc.arg(host_id)::TEXT AND collected_at >= sqlc.arg(since)::TIMESTAMP
+ORDER BY collected_at DESC, id DESC
 LIMIT sqlc.arg(row_limit)::INT;
 
 -- name: GetHostSecurityHistoryReport :one

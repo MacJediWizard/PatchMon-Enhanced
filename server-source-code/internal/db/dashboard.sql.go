@@ -535,6 +535,17 @@ WITH base_hosts AS (
         h.needs_reboot, h.reboot_reason, h.system_uptime, h.boot_time, h.docker_enabled, h.compliance_enabled, h.compliance_on_demand_only,
         h.last_update,
         h.config_version, h.reported_host_id, (h.reported_host_id IS NOT NULL AND h.reported_host_id <> h.id)::boolean AS host_id_mismatch, h.identity_conflict_at,
+        h.security_enabled,
+        s.posture AS security_posture, s.risk_score AS security_risk_score, s.last_report_at AS security_last_report_at,
+        COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS security_interval_s,
+        -- Sort-only: the risk score while it is current, else NULL. Same rule
+        -- as store.FleetPosture (the stale count, scored postures and now come
+        -- from Go), so a stale or waiting host never sorts by its old score.
+        CASE WHEN h.security_enabled
+            AND s.posture = ANY($5::text[])
+            AND s.last_report_at >= $6::timestamp - make_interval(secs => $7::int
+                * COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300))
+        THEN s.risk_score END AS security_sort_risk,
         h.compliance_scanner_status->'scanner_info'->>'ssg_version' as ssg_version,
         COALESCE((
             SELECT MIN(hg.name)
@@ -543,18 +554,19 @@ WITH base_hosts AS (
             WHERE hgm.host_id = h.id
         ), '')::text AS first_group_name
     FROM hosts h
-    WHERE ($5::text IS NULL OR h.friendly_name ILIKE '%' || $5 || '%' OR h.hostname ILIKE '%' || $5 || '%' OR h.ip ILIKE '%' || $5 || '%' OR h.os_type ILIKE '%' || $5 || '%' OR h.notes ILIKE '%' || $5 || '%')
+    LEFT JOIN host_security_state s ON s.host_id = h.id
+    WHERE ($8::text IS NULL OR h.friendly_name ILIKE '%' || $8 || '%' OR h.hostname ILIKE '%' || $8 || '%' OR h.ip ILIKE '%' || $8 || '%' OR h.os_type ILIKE '%' || $8 || '%' OR h.notes ILIKE '%' || $8 || '%')
     AND (
-        $6::text IS NULL
-        OR ($6 = 'ungrouped' AND NOT EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id))
-        OR ($6 != 'ungrouped' AND EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id AND hgm.host_group_id = $6))
+        $9::text IS NULL
+        OR ($9 = 'ungrouped' AND NOT EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id))
+        OR ($9 != 'ungrouped' AND EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id AND hgm.host_group_id = $9))
     )
-    AND ($7::text IS NULL OR h.status = $7)
-    AND ($8::text IS NULL OR h.os_type ILIKE $8)
-    AND ($9::text IS NULL OR h.os_version ILIKE $9)
+    AND ($10::text IS NULL OR h.status = $10)
+    AND ($11::text IS NULL OR h.os_type ILIKE $11)
+    AND ($12::text IS NULL OR h.os_version ILIKE $12)
     AND (
-        $10::text IS DISTINCT FROM 'selected'
-        OR h.id = ANY($11::text[])
+        $13::text IS DISTINCT FROM 'selected'
+        OR h.id = ANY($14::text[])
     )
 ),
 hp_counts AS (
@@ -567,20 +579,20 @@ hp_counts AS (
     GROUP BY hp.host_id
 ),
 enriched_hosts AS (
-    SELECT bh.id, bh.machine_id, bh.friendly_name, bh.hostname, bh.ip, bh.os_type, bh.os_version, bh.status, bh.agent_version, bh.auto_update, bh.notes, bh.api_id, bh.needs_reboot, bh.reboot_reason, bh.system_uptime, bh.boot_time, bh.docker_enabled, bh.compliance_enabled, bh.compliance_on_demand_only, bh.last_update, bh.config_version, bh.reported_host_id, bh.host_id_mismatch, bh.identity_conflict_at, bh.ssg_version, bh.first_group_name,
+    SELECT bh.id, bh.machine_id, bh.friendly_name, bh.hostname, bh.ip, bh.os_type, bh.os_version, bh.status, bh.agent_version, bh.auto_update, bh.notes, bh.api_id, bh.needs_reboot, bh.reboot_reason, bh.system_uptime, bh.boot_time, bh.docker_enabled, bh.compliance_enabled, bh.compliance_on_demand_only, bh.last_update, bh.config_version, bh.reported_host_id, bh.host_id_mismatch, bh.identity_conflict_at, bh.security_enabled, bh.security_posture, bh.security_risk_score, bh.security_last_report_at, bh.security_interval_s, bh.security_sort_risk, bh.ssg_version, bh.first_group_name,
            COALESCE(hp.updates_count, 0)::int AS updates_count,
            COALESCE(hp.security_count, 0)::int AS security_updates_count,
            COALESCE(hp.total_count, 0)::int AS total_packages_count,
-           (bh.status = 'active' AND bh.last_update < $12::timestamp) AS is_stale,
+           (bh.status = 'active' AND bh.last_update < $15::timestamp) AS is_stale,
            CASE
-               WHEN bh.status = 'active' AND bh.last_update < $12::timestamp THEN 'inactive'
+               WHEN bh.status = 'active' AND bh.last_update < $15::timestamp THEN 'inactive'
                ELSE bh.status
            END AS effective_status,
            ((CASE WHEN bh.docker_enabled THEN 1 ELSE 0 END) + (CASE WHEN bh.compliance_enabled THEN 1 ELSE 0 END))::int AS integrations_count,
            CASE
                WHEN bh.last_update IS NULL THEN 'stale'
-               WHEN bh.last_update >= $13::timestamp THEN 'reporting'
-               WHEN bh.last_update >= $12::timestamp THEN 'overdue'
+               WHEN bh.last_update >= $16::timestamp THEN 'reporting'
+               WHEN bh.last_update >= $15::timestamp THEN 'overdue'
                ELSE 'stale'
            END AS reporting_state,
            CASE
@@ -592,28 +604,29 @@ enriched_hosts AS (
     LEFT JOIN hp_counts hp ON hp.host_id = bh.id
 ),
 filtered_hosts AS (
-    SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version, status, agent_version, auto_update, notes, api_id, needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only, last_update, config_version, reported_host_id, host_id_mismatch, identity_conflict_at, ssg_version, first_group_name, updates_count, security_updates_count, total_packages_count, is_stale, effective_status, integrations_count, reporting_state, update_state
+    SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version, status, agent_version, auto_update, notes, api_id, needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only, last_update, config_version, reported_host_id, host_id_mismatch, identity_conflict_at, security_enabled, security_posture, security_risk_score, security_last_report_at, security_interval_s, security_sort_risk, ssg_version, first_group_name, updates_count, security_updates_count, total_packages_count, is_stale, effective_status, integrations_count, reporting_state, update_state
     FROM enriched_hosts
     WHERE (
-        $10::text IS NULL
-        OR ($10 = 'needsUpdates' AND updates_count > 0)
-        OR ($10 = 'inactive' AND effective_status = 'inactive')
+        $13::text IS NULL
+        OR ($13 = 'needsUpdates' AND updates_count > 0)
+        OR ($13 = 'inactive' AND effective_status = 'inactive')
         -- "Up to date" requires package data. A host we have never received
         -- packages from is not healthy, it is unknown: see filter 'awaitingData'.
-        OR ($10 = 'upToDate' AND is_stale = false AND total_packages_count > 0 AND updates_count = 0)
-        OR ($10 = 'awaitingData' AND total_packages_count = 0)
-        OR ($10 = 'stale' AND is_stale = true)
-        OR ($10 = 'selected')
+        OR ($13 = 'upToDate' AND is_stale = false AND total_packages_count > 0 AND updates_count = 0)
+        OR ($13 = 'awaitingData' AND total_packages_count = 0)
+        OR ($13 = 'stale' AND is_stale = true)
+        OR ($13 = 'selected')
     )
-    AND ($14::boolean = false OR needs_reboot = true)
-    AND ($15::boolean = false OR is_stale = false)
+    AND ($17::boolean = false OR needs_reboot = true)
+    AND ($18::boolean = false OR is_stale = false)
 )
 SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version,
     status, agent_version, auto_update, notes, api_id,
     needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only,
     last_update, ssg_version, updates_count, security_updates_count, total_packages_count,
     reporting_state, update_state,
-    config_version, reported_host_id, host_id_mismatch, identity_conflict_at
+    config_version, reported_host_id, host_id_mismatch, identity_conflict_at,
+    security_enabled, security_posture, security_risk_score, security_last_report_at, security_interval_s
 FROM filtered_hosts
 ORDER BY
     CASE WHEN $1::text = 'friendly_name'      AND $2::text = 'asc'  THEN friendly_name END ASC,
@@ -654,6 +667,8 @@ ORDER BY
     CASE WHEN $1::text = 'notes'              AND $2::text = 'desc' THEN notes END DESC NULLS LAST,
     CASE WHEN $1::text = 'integrations'       AND $2::text = 'asc'  THEN integrations_count END ASC,
     CASE WHEN $1::text = 'integrations'       AND $2::text = 'desc' THEN integrations_count END DESC,
+    CASE WHEN $1::text = 'security_risk'      AND $2::text = 'asc'  THEN security_sort_risk END ASC NULLS LAST,
+    CASE WHEN $1::text = 'security_risk'      AND $2::text = 'desc' THEN security_sort_risk END DESC NULLS LAST,
     -- Default sort (also the tiebreaker for every key above): newest activity first.
     last_update DESC NULLS LAST,
     id ASC -- stable ordering across paginated requests
@@ -662,21 +677,24 @@ OFFSET $3::int
 `
 
 type GetHostsWithCountsParams struct {
-	SortKey          string           `json:"sort_key"`
-	SortDir          string           `json:"sort_dir"`
-	RowOffset        int32            `json:"row_offset"`
-	RowLimit         int32            `json:"row_limit"`
-	Search           *string          `json:"search"`
-	Group            *string          `json:"group"`
-	Status           *string          `json:"status"`
-	Os               *string          `json:"os"`
-	OsVersion        *string          `json:"os_version"`
-	Filter           *string          `json:"filter"`
-	SelectedIds      []string         `json:"selected_ids"`
-	StaleThreshold   pgtype.Timestamp `json:"stale_threshold"`
-	OverdueThreshold pgtype.Timestamp `json:"overdue_threshold"`
-	RebootOnly       bool             `json:"reboot_only"`
-	HideStale        bool             `json:"hide_stale"`
+	SortKey                string           `json:"sort_key"`
+	SortDir                string           `json:"sort_dir"`
+	RowOffset              int32            `json:"row_offset"`
+	RowLimit               int32            `json:"row_limit"`
+	SecurityScoredPostures []string         `json:"security_scored_postures"`
+	SecurityNow            pgtype.Timestamp `json:"security_now"`
+	SecurityStaleIntervals int32            `json:"security_stale_intervals"`
+	Search                 *string          `json:"search"`
+	Group                  *string          `json:"group"`
+	Status                 *string          `json:"status"`
+	Os                     *string          `json:"os"`
+	OsVersion              *string          `json:"os_version"`
+	Filter                 *string          `json:"filter"`
+	SelectedIds            []string         `json:"selected_ids"`
+	StaleThreshold         pgtype.Timestamp `json:"stale_threshold"`
+	OverdueThreshold       pgtype.Timestamp `json:"overdue_threshold"`
+	RebootOnly             bool             `json:"reboot_only"`
+	HideStale              bool             `json:"hide_stale"`
 }
 
 type GetHostsWithCountsRow struct {
@@ -710,6 +728,11 @@ type GetHostsWithCountsRow struct {
 	ReportedHostID         *string            `json:"reported_host_id"`
 	HostIDMismatch         bool               `json:"host_id_mismatch"`
 	IdentityConflictAt     pgtype.Timestamp   `json:"identity_conflict_at"`
+	SecurityEnabled        bool               `json:"security_enabled"`
+	SecurityPosture        *string            `json:"security_posture"`
+	SecurityRiskScore      *int32             `json:"security_risk_score"`
+	SecurityLastReportAt   pgtype.Timestamp   `json:"security_last_report_at"`
+	SecurityIntervalS      int32              `json:"security_interval_s"`
 }
 
 // Paginated host list for the Hosts UI. Filtering and ordering happen
@@ -722,6 +745,9 @@ func (q *Queries) GetHostsWithCounts(ctx context.Context, arg GetHostsWithCounts
 		arg.SortDir,
 		arg.RowOffset,
 		arg.RowLimit,
+		arg.SecurityScoredPostures,
+		arg.SecurityNow,
+		arg.SecurityStaleIntervals,
 		arg.Search,
 		arg.Group,
 		arg.Status,
@@ -772,6 +798,11 @@ func (q *Queries) GetHostsWithCounts(ctx context.Context, arg GetHostsWithCounts
 			&i.ReportedHostID,
 			&i.HostIDMismatch,
 			&i.IdentityConflictAt,
+			&i.SecurityEnabled,
+			&i.SecurityPosture,
+			&i.SecurityRiskScore,
+			&i.SecurityLastReportAt,
+			&i.SecurityIntervalS,
 		); err != nil {
 			return nil, err
 		}
@@ -790,6 +821,17 @@ WITH base_hosts AS (
         h.needs_reboot, h.reboot_reason, h.system_uptime, h.boot_time, h.docker_enabled, h.compliance_enabled, h.compliance_on_demand_only,
         h.last_update,
         h.config_version, h.reported_host_id, (h.reported_host_id IS NOT NULL AND h.reported_host_id <> h.id)::boolean AS host_id_mismatch, h.identity_conflict_at,
+        h.security_enabled,
+        s.posture AS security_posture, s.risk_score AS security_risk_score, s.last_report_at AS security_last_report_at,
+        COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS security_interval_s,
+        -- Sort-only: the risk score while it is current, else NULL. Same rule
+        -- as store.FleetPosture (the stale count, scored postures and now come
+        -- from Go), so a stale or waiting host never sorts by its old score.
+        CASE WHEN h.security_enabled
+            AND s.posture = ANY($3::text[])
+            AND s.last_report_at >= $4::timestamp - make_interval(secs => $5::int
+                * COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300))
+        THEN s.risk_score END AS security_sort_risk,
         h.compliance_scanner_status->'scanner_info'->>'ssg_version' as ssg_version,
         COALESCE((
             SELECT MIN(hg.name)
@@ -797,58 +839,59 @@ WITH base_hosts AS (
             JOIN host_groups hg ON hg.id = hgm.host_group_id
             WHERE hgm.host_id = h.id
         ), '')::text AS first_group_name,
-        (h.status = 'active' AND h.last_update < $3::timestamp) AS is_stale,
+        (h.status = 'active' AND h.last_update < $6::timestamp) AS is_stale,
         CASE
-            WHEN h.status = 'active' AND h.last_update < $3::timestamp THEN 'inactive'
+            WHEN h.status = 'active' AND h.last_update < $6::timestamp THEN 'inactive'
             ELSE h.status
         END AS effective_status,
         ((CASE WHEN h.docker_enabled THEN 1 ELSE 0 END) + (CASE WHEN h.compliance_enabled THEN 1 ELSE 0 END))::int AS integrations_count,
         CASE
             WHEN h.last_update IS NULL THEN 'stale'
-            WHEN h.last_update >= $4::timestamp THEN 'reporting'
-            WHEN h.last_update >= $3::timestamp THEN 'overdue'
+            WHEN h.last_update >= $7::timestamp THEN 'reporting'
+            WHEN h.last_update >= $6::timestamp THEN 'overdue'
             ELSE 'stale'
         END AS reporting_state
     FROM hosts h
-    WHERE ($5::text IS NULL OR h.friendly_name ILIKE '%' || $5 || '%' OR h.hostname ILIKE '%' || $5 || '%' OR h.ip ILIKE '%' || $5 || '%' OR h.os_type ILIKE '%' || $5 || '%' OR h.notes ILIKE '%' || $5 || '%')
+    LEFT JOIN host_security_state s ON s.host_id = h.id
+    WHERE ($8::text IS NULL OR h.friendly_name ILIKE '%' || $8 || '%' OR h.hostname ILIKE '%' || $8 || '%' OR h.ip ILIKE '%' || $8 || '%' OR h.os_type ILIKE '%' || $8 || '%' OR h.notes ILIKE '%' || $8 || '%')
     AND (
-        $6::text IS NULL
-        OR ($6 = 'ungrouped' AND NOT EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id))
-        OR ($6 != 'ungrouped' AND EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id AND hgm.host_group_id = $6))
+        $9::text IS NULL
+        OR ($9 = 'ungrouped' AND NOT EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id))
+        OR ($9 != 'ungrouped' AND EXISTS (SELECT 1 FROM host_group_memberships hgm WHERE hgm.host_id = h.id AND hgm.host_group_id = $9))
     )
-    AND ($7::text IS NULL OR h.status = $7)
-    AND ($8::text IS NULL OR h.os_type ILIKE $8)
-    AND ($9::text IS NULL OR h.os_version ILIKE $9)
+    AND ($10::text IS NULL OR h.status = $10)
+    AND ($11::text IS NULL OR h.os_type ILIKE $11)
+    AND ($12::text IS NULL OR h.os_version ILIKE $12)
     AND (
-        $10::text IS DISTINCT FROM 'selected'
-        OR h.id = ANY($11::text[])
+        $13::text IS DISTINCT FROM 'selected'
+        OR h.id = ANY($14::text[])
     )
 ),
 filtered_hosts AS (
-    SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version, status, agent_version, auto_update, notes, api_id, needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only, last_update, config_version, reported_host_id, host_id_mismatch, identity_conflict_at, ssg_version, first_group_name, is_stale, effective_status, integrations_count, reporting_state
+    SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version, status, agent_version, auto_update, notes, api_id, needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only, last_update, config_version, reported_host_id, host_id_mismatch, identity_conflict_at, security_enabled, security_posture, security_risk_score, security_last_report_at, security_interval_s, security_sort_risk, ssg_version, first_group_name, is_stale, effective_status, integrations_count, reporting_state
     FROM base_hosts bh
     WHERE (
-        $10::text IS NULL
-        OR ($10 = 'needsUpdates' AND EXISTS (
+        $13::text IS NULL
+        OR ($13 = 'needsUpdates' AND EXISTS (
             SELECT 1 FROM host_packages hp WHERE hp.host_id = bh.id AND hp.needs_update
         ))
-        OR ($10 = 'inactive' AND bh.effective_status = 'inactive')
-        OR ($10 = 'upToDate' AND bh.is_stale = false AND EXISTS (
+        OR ($13 = 'inactive' AND bh.effective_status = 'inactive')
+        OR ($13 = 'upToDate' AND bh.is_stale = false AND EXISTS (
             SELECT 1 FROM host_packages hp WHERE hp.host_id = bh.id
         ) AND NOT EXISTS (
             SELECT 1 FROM host_packages hp WHERE hp.host_id = bh.id AND hp.needs_update
         ))
-        OR ($10 = 'awaitingData' AND NOT EXISTS (
+        OR ($13 = 'awaitingData' AND NOT EXISTS (
             SELECT 1 FROM host_packages hp WHERE hp.host_id = bh.id
         ))
-        OR ($10 = 'stale' AND bh.is_stale = true)
-        OR ($10 = 'selected')
+        OR ($13 = 'stale' AND bh.is_stale = true)
+        OR ($13 = 'selected')
     )
-    AND ($12::boolean = false OR bh.needs_reboot = true)
-    AND ($13::boolean = false OR bh.is_stale = false)
+    AND ($15::boolean = false OR bh.needs_reboot = true)
+    AND ($16::boolean = false OR bh.is_stale = false)
 ),
 ordered_page AS (
-    SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version, status, agent_version, auto_update, notes, api_id, needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only, last_update, config_version, reported_host_id, host_id_mismatch, identity_conflict_at, ssg_version, first_group_name, is_stale, effective_status, integrations_count, reporting_state
+    SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version, status, agent_version, auto_update, notes, api_id, needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only, last_update, config_version, reported_host_id, host_id_mismatch, identity_conflict_at, security_enabled, security_posture, security_risk_score, security_last_report_at, security_interval_s, security_sort_risk, ssg_version, first_group_name, is_stale, effective_status, integrations_count, reporting_state
     FROM filtered_hosts
     ORDER BY
         CASE WHEN $1::text = 'friendly_name'    AND $2::text = 'asc'  THEN friendly_name END ASC,
@@ -883,10 +926,12 @@ ordered_page AS (
         CASE WHEN $1::text = 'notes'            AND $2::text = 'desc' THEN notes END DESC NULLS LAST,
         CASE WHEN $1::text = 'integrations'     AND $2::text = 'asc'  THEN integrations_count END ASC,
         CASE WHEN $1::text = 'integrations'     AND $2::text = 'desc' THEN integrations_count END DESC,
+        CASE WHEN $1::text = 'security_risk'    AND $2::text = 'asc'  THEN security_sort_risk END ASC NULLS LAST,
+        CASE WHEN $1::text = 'security_risk'    AND $2::text = 'desc' THEN security_sort_risk END DESC NULLS LAST,
         last_update DESC NULLS LAST,
         id ASC
-    LIMIT  $15::int
-    OFFSET $14::int
+    LIMIT  $18::int
+    OFFSET $17::int
 ),
 page_counts AS (
     SELECT hp.host_id,
@@ -902,6 +947,7 @@ SELECT op.id, op.machine_id, op.friendly_name, op.hostname, op.ip, op.os_type, o
     op.needs_reboot, op.reboot_reason, op.system_uptime, op.boot_time, op.docker_enabled, op.compliance_enabled, op.compliance_on_demand_only,
     op.last_update, op.ssg_version,
     op.config_version, op.reported_host_id, op.host_id_mismatch, op.identity_conflict_at,
+    op.security_enabled, op.security_posture, op.security_risk_score, op.security_last_report_at, op.security_interval_s,
     COALESCE(pc.updates_count, 0)::int AS updates_count,
     COALESCE(pc.security_count, 0)::int AS security_updates_count,
     COALESCE(pc.total_count, 0)::int AS total_packages_count,
@@ -945,26 +991,31 @@ ORDER BY
     CASE WHEN $1::text = 'notes'            AND $2::text = 'desc' THEN op.notes END DESC NULLS LAST,
     CASE WHEN $1::text = 'integrations'     AND $2::text = 'asc'  THEN op.integrations_count END ASC,
     CASE WHEN $1::text = 'integrations'     AND $2::text = 'desc' THEN op.integrations_count END DESC,
+    CASE WHEN $1::text = 'security_risk'    AND $2::text = 'asc'  THEN op.security_sort_risk END ASC NULLS LAST,
+    CASE WHEN $1::text = 'security_risk'    AND $2::text = 'desc' THEN op.security_sort_risk END DESC NULLS LAST,
     op.last_update DESC NULLS LAST,
     op.id ASC
 `
 
 type GetHostsWithPageCountsParams struct {
-	SortKey          string           `json:"sort_key"`
-	SortDir          string           `json:"sort_dir"`
-	StaleThreshold   pgtype.Timestamp `json:"stale_threshold"`
-	OverdueThreshold pgtype.Timestamp `json:"overdue_threshold"`
-	Search           *string          `json:"search"`
-	Group            *string          `json:"group"`
-	Status           *string          `json:"status"`
-	Os               *string          `json:"os"`
-	OsVersion        *string          `json:"os_version"`
-	Filter           *string          `json:"filter"`
-	SelectedIds      []string         `json:"selected_ids"`
-	RebootOnly       bool             `json:"reboot_only"`
-	HideStale        bool             `json:"hide_stale"`
-	RowOffset        int32            `json:"row_offset"`
-	RowLimit         int32            `json:"row_limit"`
+	SortKey                string           `json:"sort_key"`
+	SortDir                string           `json:"sort_dir"`
+	SecurityScoredPostures []string         `json:"security_scored_postures"`
+	SecurityNow            pgtype.Timestamp `json:"security_now"`
+	SecurityStaleIntervals int32            `json:"security_stale_intervals"`
+	StaleThreshold         pgtype.Timestamp `json:"stale_threshold"`
+	OverdueThreshold       pgtype.Timestamp `json:"overdue_threshold"`
+	Search                 *string          `json:"search"`
+	Group                  *string          `json:"group"`
+	Status                 *string          `json:"status"`
+	Os                     *string          `json:"os"`
+	OsVersion              *string          `json:"os_version"`
+	Filter                 *string          `json:"filter"`
+	SelectedIds            []string         `json:"selected_ids"`
+	RebootOnly             bool             `json:"reboot_only"`
+	HideStale              bool             `json:"hide_stale"`
+	RowOffset              int32            `json:"row_offset"`
+	RowLimit               int32            `json:"row_limit"`
 }
 
 type GetHostsWithPageCountsRow struct {
@@ -993,6 +1044,11 @@ type GetHostsWithPageCountsRow struct {
 	ReportedHostID         *string            `json:"reported_host_id"`
 	HostIDMismatch         bool               `json:"host_id_mismatch"`
 	IdentityConflictAt     pgtype.Timestamp   `json:"identity_conflict_at"`
+	SecurityEnabled        bool               `json:"security_enabled"`
+	SecurityPosture        *string            `json:"security_posture"`
+	SecurityRiskScore      *int32             `json:"security_risk_score"`
+	SecurityLastReportAt   pgtype.Timestamp   `json:"security_last_report_at"`
+	SecurityIntervalS      int32              `json:"security_interval_s"`
 	UpdatesCount           int32              `json:"updates_count"`
 	SecurityUpdatesCount   int32              `json:"security_updates_count"`
 	TotalPackagesCount     int32              `json:"total_packages_count"`
@@ -1007,6 +1063,9 @@ func (q *Queries) GetHostsWithPageCounts(ctx context.Context, arg GetHostsWithPa
 	rows, err := q.db.Query(ctx, getHostsWithPageCounts,
 		arg.SortKey,
 		arg.SortDir,
+		arg.SecurityScoredPostures,
+		arg.SecurityNow,
+		arg.SecurityStaleIntervals,
 		arg.StaleThreshold,
 		arg.OverdueThreshold,
 		arg.Search,
@@ -1054,6 +1113,11 @@ func (q *Queries) GetHostsWithPageCounts(ctx context.Context, arg GetHostsWithPa
 			&i.ReportedHostID,
 			&i.HostIDMismatch,
 			&i.IdentityConflictAt,
+			&i.SecurityEnabled,
+			&i.SecurityPosture,
+			&i.SecurityRiskScore,
+			&i.SecurityLastReportAt,
+			&i.SecurityIntervalS,
 			&i.UpdatesCount,
 			&i.SecurityUpdatesCount,
 			&i.TotalPackagesCount,

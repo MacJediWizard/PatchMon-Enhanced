@@ -98,6 +98,13 @@ var apiTokenRoutes = routeSet(
 	"POST /hosts/{hostId}/security/events/{eventId}/stop-expecting",
 	"GET /hosts/{hostId}/security/extra-paths",
 	"GET /hosts/{hostId}/security/files",
+	// The ports table and audit timeline: reads of what the overview and
+	// files already show, for the mobile apps.
+	"GET /hosts/{hostId}/security/listeners",
+	"GET /hosts/{hostId}/security/audit-timeline",
+	// The process list: names, paths with home folders aliased, hashed
+	// users and counts, the same privacy as the overview's big programs.
+	"GET /hosts/{hostId}/security/processes",
 	"GET /hosts/{hostId}/security/events/{eventId}/context",
 	"GET /hosts/{hostId}/security/patch-priority",
 	"GET /security/patch-priority",

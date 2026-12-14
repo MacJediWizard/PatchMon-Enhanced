@@ -56,6 +56,14 @@ func TestFreeBSDProcessesCountOpenFiles(t *testing.T) {
 	if !ok || n < 150 || ps.Total < 5 {
 		t.Fatalf("kern.proc.nfds: %d %v", n, ok)
 	}
+	checkLiveProcList(t, ps, nil, true)
+	for _, e := range ps.List {
+		if e.PID == int32(os.Getpid()) && e.FDs < 150 {
+			t.Errorf("open files not counted in the list: %+v", e)
+		}
+	}
+	salted := NewHost(t.TempDir()).Collect(context.Background(), Processes, Env{Salt: []byte("s")}).Data.(*ProcessStats)
+	checkLiveProcList(t, salted, []byte("s"), true)
 	self := filepath.Base(os.Args[0])
 	for _, h := range ps.HighFD {
 		if strings.HasPrefix(self, h.Name) && h.FDs >= 150 {

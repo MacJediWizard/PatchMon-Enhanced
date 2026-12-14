@@ -90,6 +90,17 @@ WITH base_hosts AS (
         h.needs_reboot, h.reboot_reason, h.system_uptime, h.boot_time, h.docker_enabled, h.compliance_enabled, h.compliance_on_demand_only,
         h.last_update,
         h.config_version, h.reported_host_id, (h.reported_host_id IS NOT NULL AND h.reported_host_id <> h.id)::boolean AS host_id_mismatch, h.identity_conflict_at,
+        h.security_enabled,
+        s.posture AS security_posture, s.risk_score AS security_risk_score, s.last_report_at AS security_last_report_at,
+        COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS security_interval_s,
+        -- Sort-only: the risk score while it is current, else NULL. Same rule
+        -- as store.FleetPosture (the stale count, scored postures and now come
+        -- from Go), so a stale or waiting host never sorts by its old score.
+        CASE WHEN h.security_enabled
+            AND s.posture = ANY(sqlc.arg('security_scored_postures')::text[])
+            AND s.last_report_at >= sqlc.arg('security_now')::timestamp - make_interval(secs => sqlc.arg('security_stale_intervals')::int
+                * COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300))
+        THEN s.risk_score END AS security_sort_risk,
         h.compliance_scanner_status->'scanner_info'->>'ssg_version' as ssg_version,
         COALESCE((
             SELECT MIN(hg.name)
@@ -98,6 +109,7 @@ WITH base_hosts AS (
             WHERE hgm.host_id = h.id
         ), '')::text AS first_group_name
     FROM hosts h
+    LEFT JOIN host_security_state s ON s.host_id = h.id
     WHERE (sqlc.narg('search')::text IS NULL OR h.friendly_name ILIKE '%' || sqlc.narg('search') || '%' OR h.hostname ILIKE '%' || sqlc.narg('search') || '%' OR h.ip ILIKE '%' || sqlc.narg('search') || '%' OR h.os_type ILIKE '%' || sqlc.narg('search') || '%' OR h.notes ILIKE '%' || sqlc.narg('search') || '%')
     AND (
         sqlc.narg('group')::text IS NULL
@@ -168,7 +180,8 @@ SELECT id, machine_id, friendly_name, hostname, ip, os_type, os_version,
     needs_reboot, reboot_reason, system_uptime, boot_time, docker_enabled, compliance_enabled, compliance_on_demand_only,
     last_update, ssg_version, updates_count, security_updates_count, total_packages_count,
     reporting_state, update_state,
-    config_version, reported_host_id, host_id_mismatch, identity_conflict_at
+    config_version, reported_host_id, host_id_mismatch, identity_conflict_at,
+    security_enabled, security_posture, security_risk_score, security_last_report_at, security_interval_s
 FROM filtered_hosts
 ORDER BY
     CASE WHEN sqlc.arg('sort_key')::text = 'friendly_name'      AND sqlc.arg('sort_dir')::text = 'asc'  THEN friendly_name END ASC,
@@ -209,6 +222,8 @@ ORDER BY
     CASE WHEN sqlc.arg('sort_key')::text = 'notes'              AND sqlc.arg('sort_dir')::text = 'desc' THEN notes END DESC NULLS LAST,
     CASE WHEN sqlc.arg('sort_key')::text = 'integrations'       AND sqlc.arg('sort_dir')::text = 'asc'  THEN integrations_count END ASC,
     CASE WHEN sqlc.arg('sort_key')::text = 'integrations'       AND sqlc.arg('sort_dir')::text = 'desc' THEN integrations_count END DESC,
+    CASE WHEN sqlc.arg('sort_key')::text = 'security_risk'      AND sqlc.arg('sort_dir')::text = 'asc'  THEN security_sort_risk END ASC NULLS LAST,
+    CASE WHEN sqlc.arg('sort_key')::text = 'security_risk'      AND sqlc.arg('sort_dir')::text = 'desc' THEN security_sort_risk END DESC NULLS LAST,
     -- Default sort (also the tiebreaker for every key above): newest activity first.
     last_update DESC NULLS LAST,
     id ASC -- stable ordering across paginated requests
@@ -225,6 +240,17 @@ WITH base_hosts AS (
         h.needs_reboot, h.reboot_reason, h.system_uptime, h.boot_time, h.docker_enabled, h.compliance_enabled, h.compliance_on_demand_only,
         h.last_update,
         h.config_version, h.reported_host_id, (h.reported_host_id IS NOT NULL AND h.reported_host_id <> h.id)::boolean AS host_id_mismatch, h.identity_conflict_at,
+        h.security_enabled,
+        s.posture AS security_posture, s.risk_score AS security_risk_score, s.last_report_at AS security_last_report_at,
+        COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS security_interval_s,
+        -- Sort-only: the risk score while it is current, else NULL. Same rule
+        -- as store.FleetPosture (the stale count, scored postures and now come
+        -- from Go), so a stale or waiting host never sorts by its old score.
+        CASE WHEN h.security_enabled
+            AND s.posture = ANY(sqlc.arg('security_scored_postures')::text[])
+            AND s.last_report_at >= sqlc.arg('security_now')::timestamp - make_interval(secs => sqlc.arg('security_stale_intervals')::int
+                * COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300))
+        THEN s.risk_score END AS security_sort_risk,
         h.compliance_scanner_status->'scanner_info'->>'ssg_version' as ssg_version,
         COALESCE((
             SELECT MIN(hg.name)
@@ -245,6 +271,7 @@ WITH base_hosts AS (
             ELSE 'stale'
         END AS reporting_state
     FROM hosts h
+    LEFT JOIN host_security_state s ON s.host_id = h.id
     WHERE (sqlc.narg('search')::text IS NULL OR h.friendly_name ILIKE '%' || sqlc.narg('search') || '%' OR h.hostname ILIKE '%' || sqlc.narg('search') || '%' OR h.ip ILIKE '%' || sqlc.narg('search') || '%' OR h.os_type ILIKE '%' || sqlc.narg('search') || '%' OR h.notes ILIKE '%' || sqlc.narg('search') || '%')
     AND (
         sqlc.narg('group')::text IS NULL
@@ -318,6 +345,8 @@ ordered_page AS (
         CASE WHEN sqlc.arg('sort_key')::text = 'notes'            AND sqlc.arg('sort_dir')::text = 'desc' THEN notes END DESC NULLS LAST,
         CASE WHEN sqlc.arg('sort_key')::text = 'integrations'     AND sqlc.arg('sort_dir')::text = 'asc'  THEN integrations_count END ASC,
         CASE WHEN sqlc.arg('sort_key')::text = 'integrations'     AND sqlc.arg('sort_dir')::text = 'desc' THEN integrations_count END DESC,
+        CASE WHEN sqlc.arg('sort_key')::text = 'security_risk'    AND sqlc.arg('sort_dir')::text = 'asc'  THEN security_sort_risk END ASC NULLS LAST,
+        CASE WHEN sqlc.arg('sort_key')::text = 'security_risk'    AND sqlc.arg('sort_dir')::text = 'desc' THEN security_sort_risk END DESC NULLS LAST,
         last_update DESC NULLS LAST,
         id ASC
     LIMIT  sqlc.arg('row_limit')::int
@@ -337,6 +366,7 @@ SELECT op.id, op.machine_id, op.friendly_name, op.hostname, op.ip, op.os_type, o
     op.needs_reboot, op.reboot_reason, op.system_uptime, op.boot_time, op.docker_enabled, op.compliance_enabled, op.compliance_on_demand_only,
     op.last_update, op.ssg_version,
     op.config_version, op.reported_host_id, op.host_id_mismatch, op.identity_conflict_at,
+    op.security_enabled, op.security_posture, op.security_risk_score, op.security_last_report_at, op.security_interval_s,
     COALESCE(pc.updates_count, 0)::int AS updates_count,
     COALESCE(pc.security_count, 0)::int AS security_updates_count,
     COALESCE(pc.total_count, 0)::int AS total_packages_count,
@@ -380,6 +410,8 @@ ORDER BY
     CASE WHEN sqlc.arg('sort_key')::text = 'notes'            AND sqlc.arg('sort_dir')::text = 'desc' THEN op.notes END DESC NULLS LAST,
     CASE WHEN sqlc.arg('sort_key')::text = 'integrations'     AND sqlc.arg('sort_dir')::text = 'asc'  THEN op.integrations_count END ASC,
     CASE WHEN sqlc.arg('sort_key')::text = 'integrations'     AND sqlc.arg('sort_dir')::text = 'desc' THEN op.integrations_count END DESC,
+    CASE WHEN sqlc.arg('sort_key')::text = 'security_risk'    AND sqlc.arg('sort_dir')::text = 'asc'  THEN op.security_sort_risk END ASC NULLS LAST,
+    CASE WHEN sqlc.arg('sort_key')::text = 'security_risk'    AND sqlc.arg('sort_dir')::text = 'desc' THEN op.security_sort_risk END DESC NULLS LAST,
     op.last_update DESC NULLS LAST,
     op.id ASC;
 

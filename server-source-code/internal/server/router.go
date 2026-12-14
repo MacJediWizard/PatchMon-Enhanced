@@ -634,6 +634,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/extra-paths", securityHandler.GetHostExtraPaths)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/hosts/{hostId}/security/extra-paths", securityHandler.UpdateHostExtraPaths)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/files", securityHandler.GetFiles)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/listeners", securityHandler.GetListeners)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/processes", securityHandler.GetProcesses)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/audit-timeline", securityHandler.GetAuditTimeline)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/history", securityHandler.GetHistory)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/history/compare", securityHandler.CompareHistory)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/summary", securityHandler.GetFleetSummary)
@@ -927,6 +930,7 @@ func corsOriginResolver(ctxRegistry *hostctx.Registry) middleware.OriginResolver
 
 // securityReportBodyLimit caps one watchdog report. A full snapshot is about
 // 200 KiB on a typical host (systemd units are most of it), but at the
-// agent's own caps (3000 units, 5000 SSH keys, 1000 setuid files) it can
-// reach about 2.5 MiB; a rejected report would stop all checks on that host.
+// agent's own caps (3000 units, 5000 SSH keys, 1000 setuid files, and 300
+// listed processes at up to 1.5 KiB each) it can reach about 3 MiB; a
+// rejected report would stop all checks on that host.
 const securityReportBodyLimit = 4 << 20

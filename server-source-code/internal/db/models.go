@@ -536,6 +536,7 @@ type HostSecurityFileAttr struct {
 	Owner     string           `json:"owner"`
 	Mtime     pgtype.Timestamp `json:"mtime"`
 	UpdatedAt pgtype.Timestamp `json:"updated_at"`
+	Pkg       string           `json:"pkg"`
 }
 
 type HostSecurityHourly struct {

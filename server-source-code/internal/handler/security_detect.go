@@ -129,6 +129,41 @@ func (h *SecurityHandler) GetFiles(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, map[string]any{"files": files})
 }
 
+// GetListeners handles GET /api/v1/hosts/{hostId}/security/listeners: the
+// ports table, with what is listening now (program, package, address and
+// whether the baseline expects it) and the expected ports that went away.
+func (h *SecurityHandler) GetListeners(w http.ResponseWriter, r *http.Request) {
+	hostID := chi.URLParam(r, "hostId")
+	if _, ok := loadHost(w, r, h.hosts, hostID); !ok {
+		return
+	}
+	out, err := h.security.Listeners(r.Context(), hostID)
+	if err != nil {
+		slog.Error("security: list listeners failed", "host_id", hostID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load listening ports")
+		return
+	}
+	JSON(w, http.StatusOK, out)
+}
+
+// GetProcesses handles GET /api/v1/hosts/{hostId}/security/processes: the
+// process explorer's list from the latest report, or available:false with a
+// plain reason (no report yet, the check is off, or the agent is too old to
+// send one).
+func (h *SecurityHandler) GetProcesses(w http.ResponseWriter, r *http.Request) {
+	hostID := chi.URLParam(r, "hostId")
+	if _, ok := loadHost(w, r, h.hosts, hostID); !ok {
+		return
+	}
+	out, err := h.security.ProcessList(r.Context(), hostID)
+	if err != nil {
+		slog.Error("security: list processes failed", "host_id", hostID, "error", err)
+		Error(w, http.StatusInternalServerError, "Failed to load the process list")
+		return
+	}
+	JSON(w, http.StatusOK, out)
+}
+
 // StopExpecting handles POST
 // /api/v1/hosts/{hostId}/security/events/{eventId}/stop-expecting: the port
 // of a listener_missing alert is forgotten and the alert closed.

@@ -106,7 +106,11 @@ type SecurityReportView struct {
 
 // SecurityLatestDetail is stored on host_security_state.latest_detail.
 type SecurityLatestDetail struct {
-	Processes   *SecurityProcessesView   `json:"processes,omitempty"`
+	Processes *SecurityProcessesView `json:"processes,omitempty"`
+	// ProcessList is the process explorer's list; nil when the processes
+	// check is off or failing or the agent does not send one. History
+	// snapshots never carry it.
+	ProcessList *SecurityProcessListView `json:"process_list,omitempty"`
 	Connections *SecurityConnectionsView `json:"connections,omitempty"`
 	Privesc     *SecurityPrivescView     `json:"privesc,omitempty"`
 	MacDenials  *SecurityMacDenialsView  `json:"mac_denials,omitempty"`

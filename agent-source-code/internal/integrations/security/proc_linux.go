@@ -261,6 +261,7 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 	page := uint64(os.Getpagesize())
 	ps := &ProcessStats{HighFD: []HighFD{}}
 	diskWait := map[string]bool{}
+	var cands []procCand
 	for _, pid := range pids {
 		st, ok := h.statOf(pid)
 		if !ok {
@@ -268,28 +269,43 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 		}
 		ps.Total++
 		ps.Threads += st.threads
+		n, _ := strconv.ParseInt(pid, 10, 32)
+		kernel := st.kernelThread(int32(n))
+		c := procCand{pid: int32(n), ppid: st.ppid, threads: st.threads, state: st.state}
+		if st.full {
+			c.rss = uint64(max(st.rss, 0)) * page
+			if st.start < math.MaxInt64 {
+				c.start = int64(st.start) + 1 // 0 means unknown
+			}
+			if haveUptime {
+				c.ageS = ageS(st, uptime)
+			}
+		}
 		switch st.state {
 		case "Z":
 			ps.Zombies++
+			if !kernel {
+				c.flagged = true
+				cands = append(cands, c)
+			}
 			continue
 		case "D":
 			diskWait[pid+":"+strconv.FormatUint(st.start, 10)] = true
 		}
-		n, _ := strconv.ParseInt(pid, 10, 32)
-		if st.threads > highThreadFloor && !st.kernelThread(int32(n)) {
+		if st.threads > highThreadFloor && !kernel {
 			ht := HighThread{Comm: h.comm(pid), Threads: st.threads}
 			if exe, _ := h.exeOf(pid); exe != "" {
 				ht.Exe = cleanString(aliasHome(exe, env.Salt))
 			}
 			ps.HighThreads = append(ps.HighThreads, ht)
 		}
-		if st.full && !st.kernelThread(int32(n)) {
+		if st.full && !kernel {
 			if haveUptime && time.Duration(ageS(st, uptime))*time.Second >= longRunningAge {
 				ps.LongRunning++
 			}
-			if rss := uint64(max(st.rss, 0)) * page; rss >= highMemFloor {
+			if c.rss >= highMemFloor {
 				exe, _ := h.exeOf(pid)
-				hm := HighMem{Comm: h.comm(pid), RSSMB: rssMB(rss), Threads: st.threads}
+				hm := HighMem{Comm: h.comm(pid), RSSMB: rssMB(c.rss), Threads: st.threads}
 				if exe != "" {
 					hm.Exe = cleanString(aliasHome(exe, env.Salt))
 				}
@@ -300,6 +316,13 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 			}
 		}
 		fds, err := os.ReadDir(h.path("/proc/" + pid + "/fd"))
+		if !kernel {
+			if err == nil {
+				c.fds = len(fds)
+			}
+			c.flagged = st.state == "D" || c.fds >= highFDFloor || c.rss >= highMemFloor || st.threads > highThreadFloor
+			cands = append(cands, c)
+		}
 		if err != nil || len(fds) < highFDFloor {
 			continue
 		}
@@ -313,7 +336,28 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 	ps.HighMem = finishHighMem(ps.HighMem)
 	ps.HighThreads = finishHighThreads(ps.HighThreads)
 	ps.Stuck = h.countStuck(diskWait)
+	ps.List, ps.ListTruncated = h.procList(cands, env)
 	return ps, nil
+}
+
+// procList picks the process list and reads the name, executable and user of
+// the chosen processes only. The executable keeps the kernel's " (deleted)"
+// suffix, like the high_fd list. A process that exited since its stat was
+// read is sent with what is left.
+func (h *procHost) procList(cands []procCand, env Env) ([]ProcEntry, bool) {
+	chosen, truncated := selectProcList(cands, maxProcList)
+	out := make([]ProcEntry, 0, len(chosen))
+	for _, c := range chosen {
+		pid := strconv.Itoa(int(c.pid))
+		e := c.entry()
+		e.Comm = listComm(h.comm(pid))
+		if exe, err := os.Readlink(h.path("/proc/" + pid + "/exe")); err == nil && exe != "" {
+			e.Exe = listExe(exe, env.Salt)
+		}
+		e.User = listUser(env.Salt, h.userOf(pid))
+		out = append(out, e)
+	}
+	return out, truncated
 }
 
 // processTree reads every user-space process's parent, name and executable

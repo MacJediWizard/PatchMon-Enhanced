@@ -420,6 +420,32 @@ type ProcessStats struct {
 	// HighThreads lists processes with more than highThreadsFloor threads,
 	// most first. Left out when there are none.
 	HighThreads []HighThread `json:"high_threads,omitempty"`
+	// List is at most maxProcList processes for the process explorer: the
+	// flagged and largest first, each with every parent so the tree stays
+	// connected. Kernel threads are left out. It is omitted when empty, so
+	// older servers never see the field.
+	List []ProcEntry `json:"list,omitempty"`
+	// ListTruncated is set when processes were left out of List.
+	ListTruncated bool `json:"list_truncated,omitempty"`
+}
+
+// ProcEntry is one process in ProcessStats.List. It holds names, paths and
+// counts only, never command lines or environments. Exe has home folders
+// aliased; User is a HashUser pseudonym, empty without a salt. PPID is 0 for
+// a process with no parent, or when its parent's PID was reused by a later
+// process. FDs is the handle count on Windows. State is the one-letter run
+// state (R, S, D, Z, T and so on), empty on Windows.
+type ProcEntry struct {
+	PID     int32  `json:"pid"`
+	PPID    int32  `json:"ppid"`
+	Comm    string `json:"comm"`
+	Exe     string `json:"exe,omitempty"`
+	User    string `json:"user,omitempty"`
+	RSSMB   int    `json:"rss_mb"`
+	Threads int    `json:"threads,omitempty"`
+	FDs     int    `json:"fds,omitempty"`
+	AgeS    int64  `json:"age_s,omitempty"`
+	State   string `json:"state,omitempty"`
 }
 
 // HighThread is a process with very many threads. Exe has home folders

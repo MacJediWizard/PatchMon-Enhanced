@@ -136,6 +136,7 @@ type snapFile struct {
 	SHA256 string `json:"sha256"`
 	Mode   string `json:"mode"`
 	Owner  string `json:"owner"`
+	Pkg    string `json:"pkg"` // "" in snapshots from before 000084
 }
 
 type snapEvent struct {
@@ -269,7 +270,9 @@ type SecurityListenerChange struct {
 }
 
 // SecurityFileChange is a watched file in both with different attributes.
-// Changed lists which: "content", "mode", "owner".
+// Changed lists which: "content", "mode", "owner", "package". A package
+// change counts only when both reports name one, so an older snapshot
+// without packages does not show every file as changed.
 type SecurityFileChange struct {
 	Kind    string   `json:"kind"`
 	Path    string   `json:"path"`
@@ -422,6 +425,9 @@ func compareSecurityReports(from, to *historyReport) *SecurityReportCompare {
 		}
 		if p[0].Owner != p[1].Owner {
 			changed = append(changed, "owner")
+		}
+		if p[0].Pkg != "" && p[1].Pkg != "" && p[0].Pkg != p[1].Pkg {
+			changed = append(changed, "package")
 		}
 		if len(changed) > 0 {
 			c.FilesChanged = append(c.FilesChanged, SecurityFileChange{Kind: p[1].Kind, Path: p[1].Path, Changed: changed, From: p[0], To: p[1]})

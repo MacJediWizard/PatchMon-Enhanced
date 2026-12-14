@@ -24,6 +24,7 @@ const (
 	checkNowAlreadyQueued = "already_queued" // an earlier request has not gone out yet
 	checkNowOffline       = "offline"        // the agent is not connected; nothing queued
 	checkNowFailed        = "failed"         // the queue refused it
+	checkNowUnsupported   = "unsupported"    // the agent is too old to check now; nothing queued
 )
 
 // checkNowQueue is what check-now needs from the agent command queue.
@@ -51,6 +52,12 @@ type CheckNowResult struct {
 
 func (q *checkNowQueue) request(t store.SecurityCheckTarget, requestHost string) CheckNowResult {
 	res := CheckNowResult{HostID: t.HostID, HostName: t.HostName}
+	// An old agent drops the request silently, online or not, so say so
+	// rather than report it queued.
+	if !store.SecurityCheckNowSupported(t.AgentVersion) {
+		res.Status = checkNowUnsupported
+		return res
+	}
 	if !q.connected(t.ApiID) {
 		res.Status = checkNowOffline
 		return res
@@ -170,12 +177,13 @@ func (h *SecurityHandler) CheckNowBulk(w http.ResponseWriter, r *http.Request) {
 	h.recordAudit(r, auditEventSecurityCheckNow, counts[checkNowFailed] == 0, map[string]any{
 		"all": req.All, "hosts": len(targets), "queued": counts[checkNowQueued],
 		"already_queued": counts[checkNowAlreadyQueued], "offline": counts[checkNowOffline],
-		"failed": counts[checkNowFailed], "skipped": len(skipped),
+		"failed": counts[checkNowFailed], "unsupported": counts[checkNowUnsupported], "skipped": len(skipped),
 	})
 	JSON(w, http.StatusOK, map[string]any{
 		"results": results, "skipped": skipped,
 		"queued": counts[checkNowQueued], "already_queued": counts[checkNowAlreadyQueued],
 		"offline": counts[checkNowOffline], "failed": counts[checkNowFailed],
+		"unsupported": counts[checkNowUnsupported],
 	})
 }
 

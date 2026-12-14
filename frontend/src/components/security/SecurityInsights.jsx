@@ -9,51 +9,26 @@ import { HostHealthCard } from "./HostHealthCard";
 import { IncidentTimeline } from "./IncidentTimeline";
 import { FleetPatchPriorityCard } from "./PatchPriorityCard";
 import SecurityAsk from "./SecurityAsk";
+import SecurityHostTable from "./SecurityHostTable";
 import SecurityTrendChart from "./SecurityTrendChart";
+import SummaryTiles from "./SummaryTiles";
 import {
 	describeEvent,
 	EVENT_TYPES,
 	keyLabel,
-	NEEDS_ATTENTION,
 	POSTURE_ORDER,
-	POSTURES,
+	postureInfo,
 	TONE_CLASSES,
 } from "./securityLabels";
 import { Badge, Card, ProcessChain } from "./ui";
 
 const DAY_OPTIONS = [7, 30, 90];
 
-// Postures that come with a real risk score.
-const SCORED = ["HEALTHY", "LOW", "ELEVATED", "HIGH", "CRITICAL"];
-
 const SEVERITY_TONE = { critical: "bad", warning: "warn", info: "info" };
 
 export const securitySummaryKey = (days) => ["security-summary", days];
 
-const posture = (key) =>
-	POSTURES[key] ?? { label: key, tone: "muted", text: "" };
-
 const hostLink = (hostId) => `/hosts/${hostId}?tab=security`;
-
-function Tile({ label, value, detail, tone }) {
-	return (
-		<div
-			className={`rounded-md border p-4 ${tone ? TONE_CLASSES[tone] : "border-secondary-200 dark:border-secondary-600"}`}
-		>
-			<p className="text-sm text-secondary-600 dark:text-secondary-300">
-				{label}
-			</p>
-			<p className="mt-1 text-2xl font-semibold text-secondary-900 dark:text-white">
-				{value}
-			</p>
-			{detail && (
-				<p className="mt-1 text-xs text-secondary-500 dark:text-secondary-300">
-					{detail}
-				</p>
-			)}
-		</div>
-	);
-}
 
 function PostureBreakdown({ postures, total }) {
 	const rows = POSTURE_ORDER.filter((k) => postures[k] > 0);
@@ -64,7 +39,7 @@ function PostureBreakdown({ postures, total }) {
 	return (
 		<ul className="space-y-2" aria-label="Hosts by status">
 			{rows.map((k) => {
-				const p = posture(k);
+				const p = postureInfo(k);
 				const n = postures[k];
 				return (
 					<li key={k} className="flex items-center gap-3">
@@ -86,68 +61,6 @@ function PostureBreakdown({ postures, total }) {
 				);
 			})}
 		</ul>
-	);
-}
-
-function HostTable({ hosts }) {
-	return (
-		<div className="overflow-x-auto">
-			<table className="min-w-full divide-y divide-secondary-200 text-sm dark:divide-secondary-600">
-				<thead>
-					<tr className="text-left text-xs font-medium uppercase text-secondary-500 dark:text-secondary-300">
-						<th className="py-2 pr-4">Host</th>
-						<th className="py-2 pr-4">Status</th>
-						<th className="py-2 pr-4">Risk score</th>
-						<th className="py-2 pr-4">Checks working</th>
-						<th className="py-2 pr-4">Open events</th>
-						<th className="py-2">Last report</th>
-					</tr>
-				</thead>
-				<tbody className="divide-y divide-secondary-100 dark:divide-secondary-700">
-					{hosts.map((h) => {
-						const p = posture(h.posture);
-						return (
-							<tr key={h.host_id}>
-								<td className="py-2 pr-4">
-									<Link
-										to={hostLink(h.host_id)}
-										className="font-medium text-primary-600 hover:underline dark:text-primary-400"
-									>
-										{h.name || h.host_id}
-									</Link>
-								</td>
-								<td className="py-2 pr-4">
-									<Badge tone={p.tone} title={p.text}>
-										{p.label}
-									</Badge>
-								</td>
-								<td className="py-2 pr-4 text-secondary-700 dark:text-secondary-200">
-									{SCORED.includes(h.posture) && h.risk_score !== null
-										? `${h.risk_score} / 100`
-										: "—"}
-								</td>
-								<td className="py-2 pr-4 text-secondary-700 dark:text-secondary-200">
-									{h.coverage_ok} of {h.coverage_total}
-								</td>
-								<td className="py-2 pr-4 text-secondary-700 dark:text-secondary-200">
-									{h.open_events}
-									{h.critical_events > 0 && (
-										<span className="ml-1 text-red-600 dark:text-red-400">
-											({h.critical_events} critical)
-										</span>
-									)}
-								</td>
-								<td className="py-2 text-secondary-500 dark:text-secondary-300">
-									{h.last_report_at
-										? formatRelativeTime(h.last_report_at)
-										: "Never"}
-								</td>
-							</tr>
-						);
-					})}
-				</tbody>
-			</table>
-		</div>
 	);
 }
 
@@ -443,16 +356,6 @@ export default function SecurityInsights({ canManage = false }) {
 		);
 	}
 
-	const attention = NEEDS_ATTENTION.reduce(
-		(n, k) => n + (data.postures[k] ?? 0),
-		0,
-	);
-	const notReporting =
-		(data.postures.STALE ?? 0) + (data.postures.WAITING ?? 0);
-	const coveragePct = data.coverage_total
-		? Math.round((data.coverage_ok / data.coverage_total) * 100)
-		: 0;
-
 	return (
 		<div className="space-y-6">
 			{canManage && (
@@ -461,35 +364,7 @@ export default function SecurityInsights({ canManage = false }) {
 				</div>
 			)}
 			<SecurityAsk />
-			<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-				<Tile
-					label="Hosts watched"
-					value={`${data.enabled_hosts} of ${data.total_hosts}`}
-					detail="Hosts with the security watchdog turned on"
-				/>
-				<Tile
-					label="Need a look"
-					value={attention}
-					tone={attention > 0 ? "bad" : "good"}
-					detail={
-						notReporting > 0
-							? `${notReporting} more not reporting`
-							: "Elevated, high or critical"
-					}
-				/>
-				<Tile
-					label="Checks working"
-					value={`${data.coverage_ok} of ${data.coverage_total}`}
-					tone={coveragePct < 100 ? "warn" : undefined}
-					detail={`${coveragePct}%. Hosts without a recent report count as not working.`}
-				/>
-				<Tile
-					label="Open events"
-					value={data.open_events}
-					tone={data.critical_events > 0 ? "bad" : undefined}
-					detail={`${data.critical_events} critical`}
-				/>
-			</div>
+			<SummaryTiles data={data} />
 
 			<Card title="Hosts by status">
 				<PostureBreakdown postures={data.postures} total={data.enabled_hosts} />
@@ -542,7 +417,7 @@ export default function SecurityInsights({ canManage = false }) {
 					</span>
 				}
 			>
-				<HostTable hosts={data.hosts} />
+				<SecurityHostTable hosts={data.hosts} />
 			</Card>
 
 			<HostHealthCard />

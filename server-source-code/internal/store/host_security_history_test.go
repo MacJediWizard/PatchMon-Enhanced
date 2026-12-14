@@ -69,6 +69,10 @@ func TestCompareSecurityReports(t *testing.T) {
 			Files: []snapFile{
 				{Kind: "config", Path: "/etc/a", SHA256: "1", Mode: "0644", Owner: "root"},
 				{Kind: "config", Path: "/etc/gone", SHA256: "2"},
+				// Moved to another package.
+				{Kind: "config", Path: "/etc/moved", SHA256: "3", Pkg: "old-pkg"},
+				// An older snapshot without the package is not a package change.
+				{Kind: "config", Path: "/etc/older", SHA256: "4"},
 			},
 			Events: []snapEvent{{ID: "e1", Type: "new_listener"}, {ID: "e2", Type: "config_changed"}},
 		},
@@ -89,6 +93,8 @@ func TestCompareSecurityReports(t *testing.T) {
 			Files: []snapFile{
 				{Kind: "config", Path: "/etc/a", SHA256: "9", Mode: "0666", Owner: "root"},
 				{Kind: "unit", Path: "/etc/new.service"},
+				{Kind: "config", Path: "/etc/moved", SHA256: "3", Pkg: "new-pkg"},
+				{Kind: "config", Path: "/etc/older", SHA256: "4", Pkg: "base-files"},
 			},
 			Events: []snapEvent{{ID: "e2", Type: "config_changed"}, {ID: "e3", Type: "attacker_contact"}},
 		},
@@ -119,8 +125,10 @@ func TestCompareSecurityReports(t *testing.T) {
 		len(c.ListenersChanged) != 1 || c.ListenersChanged[0].FromProc != "sshd" || c.ListenersChanged[0].ToProc != "dropbear" {
 		t.Fatalf("listeners %+v %+v", c.Listeners, c.ListenersChanged)
 	}
-	if len(c.Files.Added) != 1 || len(c.Files.Removed) != 1 || len(c.FilesChanged) != 1 ||
-		!slices.Equal(c.FilesChanged[0].Changed, []string{"content", "mode"}) {
+	if len(c.Files.Added) != 1 || len(c.Files.Removed) != 1 || len(c.FilesChanged) != 2 ||
+		!slices.Equal(c.FilesChanged[0].Changed, []string{"content", "mode"}) ||
+		c.FilesChanged[1].Path != "/etc/moved" || !slices.Equal(c.FilesChanged[1].Changed, []string{"package"}) ||
+		c.FilesChanged[1].From.Pkg != "old-pkg" || c.FilesChanged[1].To.Pkg != "new-pkg" {
 		t.Fatalf("files %+v %+v", c.Files, c.FilesChanged)
 	}
 	if len(c.EventsOpened) != 1 || c.EventsOpened[0].ID != "e3" || len(c.EventsClosed) != 1 || c.EventsClosed[0].ID != "e1" {
@@ -200,7 +208,7 @@ func TestSecurityHistorySnapshotsAndCompare(t *testing.T) {
 	}
 	var snapOK bool
 	if err := d.RawQueryRow(ctx, `SELECT detail->'listeners' @> '[{"port":22,"proc":"sshd","pkg":"openssh-server"}]'
-			AND detail->'files' @> '[{"kind":"config","path":"/etc/ssh/sshd_config"}]'
+			AND detail->'files' @> '[{"kind":"config","path":"/etc/ssh/sshd_config","pkg":"openssh-server"}]'
 			AND jsonb_typeof(detail->'events') = 'array' AND detail->'latest'->'connections' IS NOT NULL
 		FROM host_security_report_details WHERE host_id = $1 ORDER BY received_at DESC LIMIT 1`, host).Scan(&snapOK); err != nil || !snapOK {
 		t.Fatalf("snapshot content: %v %v", snapOK, err)

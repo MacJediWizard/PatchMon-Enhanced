@@ -62,6 +62,9 @@ func (x *securityViewHarness) router(role string) chi.Router {
 	r.Post("/hosts/security/report", x.h.ReceiveReport)
 	view.Get("/hosts/{hostId}/security/overview", x.h.GetOverview)
 	view.Get("/security/summary", x.h.GetFleetSummary)
+	view.Get("/hosts/{hostId}/security/listeners", x.h.GetListeners)
+	view.Get("/hosts/{hostId}/security/processes", x.h.GetProcesses)
+	view.Get("/hosts/{hostId}/security/audit-timeline", x.h.GetAuditTimeline)
 	manage.Put("/hosts/{hostId}/security", x.h.UpdateSettings)
 	manage.Post("/hosts/{hostId}/security/events/{eventId}/accept", x.h.AcceptEvent)
 	manage.Post("/hosts/{hostId}/security/events/{eventId}/resolve", x.h.ResolveEvent)
@@ -275,11 +278,13 @@ func TestSecurityTabPermissions(t *testing.T) {
 		}
 	}
 	// readonly may look but not change.
-	if w := do(x.router("readonly"), http.MethodGet, base+"/overview", "", nil); w.Code != http.StatusOK {
-		t.Fatalf("readonly overview: %d %s", w.Code, w.Body)
-	}
-	if w := do(x.router(""), http.MethodGet, base+"/overview", "", nil); w.Code != http.StatusUnauthorized {
-		t.Fatalf("no role overview: %d", w.Code)
+	for _, p := range []string{"/overview", "/listeners", "/audit-timeline", "/processes"} {
+		if w := do(x.router("readonly"), http.MethodGet, base+p, "", nil); w.Code != http.StatusOK {
+			t.Fatalf("readonly %s: %d %s", p, w.Code, w.Body)
+		}
+		if w := do(x.router(""), http.MethodGet, base+p, "", nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("no role %s: %d", p, w.Code)
+		}
 	}
 	if a := x.audits(t); len(a) != 0 {
 		t.Fatalf("refused requests must not reach the handler: %+v", a)

@@ -51,6 +51,7 @@ import InlineEdit from "../components/InlineEdit";
 import InlineMultiGroupEdit from "../components/InlineMultiGroupEdit";
 import InlineToggle from "../components/InlineToggle";
 import PatchWizard from "../components/PatchWizard";
+import PostureBadge from "../components/security/PostureBadge";
 import ModalPortal from "../components/ui/ModalPortal";
 import Tooltip from "../components/ui/Tooltip";
 import { useAuth } from "../contexts/AuthContext";
@@ -297,10 +298,14 @@ const Hosts = () => {
 				visible: true,
 				order: 16,
 			},
-			{ id: "ssg_version", label: "SSG Version", visible: false, order: 17 },
-			{ id: "notes", label: "Notes", visible: false, order: 18 },
-			{ id: "last_update", label: "Last Update", visible: true, order: 19 },
-			{ id: "actions", label: "Actions", visible: true, order: 20 },
+			// Security watchdog status and risk score. Hidden by default like the
+			// other feature columns (Config Version, SSG Version): the watchdog
+			// is off on most hosts until someone turns it on.
+			{ id: "security", label: "Security", visible: false, order: 17 },
+			{ id: "ssg_version", label: "SSG Version", visible: false, order: 18 },
+			{ id: "notes", label: "Notes", visible: false, order: 19 },
+			{ id: "last_update", label: "Last Update", visible: true, order: 20 },
+			{ id: "actions", label: "Actions", visible: true, order: 21 },
 		],
 		[],
 	);
@@ -1098,6 +1103,19 @@ const Hosts = () => {
 					aValue = a.ssg_version || "";
 					bValue = b.ssg_version || "";
 					break;
+				case "security_risk": {
+					// Hosts with no current score sort last either way, as the
+					// server sorts them.
+					const aRisk = a.security_risk_score ?? null;
+					const bRisk = b.security_risk_score ?? null;
+					if (aRisk === null || bRisk === null) {
+						if (aRisk === bRisk) return 0;
+						return aRisk === null ? 1 : -1;
+					}
+					aValue = aRisk;
+					bValue = bRisk;
+					break;
+				}
 				case "notes":
 					aValue = (a.notes || "").toLowerCase();
 					bValue = (b.notes || "").toLowerCase();
@@ -1713,6 +1731,21 @@ const Hosts = () => {
 					>
 						{host.securityUpdatesCount || 0}
 					</button>
+				);
+			case "security":
+				return host.security_posture ? (
+					<Link
+						to={`/hosts/${host.id}?tab=security`}
+						className="inline-flex hover:opacity-80"
+						title="Open this host's Security tab"
+					>
+						<PostureBadge
+							posture={host.security_posture}
+							riskScore={host.security_risk_score}
+						/>
+					</Link>
+				) : (
+					<PostureBadge posture={null} />
 				);
 			case "last_update":
 				return (
@@ -2661,6 +2694,18 @@ const Hosts = () => {
 																			>
 																				{column.label}
 																				{getSortIcon("security_updates")}
+																			</button>
+																		) : column.id === "security" ? (
+																			<button
+																				type="button"
+																				onClick={() =>
+																					handleSort("security_risk")
+																				}
+																				className="flex items-center gap-2 hover:text-secondary-700"
+																				title="Sort by risk score. Hosts with no current score go last."
+																			>
+																				{column.label}
+																				{getSortIcon("security_risk")}
 																			</button>
 																		) : column.id === "needs_reboot" ? (
 																			<button

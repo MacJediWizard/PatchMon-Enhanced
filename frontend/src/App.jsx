@@ -31,6 +31,7 @@ import Packages from "./pages/Packages";
 import Patching from "./pages/Patching";
 import Reporting from "./pages/Reporting";
 import Repositories from "./pages/Repositories";
+import Security from "./pages/Security";
 import SettingsUsers from "./pages/settings/SettingsUsers";
 
 // Lazy load detail/settings pages (less frequently navigated)
@@ -245,6 +246,15 @@ function AppRoutes() {
 								<ModuleGate module="patching">
 									<Patching />
 								</ModuleGate>
+							</ProtectedRoute>
+						}
+					/>
+					{/* The security watchdog across hosts. Not a paid module: no ModuleGate. */}
+					<Route
+						path="/security"
+						element={
+							<ProtectedRoute requirePermission="can_view_hosts">
+								<Security />
 							</ProtectedRoute>
 						}
 					/>

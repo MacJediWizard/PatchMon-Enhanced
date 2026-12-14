@@ -211,3 +211,89 @@ func TestParseProcStat(t *testing.T) {
 		t.Errorf("uid %q", got)
 	}
 }
+
+func TestProcHostProcessList(t *testing.T) {
+	root, miner := treeFixture(t)
+	salt := []byte("linux-list")
+	h := newProcHost(root, nil, nil, "")
+	list := func(env Env) *ProcessStats {
+		t.Helper()
+		res := h.Collect(context.Background(), Processes, env)
+		if res.Status != StatusOK {
+			t.Fatalf("status %s (%s)", res.Status, res.Reason)
+		}
+		return res.Data.(*ProcessStats)
+	}
+	ps := list(Env{Salt: salt})
+	if ps.ListTruncated {
+		t.Error("ten processes must not be truncated")
+	}
+	got := map[int32]ProcEntry{}
+	for _, e := range ps.List {
+		got[e.PID] = e
+	}
+	// Kernel threads (2, 50) are left out; the zombie is kept.
+	if len(ps.List) != 8 || got[2].PID != 0 || got[50].PID != 0 {
+		t.Fatalf("list %+v", ps.List)
+	}
+	root0 := HashUser(salt, uidName(0))
+	want := map[int32]ProcEntry{
+		1:   {PID: 1, Comm: "systemd", Exe: "/usr/lib/systemd/systemd", User: root0, Threads: 1, AgeS: fakeUptimeS, State: "S"},
+		100: {PID: 100, PPID: 1, Comm: "nginx", Exe: "/usr/sbin/nginx", User: root0, RSSMB: 2048, Threads: 1, AgeS: fakeUptimeS - 10, State: "S"},
+		102: {PID: 102, PPID: 1, Comm: "evil ) S 1 (x", Exe: "/home/" + HashUser(salt, "alice") + "/evil (deleted)", User: HashUser(salt, uidName(1000)), Threads: 1, AgeS: 100, State: "S"},
+		103: {PID: 103, PPID: 1, Comm: "xmrig", Exe: miner, User: HashUser(salt, uidName(1000)), Threads: 1, AgeS: 100, State: "R"},
+		104: {PID: 104, PPID: 1, Comm: "defunct", Threads: 1, AgeS: 100, State: "Z"},
+		105: {PID: 105, PPID: 1, Comm: "dd", Exe: "/usr/bin/dd", User: root0, Threads: 1, AgeS: 100, State: "D"},
+		106: {PID: 106, PPID: 1, Comm: "sshd", Exe: "/usr/sbin/sshd (deleted)", User: root0, Threads: 1, AgeS: 100, State: "S"},
+	}
+	for pid, w := range want {
+		if got[pid] != w {
+			t.Errorf("pid %d\n got %+v\nwant %+v", pid, got[pid], w)
+		}
+	}
+	for i := 1; i < len(ps.List); i++ {
+		if ps.List[i-1].PID >= ps.List[i].PID {
+			t.Fatalf("list not sorted by pid: %+v", ps.List)
+		}
+	}
+	b, _ := json.Marshal(ps)
+	if strings.Contains(string(b), cmdSecret) || strings.Contains(string(b), "alice") {
+		t.Errorf("command lines, environments or home folder names leaked: %s", b)
+	}
+
+	// Without a salt, users are left out and home folders become "~".
+	ps = list(Env{})
+	for _, e := range ps.List {
+		if e.User != "" {
+			t.Errorf("user sent without a salt: %+v", e)
+		}
+		if e.PID == 102 && e.Exe != "/home/~/evil (deleted)" {
+			t.Errorf("unsalted exe %q", e.Exe)
+		}
+	}
+}
+
+func TestProcHostProcessListCountsOpenFiles(t *testing.T) {
+	root := treeRoot(t, []fakeProc{
+		{pid: 1, comm: "init", state: "S", start: 1},
+		{pid: 7, ppid: 1, comm: "db", state: "S", start: 5},
+	})
+	for i := range 3 {
+		link(t, root, fmt.Sprintf("/proc/7/fd/%d", i), "/dev/null")
+	}
+	res := newProcHost(root, nil, nil, "").Collect(context.Background(), Processes, Env{})
+	ps := res.Data.(*ProcessStats)
+	if len(ps.List) != 2 || ps.List[1].FDs != 3 || ps.List[0].FDs != 0 {
+		t.Fatalf("list %+v", ps.List)
+	}
+}
+
+func TestProcHostProcessListLive(t *testing.T) {
+	for _, salt := range [][]byte{nil, []byte("s")} {
+		r := NewHost(t.TempDir()).Collect(context.Background(), Processes, Env{Salt: salt})
+		if r.Status != StatusOK {
+			t.Fatalf("%s %q", r.Status, r.Reason)
+		}
+		checkLiveProcList(t, r.Data.(*ProcessStats), salt, true)
+	}
+}

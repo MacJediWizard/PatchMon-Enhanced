@@ -273,6 +273,19 @@ export const adminHostsAPI = {
 		api.put(`/hosts/${hostId}/security/extra-paths`, { paths }),
 	// Watched config files and units with mode, owner and modified time.
 	getSecurityFiles: (hostId) => api.get(`/hosts/${hostId}/security/files`),
+	// Listening ports with program, package and baseline state, plus the
+	// expected ports that stopped listening.
+	getSecurityListeners: (hostId) =>
+		api.get(`/hosts/${hostId}/security/listeners`),
+	// The latest report's running programs for the process explorer, or
+	// available:false with a reason.
+	getSecurityProcesses: (hostId) =>
+		api.get(`/hosts/${hostId}/security/processes`),
+	// Audit counts of each report in the last `hours` (1 to 720).
+	getSecurityAuditTimeline: (hostId, hours = 24) =>
+		api.get(`/hosts/${hostId}/security/audit-timeline`, {
+			params: { hours },
+		}),
 	list: (params = {}) => api.get("/hosts/admin/list", { params }),
 	delete: (hostId) => api.delete(`/hosts/${hostId}`),
 	deleteBulk: (hostIds) => api.delete("/hosts/bulk", { data: { hostIds } }),

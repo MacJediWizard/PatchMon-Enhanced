@@ -50,6 +50,14 @@ type FleetSecurityHost struct {
 	OpenEvents     int        `json:"open_events"`
 	CriticalEvents int        `json:"critical_events"`
 	LastReportAt   *time.Time `json:"last_report_at"`
+	// CheckNowSupported is whether the host's agent runs check-now requests
+	// (see SecurityCheckNowSupported).
+	CheckNowSupported bool `json:"check_now_supported"`
+	// AgentOnline is whether the agent is connected to this server. The
+	// handler fills it in; the store has no view of agent connections.
+	AgentOnline bool `json:"agent_online"`
+	// ApiID is the agent's identity, used to look up its connection. Not sent.
+	ApiID string `json:"-"`
 }
 
 // FleetSecurityEvent is one open event with its host.
@@ -97,6 +105,13 @@ type FleetSecurityTrendRow struct {
 	AuthFailures int32     `json:"auth_failures"`
 	Events       int32     `json:"events"`
 	Hosts        int32     `json:"hosts"`
+}
+
+// ScoredPostures are the postures that come with a current risk score. Other
+// postures (learning, stale, waiting, not supported) show no score.
+var ScoredPostures = []string{
+	security.PostureHealthy, security.PostureLow, security.PostureElevated,
+	security.PostureHigh, security.PostureCritical,
 }
 
 // FleetPosture is the posture shown for a host. A host that has not reported
@@ -182,7 +197,9 @@ func (s *SecurityStore) FleetSummary(ctx context.Context, days int, now time.Tim
 			HostID: h.HostID, Name: hostDisplayName(h.FriendlyName, h.Hostname), Posture: posture,
 			RiskScore: h.RiskScore, CoverageOK: ok, CoverageTotal: total,
 			OpenEvents: int(h.OpenEvents), CriticalEvents: int(h.CriticalEvents),
-			LastReportAt: pgTimePtr(h.LastReportAt),
+			LastReportAt:      pgTimePtr(h.LastReportAt),
+			CheckNowSupported: SecurityCheckNowSupported(h.AgentVersion),
+			ApiID:             h.ApiID,
 		}
 		if h.Phase != nil {
 			view.Phase = *h.Phase

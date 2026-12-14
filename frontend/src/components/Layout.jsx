@@ -20,6 +20,7 @@ import {
 	Server,
 	Settings,
 	Shield,
+	ShieldCheck,
 	Star,
 	UserCircle,
 	Wrench,
@@ -106,6 +107,7 @@ const FULL_WIDTH_SEARCH_ROUTES = [
 	"/compliance",
 	"/docker",
 	"/patching",
+	"/security",
 ];
 
 const FULL_WIDTH_SEARCH_PREFIXES = [
@@ -333,6 +335,12 @@ const Layout = ({ children }) => {
 					lockedTier: patchingLocked ? getRequiredTier("patching") : null,
 					children: patchingChildren,
 				});
+				// The security watchdog across hosts. Not a paid module, so no lock.
+				opsItems.push({
+					name: "Security",
+					href: "/security",
+					icon: ShieldCheck,
+				});
 			}
 
 			// Compliance is a Max-tier feature (module key: "compliance").
@@ -544,6 +552,7 @@ const Layout = ({ children }) => {
 			return "Patching";
 		if (path === "/compliance" || path.startsWith("/compliance/"))
 			return "Compliance";
+		if (path === "/security") return "Security";
 		if (path === "/users") return "Users";
 		if (path === "/permissions") return "Permissions";
 		if (path === "/settings") return "Settings";

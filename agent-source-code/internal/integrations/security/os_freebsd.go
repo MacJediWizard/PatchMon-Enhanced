@@ -101,12 +101,10 @@ func (h *procHost) listeners(ctx context.Context) ([]Listener, error) {
 	return finishListeners(ls), nil
 }
 
-// FreeBSD process flags and states (sys/proc.h).
+// FreeBSD process flags (sys/proc.h). The run states are in freebsd_parse.go.
 const (
 	pSystem   = 0x200 // P_SYSTEM: system process
 	pKproc    = 0x4   // P_KPROC: kernel process
-	sSleep    = 3     // SSLEEP
-	sZomb     = 5     // SZOMB
 	tdfSintr  = 0x8   // TDF_SINTR: the sleep can be interrupted
 	exeMaxLen = 4096
 )
@@ -128,6 +126,7 @@ func (k kproc) kernel() bool   { return k.flag&(pSystem|pKproc) != 0 }
 func (k kproc) zombie() bool   { return k.stat == sZomb }
 func (k kproc) diskWait() bool { return k.stat == sSleep && k.tdflags&tdfSintr == 0 }
 func (k kproc) key() string    { return strconv.Itoa(int(k.pid)) + ":" + strconv.FormatInt(k.startMS, 10) }
+func (k kproc) state() string  { return freebsdProcState(k.stat, k.diskWait()) }
 func (k kproc) ageS(now time.Time) int64 {
 	if k.startMS <= 0 {
 		return 0
@@ -199,11 +198,18 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 	now := h.now()
 	ps := &ProcessStats{HighFD: []HighFD{}}
 	diskWait := map[string]bool{}
+	var cands []procCand
 	for _, k := range procs {
 		ps.Total++
 		ps.Threads += k.threads
+		listed := !k.kernel() && k.pid > 0
+		c := procCand{pid: k.pid, ppid: k.ppid, start: k.startMS, ageS: k.ageS(now), rss: k.rss, threads: k.threads, state: k.state()}
 		if k.zombie() {
 			ps.Zombies++
+			if listed {
+				c.flagged = true
+				cands = append(cands, c)
+			}
 			continue
 		}
 		if !k.kernel() {
@@ -233,6 +239,13 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 			}
 		}
 		n, ok := openFiles(k.pid)
+		if listed {
+			if ok {
+				c.fds = n
+			}
+			c.flagged = k.diskWait() || c.fds >= highFDFloor || k.rss >= highMemFloor || k.threads > highThreadFloor
+			cands = append(cands, c)
+		}
 		if !ok || n < highFDFloor {
 			continue
 		}
@@ -242,7 +255,30 @@ func (h *procHost) processes(_ context.Context, env Env) (*ProcessStats, error) 
 	ps.HighMem = finishHighMem(ps.HighMem)
 	ps.HighThreads = finishHighThreads(ps.HighThreads)
 	ps.Stuck = h.countStuck(diskWait)
+	ps.List, ps.ListTruncated = procList(procs, cands, env)
 	return ps, nil
+}
+
+// procList picks the process list and reads the executable of the chosen
+// processes only; names and users come from the kern.proc.proc records.
+func procList(procs []kproc, cands []procCand, env Env) ([]ProcEntry, bool) {
+	chosen, truncated := selectProcList(cands, maxProcList)
+	byPID := make(map[int32]kproc, len(procs))
+	for _, k := range procs {
+		byPID[k.pid] = k
+	}
+	out := make([]ProcEntry, 0, len(chosen))
+	for _, c := range chosen {
+		k := byPID[c.pid]
+		e := c.entry()
+		e.Comm = listComm(k.comm)
+		if exe := exePath(k.pid); exe != "" {
+			e.Exe = listExe(exe, env.Salt)
+		}
+		e.User = listUser(env.Salt, uidName(k.uid))
+		out = append(out, e)
+	}
+	return out, truncated
 }
 
 // processTree applies the pattern table to every user-space process.
