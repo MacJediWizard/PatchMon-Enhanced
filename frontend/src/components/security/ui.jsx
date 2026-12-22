@@ -83,3 +83,26 @@ export function ProcessChain({ evidence }) {
 		</div>
 	);
 }
+
+// Switch is an on/off toggle.
+export function Switch({ checked, onChange, disabled, label }) {
+	return (
+		<button
+			type="button"
+			role="switch"
+			aria-checked={checked}
+			aria-label={label}
+			disabled={disabled}
+			onClick={() => onChange(!checked)}
+			className={`relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${
+				checked ? "bg-primary-600" : "bg-secondary-300 dark:bg-secondary-600"
+			}`}
+		>
+			<span
+				className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+					checked ? "translate-x-4" : "translate-x-0.5"
+				}`}
+			/>
+		</button>
+	);
+}

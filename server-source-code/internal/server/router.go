@@ -640,6 +640,8 @@ func NewRouter(ctx context.Context, cfg *config.Config, db *database.DB, rdb *re
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/history", securityHandler.GetHistory)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/history/compare", securityHandler.CompareHistory)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/summary", securityHandler.GetFleetSummary)
+			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/security/hosts/settings", securityHandler.ListHostSettings)
+			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore)).Put("/security/hosts/settings", securityHandler.BulkUpdateSettings)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/events/{eventId}/context", securityHandler.EventContext)
 			r.With(middleware.RequirePermission("can_manage_hosts", permissionsStore), hostctx.RequireModule("ai")).Post("/hosts/{hostId}/security/events/{eventId}/ai-hint", aiHandler.AcceptHintNow)
 			r.With(middleware.RequirePermission("can_view_hosts", permissionsStore)).Get("/hosts/{hostId}/security/patch-priority", securityHandler.PatchPriority)

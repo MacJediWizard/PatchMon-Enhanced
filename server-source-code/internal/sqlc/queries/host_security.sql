@@ -253,6 +253,33 @@ WHERE e.resolved_at IS NULL AND h.security_enabled
 ORDER BY CASE e.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, e.last_seen DESC, e.id
 LIMIT $1;
 
+-- name: CountFleetOpenSecurityEvents :many
+-- Every open event on hosts whose watchdog is on, counted by type and severity.
+SELECT e.type, e.severity, COUNT(*)::INTEGER AS events
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled
+GROUP BY e.type, e.severity
+ORDER BY e.type, e.severity;
+
+-- name: ListHostSecuritySettings :many
+-- Every host's watchdog settings, watchdog on or off, for the bulk settings view.
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.os_type, h.agent_version, h.api_id,
+       h.security_enabled, h.security_collectors, h.security_interval_s,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s,
+       s.last_report_at
+FROM hosts h
+LEFT JOIN host_security_state s ON s.host_id = h.id
+ORDER BY lower(COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)), h.id;
+
+-- name: LockHostSecuritySettings :many
+-- The listed hosts' current settings, locked for a bulk change.
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_enabled, h.security_collectors, h.security_interval_s
+FROM hosts h
+WHERE h.id = ANY(sqlc.arg(ids)::TEXT[])
+ORDER BY h.id
+FOR UPDATE;
+
 -- name: DeleteOldHostSecurityReports :execrows
 -- Batched: reports are the largest security table (one row per host every
 -- five minutes).

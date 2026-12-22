@@ -330,6 +330,23 @@ func TestBuildEventFactsPkgUpdated(t *testing.T) {
 	}
 }
 
+func TestBuildEventFactsPkgUnproven(t *testing.T) {
+	facts, _ := buildEventFacts(eventFactInput{
+		Type: "config_drift", Evidence: map[string]any{"path": "/etc/ssh/sshd_config", "pkg": "openssh-server", "pkg_unproven": true},
+		Entries: [][2]string{{"config", "/etc/ssh/sshd_config"}},
+	})
+	f := findFact(facts, "pkg_unproven")
+	if f == nil || !f.Limits || f.Text != "Package openssh-server was updated around then, but neither the file's content nor the audit log shows the package wrote this file." {
+		t.Fatalf("%+v codes %v", f, factCodes(facts))
+	}
+	if findFact(facts, "pkg_updated") != nil {
+		t.Fatal("pkg_updated on unproven drift")
+	}
+	if capVerdict(facts) != verdictInvestigate {
+		t.Fatal("unproven drift must be investigated")
+	}
+}
+
 func TestBuildEventFactsPersistenceKinds(t *testing.T) {
 	for typ, kind := range map[string]string{"unit_change": "unit", "setuid_change": "setuid", "new_kernel_module": "module", "ssh_key_change": "ssh_key", "mac_denial": "mac_denial"} {
 		facts, _ := buildEventFacts(eventFactInput{

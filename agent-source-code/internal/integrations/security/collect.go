@@ -368,6 +368,12 @@ type Listener struct {
 	LibPkgs []string `json:"lib_pkgs,omitempty"`
 }
 
+// Package databases that can verify a config's content (Config.PkgDB).
+const (
+	PkgDBDpkg = "dpkg"
+	PkgDBRPM  = "rpm"
+)
+
 // Config is one watched file, in the shape the server expects.
 type Config struct {
 	Path         string     `json:"path"`
@@ -376,6 +382,15 @@ type Config struct {
 	Owner        string     `json:"owner"`
 	Pkg          string     `json:"pkg"`
 	PkgChangedAt *time.Time `json:"pkg_changed_at"`
+	// PkgVerified is set for PAM and sshd_config files that hold exactly
+	// what Pkg shipped, from a trusted source (see pkgverify_linux.go).
+	// The server takes it as proof of a package update when the audit log
+	// cannot give one (file_access off, or an rpm host).
+	PkgVerified bool `json:"pkg_verified,omitempty"`
+	// PkgDB is the package database that verified it: PkgDBDpkg or
+	// PkgDBRPM. rpm writes leave no package-script trail in the audit log,
+	// so on an rpm host the server takes the signed content as the proof.
+	PkgDB string `json:"pkg_db,omitempty"`
 	// Mtime is the file's last modification time (RFC 3339, UTC). The
 	// configs check sets it; it is shown, not part of the baseline.
 	Mtime string `json:"mtime,omitempty"`
@@ -553,6 +568,17 @@ type FileAccessStats struct {
 	PermChanges []PermChange `json:"perm_changes"`
 	// RulesVersion: see PrivescStats.
 	RulesVersion int `json:"rules_version,omitempty"`
+	// LocalPkgs is set when dpkg wrote a watched file in this read and,
+	// around then, installed a package version no apt source offers (or
+	// the agent could not tell): a crafted .deb runs its scripts as root,
+	// so the server then counts no package write as an update.
+	// It is always sent, so the server can tell false from an older agent
+	// that does not check (which it treats as true).
+	LocalPkgs bool `json:"local_pkgs"`
+	// Truncated is set when there were more hits than are sent: the
+	// server then takes no package write as proof, since the hits left
+	// out could include who else wrote the file.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // File change operations.
@@ -568,6 +594,11 @@ type FileHit struct {
 	User  string `json:"user"`
 	Op    string `json:"op"` // OpWrite or OpAttr
 	Count int    `json:"count"`
+	// PkgOp is set when a dpkg maintainer script, or a program one
+	// started, made the change: the audit log, or /proc, links it to one
+	// (Debian and Ubuntu only; see pkgproc_linux.go). The server uses it
+	// only to skip package updates rewriting PAM or sshd_config.
+	PkgOp bool `json:"pkg_op,omitempty"`
 }
 
 // PermChange counts permission or owner changes to one file by one program

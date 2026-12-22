@@ -354,35 +354,285 @@ func TestSecurityIngestSensitiveFileChange(t *testing.T) {
 		perms = append(perms, map[string]any{"path": fmt.Sprintf("/usr/bin/tool%d", i), "exe": "/usr/bin/rpm", "op": "attr", "count": 1})
 	}
 	fa := map[string]any{
+		"local_pkgs": false,
 		"hits": []map[string]any{
 			{"path": "/etc/shadow", "exe": "/usr/bin/vim", "user": "user_0000000a", "op": "write", "count": 2},
 			{"path": "/etc/shadow", "exe": "/usr/bin/vim", "user": "user_0000000a", "op": "attr", "count": 1},
 			{"path": "/etc/sudoers", "exe": "/usr/bin/vim", "user": "user_0000000a", "op": "write", "count": 1},
 			{"path": "/etc/passwd", "exe": "/usr/bin/chmod", "op": "attr", "count": 1},
 			{"path": "/etc/pam.d/sshd", "exe": "/usr/bin/dpkg", "op": "write", "count": 3},
+			// Trusted by full path only: any program can be named dpkg,
+			// and rpm --eval runs code inside rpm.
+			{"path": "/etc/sudoers", "exe": "/tmp/x/dpkg", "op": "write", "count": 1},
+			{"path": "/etc/shadow", "exe": "/usr/bin/rpm", "op": "write", "count": 1},
+			// dpkg itself, but to a file a crafted package could ship.
+			{"path": "/root/.ssh/authorized_keys", "exe": "/usr/bin/dpkg", "op": "write", "count": 1},
+			{"path": "/etc/sudoers.d/90-x", "exe": "/usr/bin/dpkg", "op": "write", "count": 1},
+			{"path": "/etc/pam.d/common-auth.pam-new", "exe": "/usr/bin/perl", "op": "write", "count": 2, "pkg_op": true},
+			// During a package run, but not a maintainer script rewriting
+			// PAM: still alerts.
+			{"path": "/etc/ld.so.preload", "exe": "/usr/bin/perl", "op": "write", "count": 1, "pkg_op": true},
+			{"path": "/etc/shadow", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true},
+			{"path": "/root/.ssh/authorized_keys", "exe": "/usr/bin/bash", "op": "write", "count": 1, "pkg_op": true},
+			// ucf (cp) under dpkg rewriting sshd_config: skipped.
+			{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true},
+			// A person editing PAM, with no package manager behind it.
+			{"path": "/etc/pam.d/sshd", "exe": "/usr/bin/nano", "op": "write", "count": 1},
 		},
 		"perm_changes": perms,
 	}
 	mustIngest(t, ctx, s, host, report(salt, with(CollectorFileAccess, fa, "")))
 	evs := openOfType(t, ctx, d, host, "sensitive_file_change")
-	// One per program; dpkg is a package install; perm_changes raise none.
-	if len(evs) != 2 {
-		t.Fatalf("events %+v", evs)
-	}
+	// One per program; dpkg is a package install, and perl and cp rewriting
+	// PAM or sshd_config under a package manager are left out; perm_changes
+	// raise none.
+	byExe := map[string]map[string]any{}
 	for _, e := range evs {
 		ev := evidenceOf(t, e)
-		if ev["exe"] == "/usr/bin/vim" && (ev["path"] != "/etc/shadow" || ev["count"] != float64(4) || ev["op"] != "attr" || ev["files"] != float64(2)) {
-			t.Fatalf("merged evidence %v", ev)
-		}
-		if ev["exe"] == "/usr/bin/dpkg" || ev["exe"] == "/usr/bin/rpm" {
-			t.Fatalf("package manager raised %v", ev)
-		}
+		byExe[ev["exe"].(string)] = ev
+	}
+	if len(evs) != 9 || len(byExe) != 9 || byExe["/usr/bin/dpkg"]["path"] != "/root/.ssh/authorized_keys" || byExe["/usr/bin/dpkg"]["files"] != float64(2) || byExe["/usr/bin/chmod"] == nil || byExe["/tmp/x/dpkg"]["path"] != "/etc/sudoers" || byExe["/usr/bin/rpm"]["path"] != "/etc/shadow" || byExe["/usr/bin/nano"]["path"] != "/etc/pam.d/sshd" {
+		t.Fatalf("events %+v", evs)
+	}
+	if ev := byExe["/usr/bin/vim"]; ev["path"] != "/etc/shadow" || ev["count"] != float64(4) || ev["op"] != "attr" || ev["files"] != float64(2) {
+		t.Fatalf("merged evidence %v", ev)
+	}
+	if ev := byExe["/usr/bin/perl"]; ev["path"] != "/etc/ld.so.preload" || ev["count"] != float64(1) || ev["files"] != nil {
+		t.Fatalf("perl outside PAM during a package run: %v", ev)
+	}
+	if byExe["/usr/bin/cp"]["path"] != "/etc/shadow" || byExe["/usr/bin/cp"]["files"] != nil || byExe["/usr/bin/bash"]["path"] != "/root/.ssh/authorized_keys" {
+		t.Fatalf("writes during a package run: %v", byExe)
 	}
 	if lastMetrics(t, ctx, d, host)["perm_change_count"] != 200 {
 		t.Fatalf("metrics %v", lastMetrics(t, ctx, d, host))
 	}
 	if _, err := s.Ingest(ctx, host, report(salt, with(CollectorFileAccess, map[string]any{"hits": []map[string]any{{"path": "/etc/x", "op": "delete"}}}, ""))); err == nil {
 		t.Fatal("unknown op must be rejected")
+	}
+}
+
+// An agent from before local_pkgs does not check where packages came from,
+// so dpkg writing PAM, and a maintainer script rewriting sshd_config, alert.
+func TestSecurityIngestOlderAgentPkgWriteAlerts(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	mustIngest(t, ctx, s, host, report(salt))
+	learned(t, d, host)
+	hits := []map[string]any{
+		{"path": "/etc/pam.d/sshd", "exe": "/usr/bin/dpkg", "op": "write", "count": 1},
+		{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true},
+	}
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorFileAccess, map[string]any{"hits": hits}, "")))
+	byExe := map[string]bool{}
+	for _, e := range openOfType(t, ctx, d, host, "sensitive_file_change") {
+		byExe[evidenceOf(t, e)["exe"].(string)] = true
+	}
+	if len(byExe) != 2 || !byExe["/usr/bin/dpkg"] || !byExe["/usr/bin/cp"] {
+		t.Fatalf("older agent package writes: %v", byExe)
+	}
+}
+
+// Something other than dpkg editing a maintainer script alerts, as the
+// script runs as root at the next update; a package run gives no pass.
+func TestSecurityIngestPkgInfoWriteAlerts(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	mustIngest(t, ctx, s, host, report(salt))
+	learned(t, d, host)
+	hits := []map[string]any{
+		{"path": "/var/lib/dpkg/info/libpam-runtime.postinst", "exe": "/usr/bin/vim", "op": "write", "count": 1},
+		{"path": "/var/lib/dpkg/info/openssh-server.postinst", "exe": "/usr/bin/sh", "op": "write", "count": 1, "pkg_op": true},
+	}
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorFileAccess, map[string]any{"hits": hits, "local_pkgs": true}, "")))
+	byExe := map[string]string{}
+	for _, e := range openOfType(t, ctx, d, host, "sensitive_file_change") {
+		ev := evidenceOf(t, e)
+		byExe[ev["exe"].(string)] = ev["path"].(string)
+	}
+	if len(byExe) != 2 || byExe["/usr/bin/vim"] != "/var/lib/dpkg/info/libpam-runtime.postinst" || byExe["/usr/bin/sh"] != "/var/lib/dpkg/info/openssh-server.postinst" {
+		t.Fatalf("maintainer script edits: %v", byExe)
+	}
+}
+
+// A crafted package (dpkg -i of a version no apt source offers) writing PAM
+// and sshd_config alerts, as does pacman, whose packages the agent cannot
+// check.
+func TestSecurityIngestLocalPkgWriteAlerts(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	mustIngest(t, ctx, s, host, report(salt))
+	learned(t, d, host)
+	hits := []map[string]any{
+		{"path": "/etc/pam.d/sshd", "exe": "/usr/bin/dpkg", "op": "write", "count": 1},
+		{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true},
+	}
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorFileAccess, map[string]any{"hits": hits, "local_pkgs": false}, "")))
+	if evs := openOfType(t, ctx, d, host, "sensitive_file_change"); len(evs) != 0 {
+		t.Fatalf("package update from an apt source alerted: %+v", evs)
+	}
+	if m := lastMetrics(t, ctx, d, host); m["file_access_count"] != 2 {
+		t.Fatalf("metrics %v", m)
+	}
+	hits = append(hits, map[string]any{"path": "/etc/pam.d/system-auth", "exe": "/usr/bin/pacman", "op": "write", "count": 1})
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorFileAccess, map[string]any{"hits": hits, "local_pkgs": true}, "")))
+	byExe := map[string]map[string]any{}
+	for _, e := range openOfType(t, ctx, d, host, "sensitive_file_change") {
+		ev := evidenceOf(t, e)
+		byExe[ev["exe"].(string)] = ev
+	}
+	if len(byExe) != 3 || byExe["/usr/bin/dpkg"]["path"] != "/etc/pam.d/sshd" || byExe["/usr/bin/cp"]["path"] != "/etc/ssh/sshd_config" || byExe["/usr/bin/pacman"]["path"] != "/etc/pam.d/system-auth" {
+		t.Fatalf("local package writes: %v", byExe)
+	}
+}
+
+func TestPkgAlwaysAlert(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/etc/shadow": true, "/etc/passwd": true, "/etc/group": true, "/etc/gshadow": true,
+		"/etc/sudoers": true, "/etc/sudoers.d/90-x": true, "/etc/ld.so.preload": true,
+		"/root/.ssh/authorized_keys": true, "/root/.ssh": true,
+		"/etc/pam.d/sshd": false, "/etc/ssh/sshd_config": false, "/etc/sudoers.dx": false, "/root/.sshx": false,
+	} {
+		if got := pkgAlwaysAlert(p); got != want {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestPkgScriptWrite(t *testing.T) {
+	for _, tc := range []struct {
+		exe, path string
+		pkgOp     bool
+		want      bool
+	}{
+		{"/usr/bin/perl", "/etc/pam.d/common-auth.pam-new", true, true},
+		{"/usr/bin/dash", "/etc/ssh/sshd_config", true, true},
+		{"/usr/bin/python3.12", "/etc/pam.d/sshd", true, true},
+		{"/usr/bin/perl", "/etc/pam.d/common-auth", false, false},
+		{"/usr/bin/cp", "/etc/pam.d/common-auth", true, true}, // ucf copies with cp
+		{"/usr/bin/bash", "/etc/pam.d/sshd", false, false},    // a person, during an update or not
+		{"/usr/bin/vim", "/etc/ssh/sshd_config", false, false},
+		{"/usr/bin/perl", "/etc/shadow", true, false},
+		{"/usr/bin/sh", "/etc/sudoers.d/90-x", true, false},
+		{"/usr/bin/sh", "/etc/ld.so.preload", true, false},
+		{"/usr/bin/bash", "/root/.ssh/authorized_keys", true, false},
+		{"/usr/bin/perl", "/etc/pam.d", true, false},
+		{"/usr/bin/perl", "/etc/ssh/sshd_config.d/x.conf", true, false},
+		{"/usr/bin/cp", "/etc/ssh/sshd_config.ucf-new", true, true},
+		{"/usr/bin/cp", "/etc/ssh/sshd_config.dpkg-new", true, true},
+		{"/usr/bin/vim", "/etc/ssh/sshd_config.ucf-new", false, false},
+		{"/usr/bin/cp", "/etc/ssh/sshd_config.d", true, false},
+		{"/usr/bin/cp", "/etc/ssh/ssh_config", true, false},
+		{"/usr/bin/cp", "/tmp/etc/ssh/sshd_config.x", true, false},
+		// Only the names package tools use count as sshd_config.
+		{"/usr/bin/cp", "/etc/ssh/sshd_config.x", true, false},
+		{"/usr/bin/cp", "/etc/ssh/sshd_config.bak", true, false},
+		{"/usr/bin/cp", "/etc/ssh/sshd_config.ucf-dist", true, true},
+		// dpkg itself, by full path only.
+		{"/usr/bin/dpkg", "/etc/pam.d/sshd", false, true},
+		{"/bin/dpkg", "/etc/ssh/sshd_config.dpkg-new", false, true},
+		{"/tmp/dpkg", "/etc/pam.d/sshd", false, false},
+		{"/usr/bin/pacman", "/etc/pam.d/sshd", false, false},
+	} {
+		if got := pkgScriptWrite(secFileHit{Path: tc.path, Exe: tc.exe, PkgOp: tc.pkgOp}); got != tc.want {
+			t.Errorf("%s %s pkg_op=%v: %v, want %v", tc.exe, tc.path, tc.pkgOp, got, tc.want)
+		}
+	}
+}
+
+// pkgGuardedConfig matches the files the agent verifies: PAM files directly
+// in /etc/pam.d, sshd_config, and the package temporary names beside them.
+func TestPkgGuardedConfig(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/etc/pam.d/sshd": true, "/etc/pam.d/common-auth.pam-new": true, "/etc/ssh/sshd_config": true,
+		"/etc/ssh/sshd_config.ucf-new": true, "/etc/pam.d/": false, "/etc/pam.d": false,
+		"/etc/pam.d/sub/sshd": false, "/etc/pam.d/sub/": false, "/etc/ssh/sshd_config.d/x.conf": false,
+		"/etc/pam.dx/sshd": false,
+	} {
+		if got := pkgGuardedConfig(p); got != want {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestPkgExplainedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		exe, path string
+		pkgOp     bool
+		local     bool
+		want      bool
+	}{
+		{"/usr/bin/dpkg", "/etc/pam.d/sshd", false, false, true},
+		{"/usr/bin/perl", "/etc/pam.d/common-auth.pam-new", true, false, true},
+		// A crafted local package: dpkg and its scripts alert on PAM,
+		// sshd_config and any other watched file.
+		{"/usr/bin/dpkg", "/etc/pam.d/sshd", false, true, false},
+		{"/usr/bin/perl", "/etc/pam.d/common-auth.pam-new", true, true, false},
+		{"/usr/bin/cp", "/etc/ssh/sshd_config", true, true, false},
+		{"/usr/bin/dpkg", "/etc/app.conf", false, true, false},
+		{"/usr/bin/dpkg", "/etc/app.conf", false, false, true},
+		// Package programs the agent cannot check: other files only.
+		{"/usr/bin/pacman", "/etc/pam.d/system-auth", false, false, false},
+		{"/sbin/apk", "/etc/ssh/sshd_config", false, false, false},
+		{"/usr/local/sbin/pkg", "/etc/pam.d/sshd", false, false, false},
+		{"/usr/bin/pacman", "/etc/app.conf", false, true, true},
+		{"/sbin/apk", "/etc/app.conf", false, false, true},
+		// Never: accounts, sudo, preload, root's keys.
+		{"/usr/bin/dpkg", "/etc/sudoers", false, false, false},
+		{"/usr/bin/pacman", "/etc/shadow", false, false, false},
+		{"/usr/bin/sh", "/root/.ssh/authorized_keys", true, false, false},
+		// A maintainer script outside PAM and sshd_config.
+		{"/usr/bin/sh", "/etc/app.conf", true, false, false},
+		{"/usr/bin/rpm", "/etc/app.conf", false, false, false},
+		// FreeBSD pkg runs package Lua scripts inside itself.
+		{"/usr/local/sbin/pkg", "/etc/app.conf", false, false, false},
+		// dpkg's records: an edited maintainer script or file list.
+		{"/usr/bin/vim", "/var/lib/dpkg/info/libpam-runtime.postinst", false, false, false},
+		{"/usr/bin/dpkg", "/var/lib/dpkg/info/libpam-runtime.postinst", false, false, false},
+		{"/usr/bin/sh", "/var/lib/dpkg/info/openssh-server.list", true, false, false},
+		// Folders below /etc/pam.d are not guarded configs, so a maintainer
+		// script there is not proof, and dpkg follows the other-files rule.
+		{"/usr/bin/sh", "/etc/pam.d/sub/sshd", true, false, false},
+		{"/usr/bin/dpkg", "/etc/pam.d/sub/sshd", false, true, false},
+		{"/usr/local/sbin/pkg-static", "/etc/app.conf", false, false, false},
+	} {
+		h := secFileHit{Path: tc.path, Exe: tc.exe, PkgOp: tc.pkgOp}
+		if got := pkgExplainedWrite(h, tc.local); got != tc.want {
+			t.Errorf("%s %s pkg_op=%v local=%v: %v, want %v", tc.exe, tc.path, tc.pkgOp, tc.local, got, tc.want)
+		}
+	}
+}
+
+func TestPkgConfigWritesExplains(t *testing.T) {
+	hits := []secFileHit{
+		{Path: "/etc/pam.d/common-auth.pam-new", Exe: "/usr/bin/perl", Op: "write", PkgOp: true},
+		{Path: "/etc/ssh/sshd_config.ucf-new", Exe: "/usr/bin/cp", Op: "write", PkgOp: true},
+		{Path: "/etc/ssh/sshd_config", Exe: "/usr/bin/cp", Op: "write", PkgOp: true},
+		// Another name beside it does not count for sshd_config either way.
+		{Path: "/etc/ssh/sshd_config.bak", Exe: "/usr/bin/vim", Op: "write"},
+		{Path: "/etc/pam.d/sshd", Exe: "/usr/bin/dpkg", Op: "write"},
+		{Path: "/etc/pam.d/sshd.dpkg-new", Exe: "/usr/bin/vim", Op: "write"},
+		{Path: "/etc/pam.d/login", Exe: "/usr/bin/pacman", Op: "write"},
+		{Path: "/etc/pam.d/su", Exe: "/usr/bin/chmod", Op: "attr"},
+	}
+	w := newPkgConfigWrites(secFileAccessData{Hits: hits, LocalPkgs: new(false)})
+	for p, want := range map[string]bool{
+		"/etc/pam.d/common-auth": true,
+		"/etc/ssh/sshd_config":   true,
+		"/etc/pam.d/sshd":        false, // someone wrote its .dpkg-new
+		"/etc/pam.d/login":       false, // pacman is not proof
+		"/etc/pam.d/su":          false, // attr only
+		"/etc/pam.d/other":       false,
+	} {
+		if got := w.explains(p); got != want {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+	// A local package, a cut-short read, and an older agent that does not
+	// say (no local_pkgs) all prove nothing.
+	for _, f := range []secFileAccessData{{Hits: hits, LocalPkgs: new(true)}, {Hits: hits, LocalPkgs: new(false), Truncated: true}, {Hits: hits}} {
+		if newPkgConfigWrites(f).explains("/etc/pam.d/common-auth") {
+			t.Errorf("local=%v truncated=%v read taken as proof", f.LocalPkgs, f.Truncated)
+		}
 	}
 }
 

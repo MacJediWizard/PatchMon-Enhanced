@@ -4,13 +4,15 @@ package security
 
 import (
 	"encoding/hex"
+	"strconv"
 	"strings"
 )
 
 // Parsing of Linux audit.log text, used by the audit checks and mac_denials.
 
-// splitAuditLine splits "[node=N ]type=T msg=audit(TIME:SERIAL): BODY".
-func splitAuditLine(s string) (typ, serial, body string, ok bool) {
+// splitAuditLine splits "[node=N ]type=T msg=audit(TIME:SERIAL): BODY". sec
+// is TIME's whole seconds, 0 when it does not parse.
+func splitAuditLine(s string) (typ, serial, body string, sec int64, ok bool) {
 	if strings.HasPrefix(s, "node=") {
 		if _, rest, found := strings.Cut(s, " "); found {
 			s = rest
@@ -18,21 +20,23 @@ func splitAuditLine(s string) (typ, serial, body string, ok bool) {
 	}
 	rest, found := strings.CutPrefix(s, "type=")
 	if !found {
-		return "", "", "", false
+		return "", "", "", 0, false
 	}
 	typ, rest, found = strings.Cut(rest, " msg=audit(")
 	if !found {
-		return "", "", "", false
+		return "", "", "", 0, false
 	}
 	stamp, body, found := strings.Cut(rest, "):")
 	if !found {
-		return "", "", "", false
+		return "", "", "", 0, false
 	}
-	_, serial, found = strings.Cut(stamp, ":")
+	when, serial, found := strings.Cut(stamp, ":")
 	if !found || serial == "" {
-		return "", "", "", false
+		return "", "", "", 0, false
 	}
-	return typ, serial, strings.TrimPrefix(body, " "), true
+	whole, _, _ := strings.Cut(when, ".")
+	sec, _ = strconv.ParseInt(whole, 10, 64)
+	return typ, serial, strings.TrimPrefix(body, " "), sec, true
 }
 
 // auditFields parses "k=v k2="v2" ..." pairs. In enriched logs the fields

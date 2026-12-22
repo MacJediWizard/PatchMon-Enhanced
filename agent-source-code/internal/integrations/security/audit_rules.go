@@ -13,13 +13,15 @@ const (
 	AuditKeyFile    = "pm_file"    // writes and attribute changes to sensitive files
 	AuditKeyPerm    = "pm_perm"    // mode, owner and xattr changes under system folders
 	AuditKeyTmpExec = "pm_tmpexec" // programs run from temporary directories
+	AuditKeyPkg     = "pm_pkg"     // package managers and the scripts they run
+	AuditKeyPkgInfo = "pm_pkginfo" // writes to dpkg's maintainer scripts and file lists
 )
 
 // AuditRulesVersion is the version of AuditRules. It is in the rules file's
 // header ("## PatchMon audit rules version N"); a rules file without one is
 // version 1. The privesc and file_access payloads report the installed
 // version, so the server can offer to update older rules.
-const AuditRulesVersion = 2
+const AuditRulesVersion = 4
 
 // auditRulesVersionPrefix starts the header line that holds the version.
 const auditRulesVersionPrefix = "## PatchMon audit rules version "
@@ -37,7 +39,7 @@ const AuditRulesFile = "/etc/audit/rules.d/patchmon.rules"
 // shows the same text (a test keeps them equal). Nothing else is ever
 // installed: the server cannot send rules.
 const AuditRules = `## PatchMon security watchdog: built-in audit rules.
-## PatchMon audit rules version 2
+## PatchMon audit rules version 4
 ## The PatchMon agent reads only events tagged with the pm_* keys below.
 
 ## Privilege escalation: each run of sudo, pkexec or su
@@ -69,6 +71,20 @@ const AuditRules = `## PatchMon security watchdog: built-in audit rules.
 -w /tmp -p x -k pm_tmpexec
 -w /var/tmp -p x -k pm_tmpexec
 -w /dev/shm -p x -k pm_tmpexec
+
+## dpkg and the maintainer scripts and helpers it runs, so a Debian
+## package update that rewrites PAM or sshd_config is told apart from a
+## person doing it
+-w /usr/bin/dpkg -p x -k pm_pkg
+-w /var/lib/dpkg -p x -k pm_pkg
+-w /usr/sbin/pam-auth-update -p x -k pm_pkg
+-w /usr/bin/ucf -p x -k pm_pkg
+
+## Writes to the maintainer scripts and file lists dpkg keeps in
+## /var/lib/dpkg/info, so a script edited to run something else at the
+## next update is seen (the folder above is watched, as it loads on hosts
+## without dpkg)
+-w /var/lib/dpkg -p wa -k pm_pkginfo
 `
 
 // auditRulesFileVersion reads the version from a rules file's text: the

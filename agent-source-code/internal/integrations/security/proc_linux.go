@@ -410,13 +410,24 @@ func (d systemPkgDB) run(ctx context.Context, name string, args ...string) (stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	// A killed command's children can hold its output open: stop waiting
+	// for them soon after.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	return string(out), err == nil
 }
 
 func (d systemPkgDB) Owner(ctx context.Context, path string) string {
 	if out, ok := d.run(ctx, "dpkg-query", "-S", path); ok {
 		return parseDpkgOwner(out)
+	}
+	if _, err := exec.LookPath("dpkg-query"); err == nil {
+		// dpkg lists no owner for a file a package script made with ucf
+		// (sshd_config); ucf's registry names the package.
+		if pkg := d.ucfOwner(path); pkg != "" {
+			return pkg
+		}
 	}
 	if out, ok := d.run(ctx, "rpm", "-qf", "--qf", "%{NAME}\n", path); ok {
 		return parseRpmOwner(out)

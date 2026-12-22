@@ -172,13 +172,13 @@ func TestAuditFieldDecoding(t *testing.T) {
 		{"type=PATH msg=audit(1.002:77): item=0", "PATH", "77", "item=0"},
 		{"node=h1 type=EOE msg=audit(1.002:78): ", "EOE", "78", ""},
 	} {
-		typ, serial, body, ok := splitAuditLine(tc.line)
-		if !ok || typ != tc.typ || serial != tc.serial || body != tc.body {
+		typ, serial, body, sec, ok := splitAuditLine(tc.line)
+		if !ok || typ != tc.typ || serial != tc.serial || body != tc.body || sec != 1 {
 			t.Errorf("%q -> %q %q %q %v", tc.line, typ, serial, body, ok)
 		}
 	}
 	for _, bad := range []string{"", "type=PATH", "msg=audit(1:2): x", "type=X msg=audit(1): y"} {
-		if _, _, _, ok := splitAuditLine(bad); ok {
+		if _, _, _, _, ok := splitAuditLine(bad); ok {
 			t.Errorf("%q parsed", bad)
 		}
 	}
@@ -191,6 +191,7 @@ func auditHost(t *testing.T) (h *procHost, root, log string) {
 	root = t.TempDir()
 	write(t, root, "/proc/50/comm", "auditd\n", 0o444)
 	write(t, root, "/var/log/audit/audit.log", "", 0o600)
+	write(t, root, "/proc/uptime", "1000.00 2000.00\n", 0o444)
 	h = newProcHost(root, nil, nil, t.TempDir())
 	h.auditctl = fakeAuditctl("-w /usr/bin/sudo -p x -k pm_priv\n-a always,exit -F path=/etc/passwd -F perm=wa -F key=pm_file\n-w /tmp -p x -k pm_tmpexec\n", nil)
 	return h, root, filepath.Join(root, "var/log/audit/audit.log")
@@ -590,6 +591,8 @@ func TestAuditTallyOpsPermAndSu(t *testing.T) {
 func TestAuditRulesVersionReported(t *testing.T) {
 	ctx := context.Background()
 	v2 := "-w /usr/bin/sudo -p x -k pm_priv\n-w /usr/bin/su -p x -k pm_su\n-a always,exit -S all -F dir=/etc -F perm=a -F key=pm_perm\n"
+	v3 := v2 + "-w /usr/bin/dpkg -p x -k pm_pkg\n"
+	v4 := v3 + "-w /var/lib/dpkg -p wa -k pm_pkginfo\n"
 	cases := []struct {
 		name    string
 		file    string // "" = no rules file
@@ -598,12 +601,17 @@ func TestAuditRulesVersionReported(t *testing.T) {
 		want    int
 		perm    bool
 	}{
-		{name: "current", file: AuditRules, loaded: v2, want: 2, perm: true},
+		{name: "current", file: AuditRules, loaded: v4, want: 4, perm: true},
+		{name: "version 4 file, version 3 rules loaded", file: AuditRules, loaded: v3, want: 3, perm: true},
+		{name: "version 4 file, version 2 rules loaded", file: AuditRules, loaded: v2, want: 2, perm: true},
+		{name: "pm_pkginfo without the version 3 rules", loaded: v2 + "-w /var/lib/dpkg -p wa -k pm_pkginfo\n", want: 2, perm: true},
 		{name: "old file", file: "-w /usr/bin/su -p x -k pm_priv\n", loaded: "-w /usr/bin/su -p x -k pm_priv\n", want: 1},
 		{name: "new file not loaded yet", file: AuditRules, loaded: "-w /usr/bin/su -p x -k pm_priv\n", want: 1},
-		{name: "rules loaded by hand", loaded: v2, want: 2, perm: true},
+		{name: "rules loaded by hand", loaded: v4, want: 4, perm: true},
+		{name: "version 3 rules loaded by hand", loaded: v3, want: 3, perm: true},
+		{name: "version 2 rules loaded by hand", loaded: v2, want: 2, perm: true},
 		{name: "nothing loaded", loaded: "No rules\n", want: 0},
-		{name: "cannot list, new file", file: AuditRules, listErr: true, want: 2, perm: true},
+		{name: "cannot list, new file", file: AuditRules, listErr: true, want: 4, perm: true},
 		{name: "cannot list, no file", listErr: true, want: 0},
 	}
 	for _, c := range cases {

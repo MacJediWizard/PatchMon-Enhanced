@@ -64,7 +64,7 @@ function PostureBreakdown({ postures, total }) {
 	);
 }
 
-function EventList({ events, openTotal }) {
+export function EventList({ events, openTotal }) {
 	if (!events.length) {
 		return (
 			<p className="text-sm text-secondary-500 dark:text-secondary-300">
@@ -210,7 +210,7 @@ function TimelineToggle({ incidentId }) {
 	);
 }
 
-function IncidentList({ incidents }) {
+export function IncidentList({ incidents }) {
 	if (!incidents.length) {
 		return (
 			<p className="text-sm text-secondary-500 dark:text-secondary-300">
@@ -274,7 +274,7 @@ function IncidentList({ incidents }) {
 	);
 }
 
-function AttackerList({ attackers }) {
+export function AttackerList({ attackers }) {
 	if (!attackers.length) {
 		return (
 			<p className="text-sm text-secondary-500 dark:text-secondary-300">
@@ -301,6 +301,49 @@ function AttackerList({ attackers }) {
 				</li>
 			))}
 		</ul>
+	);
+}
+
+// TrendCard is the trend across every watched host, with its time range.
+export function TrendCard({ data, days, onDays, isFetching }) {
+	return (
+		<Card
+			title="Trend across all watched hosts"
+			actions={
+				<div className="flex items-center gap-2">
+					{isFetching && (
+						<RefreshCw
+							className="h-4 w-4 animate-spin text-secondary-400"
+							aria-label="Updating"
+						/>
+					)}
+					<fieldset className="inline-flex rounded-md border border-secondary-300 dark:border-secondary-600">
+						<legend className="sr-only">Time range</legend>
+						{DAY_OPTIONS.map((d) => (
+							<button
+								key={d}
+								type="button"
+								aria-pressed={days === d}
+								onClick={() => onDays(d)}
+								className={`px-3 py-1 text-sm first:rounded-l-md last:rounded-r-md ${
+									days === d
+										? "bg-primary-600 text-white"
+										: "text-secondary-700 hover:bg-secondary-50 dark:text-secondary-200 dark:hover:bg-secondary-700"
+								}`}
+							>
+								{d} days
+							</button>
+						))}
+					</fieldset>
+				</div>
+			}
+		>
+			<p className="mb-2 text-xs text-secondary-500 dark:text-secondary-300">
+				One point per {data.bucket === "hour" ? "hour" : "day"}. Highest risk is
+				the worst single host in that {data.bucket === "hour" ? "hour" : "day"}.
+			</p>
+			<SecurityTrendChart trend={data.trend} />
+		</Card>
 	);
 }
 
@@ -370,44 +413,12 @@ export default function SecurityInsights({ canManage = false }) {
 				<PostureBreakdown postures={data.postures} total={data.enabled_hosts} />
 			</Card>
 
-			<Card
-				title="Trend across all watched hosts"
-				actions={
-					<div className="flex items-center gap-2">
-						{isFetching && (
-							<RefreshCw
-								className="h-4 w-4 animate-spin text-secondary-400"
-								aria-label="Updating"
-							/>
-						)}
-						<fieldset className="inline-flex rounded-md border border-secondary-300 dark:border-secondary-600">
-							<legend className="sr-only">Time range</legend>
-							{DAY_OPTIONS.map((d) => (
-								<button
-									key={d}
-									type="button"
-									aria-pressed={days === d}
-									onClick={() => setDays(d)}
-									className={`px-3 py-1 text-sm first:rounded-l-md last:rounded-r-md ${
-										days === d
-											? "bg-primary-600 text-white"
-											: "text-secondary-700 hover:bg-secondary-50 dark:text-secondary-200 dark:hover:bg-secondary-700"
-									}`}
-								>
-									{d} days
-								</button>
-							))}
-						</fieldset>
-					</div>
-				}
-			>
-				<p className="mb-2 text-xs text-secondary-500 dark:text-secondary-300">
-					One point per {data.bucket === "hour" ? "hour" : "day"}. Highest risk
-					is the worst single host in that{" "}
-					{data.bucket === "hour" ? "hour" : "day"}.
-				</p>
-				<SecurityTrendChart trend={data.trend} />
-			</Card>
+			<TrendCard
+				data={data}
+				days={days}
+				onDays={setDays}
+				isFetching={isFetching}
+			/>
 
 			<Card
 				title={
