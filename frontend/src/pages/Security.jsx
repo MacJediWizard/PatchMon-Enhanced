@@ -1,12 +1,39 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronDown, RefreshCw, Search, X } from "lucide-react";
+import {
+	ChevronDown,
+	LayoutDashboard,
+	MessageSquareText,
+	RefreshCw,
+	Search,
+	Server,
+	Settings,
+	X,
+} from "lucide-react";
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
+import { SecurityAiCard } from "../components/security/AiInsights";
+import BulkHostSettings from "../components/security/BulkHostSettings";
 import CheckNowButton, {
 	CHECK_NOW_OUTCOMES,
 } from "../components/security/CheckNowButton";
+import { GlobalSecuritySettings } from "../components/security/GlobalSecuritySettings";
+import { HostHealthCard } from "../components/security/HostHealthCard";
+import { FleetPatchPriorityCard } from "../components/security/PatchPriorityCard";
+import SecurityAsk from "../components/security/SecurityAsk";
+import {
+	HostsByStatusChart,
+	OpenEventsBySeverityChart,
+	OpenEventsByTypeChart,
+	RiskByHostChart,
+} from "../components/security/SecurityCharts";
 import SecurityHostTable from "../components/security/SecurityHostTable";
-import { securitySummaryKey } from "../components/security/SecurityInsights";
+import {
+	AttackerList,
+	EventList,
+	IncidentList,
+	securitySummaryKey,
+	TrendCard,
+} from "../components/security/SecurityInsights";
 import SummaryTiles from "../components/security/SummaryTiles";
 import {
 	ATTENTION_FILTER,
@@ -22,6 +49,14 @@ import { formatError, securityAPI } from "../utils/api";
 
 // The same range Insights opens with, so both share one cached summary.
 const SUMMARY_DAYS = 30;
+
+export const SECURITY_TABS = [
+	{ id: "overview", label: "Overview", icon: LayoutDashboard },
+	{ id: "hosts", label: "Hosts", icon: Server },
+	{ id: "investigate", label: "Investigate", icon: MessageSquareText },
+	{ id: "settings", label: "Settings", icon: Settings },
+];
+const DEFAULT_TAB = "overview";
 
 const OUTCOME_ORDER = [
 	"queued",
@@ -105,25 +140,80 @@ function CheckNowResults({ result, names, onClose }) {
 	);
 }
 
-// Security is the sidebar Security page: every watched host's status in one
-// sortable table, with check now for the hosts you pick.
-export default function Security() {
-	const { canManageHosts } = useAuth();
-	const canManage = canManageHosts();
+// NotWatching says no host has the watchdog on yet, and where to turn it on.
+function NotWatching({ onSettings }) {
+	return (
+		<div className={`rounded-md border p-4 ${TONE_CLASSES.info}`}>
+			<p className="text-sm font-medium">
+				The security watchdog is not on for any host yet
+			</p>
+			<p className="mt-1 text-sm">
+				Turn it on for one host on its Security tab, or for many hosts at once
+				on the{" "}
+				<button
+					type="button"
+					onClick={onSettings}
+					className="font-medium underline hover:no-underline"
+				>
+					Settings tab
+				</button>
+				. Each watched host then shows here with its status and risk score.
+			</p>
+		</div>
+	);
+}
+
+function Overview({ data, days, onDays, isFetching, onPosture }) {
+	return (
+		<div className="space-y-6">
+			<SummaryTiles data={data} />
+			<div className="grid gap-6 lg:grid-cols-2">
+				<HostsByStatusChart postures={data.postures} onPick={onPosture} />
+				<OpenEventsBySeverityChart breakdown={data.open_breakdown ?? []} />
+				<OpenEventsByTypeChart breakdown={data.open_breakdown ?? []} />
+				<RiskByHostChart hosts={data.hosts} />
+			</div>
+			<TrendCard
+				data={data}
+				days={days}
+				onDays={onDays}
+				isFetching={isFetching}
+			/>
+			<Card title="Same problem on several hosts">
+				<p className="mb-2 text-xs text-secondary-500 dark:text-secondary-300">
+					When two or more hosts show the same thing within 30 minutes. Closes
+					after a day with nothing new.
+				</p>
+				<IncidentList incidents={data.incidents ?? []} />
+			</Card>
+			<Card title="Addresses attacking several hosts">
+				<p className="mb-2 text-xs text-secondary-500 dark:text-secondary-300">
+					Addresses with failed logins on 3 or more hosts in the last 24 hours.
+					Usually someone scanning your network.
+				</p>
+				<AttackerList attackers={data.attackers ?? []} />
+			</Card>
+			<Card title={`Open events (${data.open_events})`}>
+				<EventList events={data.events ?? []} openTotal={data.open_events} />
+			</Card>
+			<HostHealthCard />
+		</div>
+	);
+}
+
+function HostsTab({
+	data,
+	canManage,
+	isFetching,
+	postureFilter,
+	onPostureFilter,
+}) {
 	const [sort, setSort] = useState({ key: "posture", dir: "desc" });
-	const [postureFilter, setPostureFilter] = useState("");
 	const [text, setText] = useState("");
 	const [selected, setSelected] = useState(() => new Set());
 	const [result, setResult] = useState(null);
 
-	const { data, isLoading, error, refetch, isFetching } = useQuery({
-		queryKey: securitySummaryKey(SUMMARY_DAYS),
-		queryFn: () => securityAPI.getSummary(SUMMARY_DAYS).then((res) => res.data),
-		placeholderData: keepPreviousData,
-		refetchInterval: 60_000,
-	});
-
-	const hosts = data?.hosts ?? [];
+	const hosts = data.hosts ?? [];
 	const shown = useMemo(
 		() => sortHosts(filterHosts(hosts, { posture: postureFilter, text }), sort),
 		[hosts, postureFilter, text, sort],
@@ -161,73 +251,11 @@ export default function Security() {
 			return next;
 		});
 
-	const header = (
-		<div>
-			<h1 className="text-2xl font-semibold text-secondary-900 dark:text-white">
-				Security
-			</h1>
-			<p className="mt-1 text-sm text-secondary-600 dark:text-white">
-				The security watchdog on every host where it is turned on
-			</p>
-		</div>
-	);
-
-	if (isLoading) {
-		return (
-			<div className="space-y-6">
-				{header}
-				<div className="flex items-center gap-2 p-6 text-sm text-secondary-500 dark:text-secondary-300">
-					<RefreshCw className="h-4 w-4 animate-spin" />
-					Loading security status…
-				</div>
-			</div>
-		);
-	}
-	if (error || !data) {
-		return (
-			<div className="space-y-6">
-				{header}
-				<div className={`rounded-md border p-4 ${TONE_CLASSES.bad}`}>
-					<p className="text-sm">
-						Could not load security status:{" "}
-						{error ? formatError(error) : "empty response"}
-					</p>
-					<button
-						type="button"
-						className="btn-outline mt-2 text-sm"
-						onClick={() => refetch()}
-					>
-						Try again
-					</button>
-				</div>
-			</div>
-		);
-	}
-	if (data.enabled_hosts === 0) {
-		return (
-			<div className="space-y-6">
-				{header}
-				<div className={`rounded-md border p-4 ${TONE_CLASSES.info}`}>
-					<p className="text-sm font-medium">
-						The security watchdog is not on for any host yet
-					</p>
-					<p className="mt-1 text-sm">
-						Open a host, go to its Security tab and turn the watchdog on. Each
-						watched host then shows here with its status and risk score.
-					</p>
-				</div>
-			</div>
-		);
-	}
-
 	const options = postureFilterOptions(data.postures);
 	const filtered = postureFilter !== "" || text.trim() !== "";
 
 	return (
 		<div className="space-y-6">
-			{header}
-			<SummaryTiles data={data} />
-
 			{result && (
 				<CheckNowResults
 					result={result}
@@ -293,7 +321,7 @@ export default function Security() {
 							<select
 								id="security-filter-status"
 								value={postureFilter}
-								onChange={(e) => setPostureFilter(e.target.value)}
+								onChange={(e) => onPostureFilter(e.target.value)}
 								className="w-full appearance-none rounded-lg border border-secondary-300 bg-white py-2 pl-3 pr-8 text-sm text-secondary-900 focus:border-primary-500 focus:ring-2 focus:ring-primary-500 dark:border-secondary-600 dark:bg-secondary-800 dark:text-white"
 							>
 								<option value="">All statuses</option>
@@ -333,6 +361,179 @@ export default function Security() {
 					/>
 				)}
 			</Card>
+		</div>
+	);
+}
+
+function Investigate({ canManage }) {
+	return (
+		<div className="space-y-6">
+			<SecurityAsk />
+			<FleetPatchPriorityCard />
+			<SecurityAiCard canManage={canManage} />
+		</div>
+	);
+}
+
+function SettingsTab({ canManage, canManageSettings }) {
+	return (
+		<div className="space-y-6">
+			<BulkHostSettings canManage={canManage} />
+			{canManageSettings && (
+				<>
+					<div>
+						<h2 className="text-lg font-semibold text-secondary-900 dark:text-white">
+							Settings for every host
+						</h2>
+						<p className="mt-1 text-sm text-secondary-600 dark:text-secondary-300">
+							Extra config files to watch, and how risk scores and baselines are
+							worked out. Also in Settings &gt; Security watchdog.
+						</p>
+					</div>
+					<GlobalSecuritySettings />
+				</>
+			)}
+		</div>
+	);
+}
+
+// Security is the sidebar Security page: an overview with charts, every
+// watched host in one sortable table with check now, the ask and AI tools,
+// and the watchdog settings for many hosts at once.
+export default function Security() {
+	const { canManageHosts, canManageSettings } = useAuth();
+	const canManage = canManageHosts();
+	const [searchParams, setSearchParams] = useSearchParams();
+	const urlTab = searchParams.get("tab");
+	const tab = SECURITY_TABS.some((t) => t.id === urlTab) ? urlTab : DEFAULT_TAB;
+	const [days, setDays] = useState(SUMMARY_DAYS);
+	const [postureFilter, setPostureFilter] = useState("");
+
+	const setTab = (id) =>
+		setSearchParams(
+			(prev) => {
+				const next = new URLSearchParams(prev);
+				next.set("tab", id);
+				return next;
+			},
+			{ replace: true },
+		);
+
+	const { data, isLoading, error, refetch, isFetching } = useQuery({
+		queryKey: securitySummaryKey(days),
+		queryFn: () => securityAPI.getSummary(days).then((res) => res.data),
+		placeholderData: keepPreviousData,
+		refetchInterval: 60_000,
+	});
+
+	const header = (
+		<div>
+			<h1 className="text-2xl font-semibold text-secondary-900 dark:text-white">
+				Security
+			</h1>
+			<p className="mt-1 text-sm text-secondary-600 dark:text-white">
+				The security watchdog on every host where it is turned on
+			</p>
+		</div>
+	);
+
+	const tabs = (
+		<div className="overflow-x-auto border-b border-secondary-200 scrollbar-hide dark:border-secondary-600">
+			<nav
+				className="-mb-px flex space-x-4 px-4 sm:space-x-8"
+				aria-label="Tabs"
+			>
+				{SECURITY_TABS.map((t) => {
+					const Icon = t.icon;
+					const active = tab === t.id;
+					return (
+						<button
+							key={t.id}
+							type="button"
+							aria-current={active ? "page" : undefined}
+							onClick={() => setTab(t.id)}
+							className={`${
+								active
+									? "border-primary-500 text-primary-600 dark:text-primary-400"
+									: "border-transparent text-secondary-500 hover:border-secondary-300 hover:text-secondary-700 dark:text-white dark:hover:text-primary-400"
+							} flex items-center whitespace-nowrap border-b-2 px-1 py-4 text-sm font-medium`}
+						>
+							<Icon className="mr-2 h-4 w-4" />
+							{t.label}
+						</button>
+					);
+				})}
+			</nav>
+		</div>
+	);
+
+	// Settings and Investigate do not need the summary, so they work even
+	// when it is loading, failed, or no host is watched yet.
+	let content;
+	if (tab === "settings") {
+		content = (
+			<SettingsTab
+				canManage={canManage}
+				canManageSettings={canManageSettings()}
+			/>
+		);
+	} else if (tab === "investigate") {
+		content = <Investigate canManage={canManage} />;
+	} else if (isLoading) {
+		content = (
+			<div className="flex items-center gap-2 p-6 text-sm text-secondary-500 dark:text-secondary-300">
+				<RefreshCw className="h-4 w-4 animate-spin" />
+				Loading security status…
+			</div>
+		);
+	} else if (error || !data) {
+		content = (
+			<div className={`rounded-md border p-4 ${TONE_CLASSES.bad}`}>
+				<p className="text-sm">
+					Could not load security status:{" "}
+					{error ? formatError(error) : "empty response"}
+				</p>
+				<button
+					type="button"
+					className="btn-outline mt-2 text-sm"
+					onClick={() => refetch()}
+				>
+					Try again
+				</button>
+			</div>
+		);
+	} else if (data.enabled_hosts === 0) {
+		content = <NotWatching onSettings={() => setTab("settings")} />;
+	} else if (tab === "hosts") {
+		content = (
+			<HostsTab
+				data={data}
+				canManage={canManage}
+				isFetching={isFetching}
+				postureFilter={postureFilter}
+				onPostureFilter={setPostureFilter}
+			/>
+		);
+	} else {
+		content = (
+			<Overview
+				data={data}
+				days={days}
+				onDays={setDays}
+				isFetching={isFetching}
+				onPosture={(p) => {
+					setPostureFilter(p);
+					setTab("hosts");
+				}}
+			/>
+		);
+	}
+
+	return (
+		<div className="space-y-6">
+			{header}
+			{tabs}
+			{content}
 		</div>
 	);
 }

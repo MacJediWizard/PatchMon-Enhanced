@@ -11,7 +11,7 @@ import (
 // text parsers are in auditfields_linux.go.
 
 // auditOurKeys are the keys the Linux agent reads.
-var auditOurKeys = []string{AuditKeyPrivesc, AuditKeySu, AuditKeyFile, AuditKeyPerm, AuditKeyTmpExec}
+var auditOurKeys = []string{AuditKeyPrivesc, AuditKeySu, AuditKeyFile, AuditKeyPerm, AuditKeyTmpExec, AuditKeyPkg, AuditKeyPkgInfo}
 
 // Audit architecture codes (the SYSCALL record's arch= field).
 const (

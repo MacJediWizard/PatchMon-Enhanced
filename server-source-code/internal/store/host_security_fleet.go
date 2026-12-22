@@ -21,20 +21,23 @@ var FleetSecurityDays = []int{7, 30, 90}
 
 // FleetSecuritySummary is the Insights tab and dashboard card data.
 type FleetSecuritySummary struct {
-	TotalHosts     int                     `json:"total_hosts"`
-	EnabledHosts   int                     `json:"enabled_hosts"`
-	Postures       map[string]int          `json:"postures"` // shown posture -> host count
-	CoverageOK     int                     `json:"coverage_ok"`
-	CoverageTotal  int                     `json:"coverage_total"`
-	OpenEvents     int                     `json:"open_events"`
-	CriticalEvents int                     `json:"critical_events"`
-	Hosts          []FleetSecurityHost     `json:"hosts"`
-	Events         []FleetSecurityEvent    `json:"events"`
-	Trend          []FleetSecurityTrendRow `json:"trend"`
-	Incidents      []SecurityIncident      `json:"incidents"` // open, then closed within the range
-	Attackers      []FleetAttacker         `json:"attackers"` // failing on several hosts in the last day
-	Days           int                     `json:"days"`
-	Bucket         string                  `json:"bucket"` // hour or day
+	TotalHosts     int            `json:"total_hosts"`
+	EnabledHosts   int            `json:"enabled_hosts"`
+	Postures       map[string]int `json:"postures"` // shown posture -> host count
+	CoverageOK     int            `json:"coverage_ok"`
+	CoverageTotal  int            `json:"coverage_total"`
+	OpenEvents     int            `json:"open_events"`
+	CriticalEvents int            `json:"critical_events"`
+	// OpenBreakdown counts every open event by type and severity; Events
+	// holds only the newest few.
+	OpenBreakdown []SecurityOpenCount     `json:"open_breakdown"`
+	Hosts         []FleetSecurityHost     `json:"hosts"`
+	Events        []FleetSecurityEvent    `json:"events"`
+	Trend         []FleetSecurityTrendRow `json:"trend"`
+	Incidents     []SecurityIncident      `json:"incidents"` // open, then closed within the range
+	Attackers     []FleetAttacker         `json:"attackers"` // failing on several hosts in the last day
+	Days          int                     `json:"days"`
+	Bucket        string                  `json:"bucket"` // hour or day
 }
 
 // FleetSecurityHost is one host in the summary.
@@ -213,6 +216,15 @@ func (s *SecurityStore) FleetSummary(ctx context.Context, days int, now time.Tim
 		out.CoverageTotal += total
 		out.OpenEvents += view.OpenEvents
 		out.CriticalEvents += view.CriticalEvents
+	}
+
+	breakdown, err := q.CountFleetOpenSecurityEvents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out.OpenBreakdown = make([]SecurityOpenCount, 0, len(breakdown))
+	for _, c := range breakdown {
+		out.OpenBreakdown = append(out.OpenBreakdown, SecurityOpenCount{Type: c.Type, Severity: c.Severity, Events: int(c.Events)})
 	}
 
 	events, err := q.ListFleetOpenSecurityEvents(ctx, fleetSecurityEvents)

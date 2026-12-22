@@ -43,7 +43,7 @@ func TestAuditRulesUseOnlyPatchMonKeys(t *testing.T) {
 			t.Fatalf("unexpected rule %q", line)
 		}
 	}
-	want := []string{AuditKeyPrivesc, AuditKeySu, AuditKeyFile, AuditKeyPerm, AuditKeyTmpExec}
+	want := []string{AuditKeyPrivesc, AuditKeySu, AuditKeyFile, AuditKeyPerm, AuditKeyTmpExec, AuditKeyPkg, AuditKeyPkgInfo}
 	if len(keys) != len(want) {
 		t.Fatalf("keys %v", keys)
 	}

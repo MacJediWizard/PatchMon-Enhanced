@@ -91,6 +91,7 @@ var (
 var limitingCodes = map[string]bool{
 	"far_watchdog_off": true, "far_not_monitored": true, "far_ambiguous": true,
 	"far_loopback_only": true, "far_nothing": true, "far_no_listener_data": true,
+	"pkg_unproven": true,
 }
 
 // persistence kind words: singular, plural.
@@ -244,6 +245,8 @@ func renderFact(code string, p map[string]string) string {
 		return "Programs named " + p["comm"] + " have " + p["n"] + " destination ports in this host's known-good list."
 	case "pkg_updated":
 		return "Package " + p["pkg"] + " was updated around the time this was first seen."
+	case "pkg_unproven":
+		return "Package " + p["pkg"] + " was updated around then, but neither the file's content nor the audit log shows the package wrote this file."
 	case "pkg_pending":
 		sec := ""
 		if p["security"] == "true" {
@@ -432,6 +435,9 @@ func buildEventFacts(in eventFactInput) ([]SecurityFact, *SecurityFarHost) {
 	if pkg != "" {
 		if b, _ := ev["pkg_updated"].(bool); b {
 			l.add("pkg_updated", map[string]string{"pkg": pkg}, "")
+		}
+		if b, _ := ev["pkg_unproven"].(bool); b {
+			l.add("pkg_unproven", map[string]string{"pkg": pkg}, "")
 		}
 		if p := in.Pending; p != nil {
 			params := map[string]string{"pkg": pkg, "current": p.Current, "available": orUnknown(p.Available)}

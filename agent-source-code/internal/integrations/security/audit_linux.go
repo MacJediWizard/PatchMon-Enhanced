@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -76,6 +78,23 @@ type auditPos struct {
 	// incomplete, so one broken event cannot stall the reader.
 	Held    bool      `json:"held,omitempty"`
 	SavedAt time.Time `json:"saved_at"`
+	// PkgProcs are the dpkg runs and the maintainer scripts they started,
+	// by pid, carried over so a script started in one read is known in the
+	// next.
+	PkgProcs map[int]pkgProc `json:"pkg_procs,omitempty"`
+	// EditedScripts are the maintainer scripts in /var/lib/dpkg/info that
+	// something other than dpkg wrote, with when, kept until dpkg writes
+	// them again: a run of one is not taken as a package update.
+	EditedScripts map[string]int64 `json:"edited_scripts,omitempty"`
+	// EditedOverflow: more scripts were edited than EditedScripts keeps,
+	// so every run of one is taken as edited. It stays set until this
+	// file is removed.
+	EditedOverflow bool `json:"edited_overflow,omitempty"`
+	// Boot is when the host booted by the wall clock (now less uptime) at
+	// the last read. PkgProcs times are wall clock times, checked against
+	// process start times from /proc: when Boot moves (the clock was set,
+	// or the host rebooted), they no longer compare and are dropped.
+	Boot float64 `json:"boot,omitempty"`
 }
 
 // auditBatch is one read of the audit log, shared by the checks of a report.
@@ -139,6 +158,15 @@ func (h *procHost) auditRead(ctx context.Context, check, logPath string, salt []
 		return b
 	}
 	b := &auditBatch{from: saved.logPos, taken: map[string]bool{check: true}, tally: h.newAuditTally(salt)}
+	b.tally.pkg = maps.Clone(saved.PkgProcs)
+	if b.tally.pkg == nil {
+		b.tally.pkg = map[int]pkgProc{}
+	}
+	b.tally.edited = maps.Clone(saved.EditedScripts)
+	if b.tally.edited == nil {
+		b.tally.edited = map[string]int64{}
+	}
+	b.tally.editedOver = saved.EditedOverflow
 	h.auditBatch = b
 	b.loaded, b.known = h.auditKeysLoaded(ctx)
 	b.tally.rulesVersion = h.auditRulesVersion(b.loaded, b.known)
@@ -147,6 +175,7 @@ func (h *procHost) auditRead(ctx context.Context, check, logPath string, salt []
 	if saved.Path != logPath || h.now().Sub(saved.SavedAt) > authStaleAfter {
 		// First run, a moved log or a long pause: start from the end.
 		next, b.err = h.logEnd(logPath)
+		b.tally.saveEdited(&b.next)
 	} else {
 		held := int64(-1)
 		if saved.Held {
@@ -158,10 +187,110 @@ func (h *procHost) auditRead(ctx context.Context, check, logPath string, salt []
 				next = h.logPosAt(next.Path, fileID{ino: next.Inode, born: next.Born}, off)
 				b.next.Held = true
 			}
+			// Package attribution needs the wall clock and /proc to agree
+			// on when processes started; without that no write is marked.
+			if boot, ok := h.bootTime(); ok {
+				if saved.Boot != 0 && math.Abs(boot-saved.Boot) > bootDrift {
+					b.tally.pkg = map[int]pkgProc{}
+					b.tally.noteEdits()
+				} else {
+					b.tally.attribute()
+				}
+				b.next.Boot = boot
+			} else {
+				b.tally.pkg = map[int]pkgProc{}
+				b.tally.noteEdits()
+			}
+			b.next.PkgProcs = b.tally.pkgProcs()
+			b.tally.saveEdited(&b.next)
+			b.tally.localPkgs = b.tally.infoWritten() || b.tally.checkLocalPkgs(ctx)
 		}
 	}
 	b.next.logPos = next
 	return b
+}
+
+// bootDrift is how far the boot time may move between reads before the
+// carried package processes are dropped: NTP slews the clock by well under
+// this between reads; a step or a reboot moves it more.
+const bootDrift = 1.0
+
+// bootTime is when the host booted by the wall clock: now less uptime.
+func (h *procHost) bootTime() (float64, bool) {
+	up, ok := h.uptime()
+	if !ok {
+		return 0, false
+	}
+	return float64(h.now().UnixNano())/1e9 - up, true
+}
+
+// checkLocalPkgs reports whether a watched file in this read was written
+// by dpkg, or one of its scripts, for a package version no apt source
+// offers. dpkg's own writes and its scripts' are the only ones checked:
+// the server takes no other package program's writes as an update.
+//
+// A script's package comes from its path, a dpkg write's from the file's
+// owner; their installed versions are checked. Writes with no known
+// package (a script path with no package name, a file no package owns) leave dpkg.log
+// to account for them, from when their dpkg run started.
+func (t *auditTally) checkLocalPkgs(ctx context.Context) bool {
+	watched := auditWatches(AuditKeyFile)
+	var q localPkgQuery
+	var since int64 // the earliest start of a run with an unknown package
+	found := false
+	for _, e := range t.done {
+		if !slices.Contains(e.keys, AuditKeyFile) {
+			continue
+		}
+		at := e.at
+		if at == 0 {
+			at = t.h.now().Unix()
+		}
+		switch {
+		case e.pkgOp:
+			start := e.pkgRoot
+			if start == 0 || start > at {
+				start = at - pkgProcTTL
+			}
+			if e.pkgName != "" {
+				q.Pkgs = append(q.Pkgs, e.pkgName)
+				// A second of slack: log times have whole seconds.
+				q.PkgsSince = earliest(q.PkgsSince, time.Unix(start-1, 0))
+			} else if since == 0 || start < since {
+				since = start
+			}
+		case dpkgExes[e.exe]:
+			// dpkg writes foo.dpkg-new and renames it over foo.
+			if p := e.watchedPathStrict(watched); p != "" {
+				q.Paths = append(q.Paths, cmp.Or(pkgTempBase(p), p))
+			} else {
+				q.Paths = append(q.Paths, "")
+			}
+			// dpkg logs a package's line as it starts unpacking it.
+			if start := at - pkgProcTTL; q.PathsSince.IsZero() || start < q.PathsSince.Unix() {
+				q.PathsSince = time.Unix(start-1, 0)
+			}
+		default:
+			continue
+		}
+		found = true
+	}
+	if !found {
+		return false
+	}
+	c, ok := t.h.pkgs.(localPkgChecker)
+	if !ok {
+		return false
+	}
+	if since != 0 {
+		// A second of slack: log times have whole seconds.
+		q.Since = time.Unix(since-1, 0)
+	}
+	slices.Sort(q.Pkgs)
+	q.Pkgs = slices.Compact(q.Pkgs)
+	slices.Sort(q.Paths)
+	q.Paths = slices.Compact(q.Paths)
+	return c.LocalPkgs(ctx, q)
 }
 
 func (h *procHost) saveAuditPos(p auditPos) error {
@@ -192,9 +321,11 @@ func (h *procHost) auditLogPath() string {
 }
 
 // auditRulesVersion is the version of the PatchMon audit rules in force:
-// the installed rules file's header version, lowered to 1 when the loaded
-// rules lack the version 2 keys (the file was replaced but not loaded yet).
-// Without a rules file, the loaded keys decide. 0 means unknown.
+// the installed rules file's header version, lowered to what the loaded
+// keys show when the file was replaced but not loaded yet (no pm_pkginfo
+// rule means at most 3, no pm_pkg rules at most 2, no pm_su or pm_perm
+// rules 1). Without a rules
+// file, the loaded keys decide. 0 means unknown.
 func (h *procHost) auditRulesVersion(loaded map[string]bool, known bool) int {
 	v := 0
 	if b, err := os.ReadFile(h.path(AuditRulesFile)); err == nil {
@@ -204,8 +335,14 @@ func (h *procHost) auditRulesVersion(loaded map[string]bool, known bool) int {
 		return v
 	}
 	switch {
+	case loaded[AuditKeyPkgInfo] && loaded[AuditKeyPkg] && loaded[AuditKeySu] && loaded[AuditKeyPerm]:
+		return max(v, 4)
+	case loaded[AuditKeyPkg] && loaded[AuditKeySu] && loaded[AuditKeyPerm]:
+		return 3
 	case loaded[AuditKeySu] && loaded[AuditKeyPerm]:
-		return max(v, 2)
+		// Version 2 rules are loaded, whatever the file says: a newer file
+		// is not loaded yet, an older one was edited by hand.
+		return 2
 	case loaded[AuditKeyPrivesc] || loaded[AuditKeyFile] || loaded[AuditKeyTmpExec]:
 		return 1
 	}
@@ -288,31 +425,48 @@ type auditTally struct {
 	permTracked  bool
 	pending      map[string]*auditEvent // serial -> event awaiting its closing PROCTITLE or EOE record
 	done         []*auditEvent
+	pkg          map[int]pkgProc   // dpkg runs and the scripts they started, by pid
+	edited       map[string]int64  // maintainer scripts written by something other than dpkg (auditPos.EditedScripts)
+	editedOver   bool              // edits were dropped: every script counts as edited (auditPos.EditedOverflow)
 	users        map[string]string // uid -> name
+	// localPkgs: dpkg wrote a watched file and installed a package version
+	// no apt source offers around then, or something other than dpkg wrote
+	// to /var/lib/dpkg/info (FileAccessStats.LocalPkgs).
+	localPkgs bool
 }
 
 // auditEvent is one keyed syscall event. Only the fields below are kept.
 type auditEvent struct {
 	start   int64 // offset of its first line
 	old     bool  // read from the rotated file
+	at      int64 // unix seconds, 0 when unknown
 	keys    []string
 	success bool
 	arch    string // arch= code
 	syscall string // syscall= number
 	sysName string // SYSCALL= name in enriched logs
 	exe     string
+	pid     int
+	ppid    int
+	ses     string // audit session id
 	user    string // login (auid) or real (uid) user name
 	cwd     string
 	paths   []string // PATH record names in item order, made absolute
+	// pkgOp: a dpkg maintainer script started the process (see attribute).
+	pkgOp bool
+	// pkgName is that script's package, "" when its path carries
+	// none; pkgRoot is when its dpkg run started.
+	pkgName string
+	pkgRoot int64
 }
 
 func (h *procHost) newAuditTally(salt []byte) *auditTally {
-	return &auditTally{h: h, salt: salt, pending: map[string]*auditEvent{}, users: map[string]string{}}
+	return &auditTally{h: h, salt: salt, pending: map[string]*auditEvent{}, users: map[string]string{}, edited: map[string]int64{}}
 }
 
 // line handles one audit.log line.
 func (t *auditTally) line(s string, off int64, old bool) {
-	typ, serial, body, ok := splitAuditLine(s)
+	typ, serial, body, sec, ok := splitAuditLine(s)
 	if !ok {
 		return
 	}
@@ -323,9 +477,9 @@ func (t *auditTally) line(s string, off int64, old bool) {
 		if len(keys) == 0 {
 			return
 		}
-		t.pending[serial] = &auditEvent{start: off, old: old, keys: keys, success: f["success"] == "yes",
+		t.pending[serial] = &auditEvent{start: off, old: old, at: sec, keys: keys, success: f["success"] == "yes",
 			arch: f["arch"], syscall: f["syscall"], sysName: auditString(f["SYSCALL"]),
-			exe: auditString(f["exe"]), user: t.userOf(f)}
+			exe: auditString(f["exe"]), pid: atoiOr0(f["pid"]), ppid: atoiOr0(f["ppid"]), ses: f["ses"], user: t.userOf(f)}
 	case "CWD":
 		if e := t.pending[serial]; e != nil {
 			e.cwd = auditString(auditFields(body)["cwd"])
@@ -397,7 +551,8 @@ func (t *auditTally) data(check string) any {
 		}
 		return st
 	case FileAccess:
-		st := FileAccessStats{Hits: t.fileHits(), RulesVersion: t.rulesVersion}
+		hits, truncated := t.fileHits()
+		st := FileAccessStats{Hits: hits, RulesVersion: t.rulesVersion, LocalPkgs: t.localPkgs, Truncated: truncated}
 		if t.permTracked {
 			st.PermChanges = t.permChanges()
 		}
@@ -407,20 +562,29 @@ func (t *auditTally) data(check string) any {
 	}
 }
 
-func (t *auditTally) fileHits() []FileHit {
-	watched := auditWatches(AuditKeyFile)
+// fileHits groups the pm_file events, and the pm_pkginfo writes dpkg did
+// not make (dpkg's own come with every package install). When there are
+// more than the server takes, the package program writes go last: one of those alone explains
+// a change, so a hit by anything else must not be the one cut. truncated
+// says some were cut.
+func (t *auditTally) fileHits() (hits []FileHit, truncated bool) {
+	watched, info := auditWatches(AuditKeyFile), []string{dpkgInfoDir}
 	counts := map[FileHit]int{}
 	for _, e := range t.done {
-		if !slices.Contains(e.keys, AuditKeyFile) {
-			continue
+		var p string
+		switch {
+		case slices.Contains(e.keys, AuditKeyFile):
+			// The fallback (no path under a watch) can be a name the caller
+			// used, such as a link in a home folder: alias it like exe.
+			p = aliasHome(e.watchedPath(watched), t.salt)
+		case slices.Contains(e.keys, AuditKeyPkgInfo) && !dpkgExes[e.exe]:
+			p = e.watchedPathStrict(info)
 		}
-		// The fallback (no path under a watch) can be a name the caller
-		// used, such as a link in a home folder: alias it like exe.
-		p := aliasHome(e.watchedPath(watched), t.salt)
 		if p == "" {
 			continue
 		}
-		counts[FileHit{Path: p, Exe: cleanString(aliasHome(e.exe, t.salt)), User: t.hash(e.user), Op: syscallOp(e.arch, e.syscall, e.sysName)}]++
+		counts[FileHit{Path: p, Exe: cleanString(aliasHome(e.exe, t.salt)), User: t.hash(e.user), Op: syscallOp(e.arch, e.syscall, e.sysName),
+			PkgOp: e.pkgOp}]++
 	}
 	out := make([]FileHit, 0, len(counts))
 	for h, n := range counts {
@@ -428,13 +592,38 @@ func (t *auditTally) fileHits() []FileHit {
 		out = append(out, h)
 	}
 	slices.SortFunc(out, func(a, b FileHit) int {
-		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Op, b.Op),
-			cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User))
+		return cmp.Or(boolCmp(a.pkgWrite(), b.pkgWrite()), cmp.Compare(b.Count, a.Count), cmp.Compare(a.Path, b.Path), cmp.Compare(a.Op, b.Op),
+			cmp.Compare(a.Exe, b.Exe), cmp.Compare(a.User, b.User), boolCmp(a.PkgOp, b.PkgOp))
 	})
 	if len(out) > auditMaxHits {
-		out = out[:auditMaxHits]
+		return out[:auditMaxHits], true
 	}
-	return out
+	return out, false
+}
+
+// pkgWriterExes are the package programs whose writes the server may take
+// as an update (its pkgWriterPaths); dpkgExes are the ones this agent
+// checks for local packages.
+var (
+	dpkgExes      = map[string]bool{"/usr/bin/dpkg": true, "/bin/dpkg": true}
+	pkgWriterExes = map[string]bool{
+		"/usr/bin/dpkg": true, "/bin/dpkg": true, "/usr/bin/pacman": true,
+		"/sbin/apk": true, "/usr/sbin/apk": true,
+	}
+)
+
+// pkgWrite: a package program, or a dpkg script, made the change.
+func (h FileHit) pkgWrite() bool { return h.PkgOp || pkgWriterExes[h.Exe] }
+
+// boolCmp orders false before true.
+func boolCmp(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
 }
 
 // permChanges groups the pm_perm events: mode, owner and extended

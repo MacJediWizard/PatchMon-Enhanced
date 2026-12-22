@@ -1,7 +1,7 @@
 // The PatchMon audit rules, exactly as in docs/security-audit-rules.md and the
 // agent. A test keeps this copy and the docs in step.
 export const AUDIT_RULES = `## PatchMon security watchdog: built-in audit rules.
-## PatchMon audit rules version 2
+## PatchMon audit rules version 4
 ## The PatchMon agent reads only events tagged with the pm_* keys below.
 
 ## Privilege escalation: each run of sudo, pkexec or su
@@ -33,6 +33,20 @@ export const AUDIT_RULES = `## PatchMon security watchdog: built-in audit rules.
 -w /tmp -p x -k pm_tmpexec
 -w /var/tmp -p x -k pm_tmpexec
 -w /dev/shm -p x -k pm_tmpexec
+
+## dpkg and the maintainer scripts and helpers it runs, so a Debian
+## package update that rewrites PAM or sshd_config is told apart from a
+## person doing it
+-w /usr/bin/dpkg -p x -k pm_pkg
+-w /var/lib/dpkg -p x -k pm_pkg
+-w /usr/sbin/pam-auth-update -p x -k pm_pkg
+-w /usr/bin/ucf -p x -k pm_pkg
+
+## Writes to the maintainer scripts and file lists dpkg keeps in
+## /var/lib/dpkg/info, so a script edited to run something else at the
+## next update is seen (the folder above is watched, as it loads on hosts
+## without dpkg)
+-w /var/lib/dpkg -p wa -k pm_pkginfo
 `;
 
 export const AUDIT_RULES_PATH = "/etc/audit/rules.d/patchmon.rules";

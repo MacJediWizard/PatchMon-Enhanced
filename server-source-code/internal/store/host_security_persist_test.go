@@ -1009,14 +1009,237 @@ func TestSecurityIngestConfigsPkgExplainsSince(t *testing.T) {
 			{"path": "/etc/ssh/sshd_config", "sha256": sha(c), "pkg": "openssh-server", "pkg_changed_at": at},
 		}, "")
 	}
-	mustIngest(t, ctx, s, host, report(salt, cfg('b', changed)))
+	mustIngest(t, ctx, s, host, report(salt, cfg('b', changed), pkgWrote("/etc/ssh/sshd_config")))
 	if ev := openOfType(t, ctx, d, host, "config_drift"); len(ev) != 0 || !hasCode(t, ctx, d, host, security.CodeDriftByUpdate) {
 		t.Fatalf("update during the outage explains the config: %v %v", ev, factorCodes(t, ctx, d, host))
 	}
 	// An update older than the last confirmation does not.
-	mustIngest(t, ctx, s, host, report(salt, cfg('c', changed)))
+	mustIngest(t, ctx, s, host, report(salt, cfg('c', changed), pkgWrote("/etc/ssh/sshd_config")))
 	if !hasCode(t, ctx, d, host, security.CodeConfigDrift) {
 		t.Fatalf("old update must not explain: %v", factorCodes(t, ctx, d, host))
+	}
+}
+
+// A package change time comes from the host, so for PAM and sshd_config it
+// explains a change only with audit hits showing a package manager's
+// process wrote the file, and nothing else did.
+func TestSecurityIngestGuardedConfigNeedsPkgWrite(t *testing.T) {
+	changed := time.Now().UTC().Add(-2 * time.Hour)
+	cfgOf := func(verified bool, changedAt time.Time) reportOpt {
+		return with(CollectorConfigs, []map[string]any{
+			{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changedAt, "pkg_verified": verified},
+		}, "")
+	}
+	person := map[string]any{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/vim", "op": "write", "count": 1}
+	pkg := map[string]any{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true}
+	other := map[string]any{"path": "/etc/ssh/sshd_config.d/x.conf", "exe": "/usr/bin/vim", "op": "write", "count": 1}
+	ucf := map[string]any{"path": "/etc/ssh/sshd_config.ucf-new", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true}
+	dpkg := map[string]any{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/dpkg", "op": "write", "count": 1}
+	fakeDpkg := map[string]any{"path": "/etc/ssh/sshd_config", "exe": "/tmp/x/dpkg", "op": "write", "count": 1}
+	rpm := map[string]any{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/rpm", "op": "write", "count": 1}
+	dropIn := map[string]any{"path": "/etc/ssh/sshd_config.d/x.conf", "exe": "/usr/bin/cp", "op": "write", "count": 1, "pkg_op": true}
+	pacman := map[string]any{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/pacman", "op": "write", "count": 1}
+	other2 := map[string]any{"path": "/etc/ssh/sshd_config.bak", "exe": "/usr/bin/vim", "op": "write", "count": 1}
+	for _, tc := range []struct {
+		name     string
+		hits     []map[string]any
+		noFA     bool   // the report has no file_access result
+		faStatus string // the file_access status, "ok" when empty
+		drift    bool
+		verified bool           // the agent found the content is what the package shipped
+		fa       map[string]any // more file_access fields
+		oldPkg   bool           // the package changed before the file's last report
+	}{
+		{"no audit hits", nil, false, "", true, false, nil, false},
+		{"no audit collector", nil, true, "", true, false, nil, false},
+		{"a person wrote it", []map[string]any{person}, false, "", true, false, nil, false},
+		{"a package and a person wrote it", []map[string]any{pkg, person}, false, "", true, false, nil, false},
+		{"only a package wrote it", []map[string]any{pkg}, false, "", false, false, nil, false},
+		{"a package wrote it, a person wrote another file", []map[string]any{pkg, other}, false, "", false, false, nil, false},
+		{"ucf wrote the file next to it", []map[string]any{ucf}, false, "", false, false, nil, false},
+		{"ucf wrote the file next to it, a person the file", []map[string]any{ucf, person}, false, "", true, false, nil, false},
+		{"dpkg wrote it", []map[string]any{dpkg}, false, "", false, false, nil, false},
+		{"a program named dpkg outside the system folders", []map[string]any{fakeDpkg}, false, "", true, false, nil, false},
+		{"rpm wrote it (rpm --eval runs any code)", []map[string]any{rpm}, false, "", true, false, nil, false},
+		{"a package wrote only a drop-in", []map[string]any{dropIn}, false, "", true, false, nil, false},
+		{"pacman wrote it (its packages are not checked)", []map[string]any{pacman}, false, "", true, false, nil, false},
+		{"a package wrote it, a person another name beside it", []map[string]any{pkg, other2}, false, "", false, false, nil, false},
+		// A crafted local package, or a read cut short, is no proof.
+		{"only a package wrote it, but a local package was installed", []map[string]any{pkg}, false, "", true, false, map[string]any{"local_pkgs": true}, false},
+		{"only a package wrote it, but the read was cut short", []map[string]any{pkg}, false, "", true, false, map[string]any{"truncated": true}, false},
+		// An agent from before local_pkgs does not check, so its package
+		// writes prove nothing.
+		{"only a package wrote it, an older agent", []map[string]any{pkg}, false, "", true, false, map[string]any{"local_pkgs": nil}, false},
+		{"dpkg wrote it, an older agent", []map[string]any{dpkg}, false, "", true, false, map[string]any{"local_pkgs": nil}, false},
+		// With file_access on, verified content is not enough: the dpkg and
+		// ucf records and apt sources it trusts are root's to rewrite. A
+		// failed or missing read does not fall back to it.
+		{"verified, no audit collector", nil, true, "", true, true, nil, false},
+		{"verified, the audit read failed", nil, false, "error", true, true, nil, false},
+		{"verified, no audit hits", nil, false, "", true, true, nil, false},
+		{"verified, a person wrote it", []map[string]any{person}, false, "", true, true, nil, false},
+		{"verified, a local package was installed", []map[string]any{pkg}, false, "", true, true, map[string]any{"local_pkgs": true}, false},
+		{"verified, only a package wrote it", []map[string]any{pkg}, false, "", false, true, nil, false},
+		// Without file_access (the agent cannot run it), verified content
+		// is the proof...
+		{"verified, file_access unsupported", nil, false, "unsupported", false, true, nil, false},
+		{"not verified, file_access unsupported", nil, false, "unsupported", true, false, nil, false},
+		// ...but still the package window: putting the shipped file back
+		// with no update (undoing hardening) drifts.
+		{"verified, the package did not change", nil, false, "unsupported", true, true, nil, true},
+		{"not verified, the package did not change", []map[string]any{pkg}, false, "", true, false, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, d, s, host := newIngestHost(t)
+			salt := saltID(t, ctx, d, host)
+			mustIngest(t, ctx, s, host, report(salt))
+			persistLearned(t, ctx, d, host)
+			ageKeysAndSeen(t, ctx, d, host, "config", CollectorConfigs, 3*time.Hour)
+			hits := tc.hits
+			if hits == nil {
+				hits = []map[string]any{}
+			}
+			fa := map[string]any{"hits": hits, "local_pkgs": false}
+			for k, v := range tc.fa {
+				fa[k] = v
+			}
+			at := changed
+			if tc.oldPkg {
+				at = changed.Add(-48 * time.Hour)
+			}
+			rep := report(salt, cfgOf(tc.verified, at), with(CollectorFileAccess, fa, ""))
+			if tc.faStatus != "" {
+				c := rep.Collectors[CollectorFileAccess]
+				c.Status = tc.faStatus
+				rep.Collectors[CollectorFileAccess] = c
+			}
+			if tc.noFA {
+				delete(rep.Collectors, CollectorFileAccess)
+			}
+			mustIngest(t, ctx, s, host, rep)
+			if got := len(openOfType(t, ctx, d, host, "config_drift")) == 1; got != tc.drift {
+				t.Fatalf("config_drift open %v, want %v (%v)", got, tc.drift, factorCodes(t, ctx, d, host))
+			}
+			if !tc.drift && !hasCode(t, ctx, d, host, security.CodeDriftByUpdate) {
+				t.Fatalf("explained drift not marked: %v", factorCodes(t, ctx, d, host))
+			}
+		})
+	}
+}
+
+// A package that legitimately updated one of its files does not make an
+// unproven change to its sshd_config look like the update: the score
+// counts it as drift and the event is not marked pkg_updated.
+func TestSecurityIngestUnprovenDriftNotUpdate(t *testing.T) {
+	ctx, d, s, host := newIngestHost(t)
+	salt := saltID(t, ctx, d, host)
+	mustIngest(t, ctx, s, host, report(salt, with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "sha256": testSHA, "pkg": "openssh-server"},
+		{"path": "/etc/ssh/moduli", "sha256": sha('d'), "pkg": "openssh-server"},
+	}, "")))
+	persistLearned(t, ctx, d, host)
+	ageKeysAndSeen(t, ctx, d, host, "config", CollectorConfigs, 3*time.Hour)
+	changed := time.Now().UTC().Add(-2 * time.Hour)
+	cfg := with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changed},
+		{"path": "/etc/ssh/moduli", "sha256": sha('c'), "pkg": "openssh-server", "pkg_changed_at": changed},
+	}, "")
+	fa := with(CollectorFileAccess, map[string]any{"hits": []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "exe": "/usr/bin/vim", "op": "write", "count": 1},
+	}}, "")
+	mustIngest(t, ctx, s, host, report(salt, cfg, fa))
+	if !hasCode(t, ctx, d, host, security.CodeConfigDrift) {
+		t.Fatalf("unproven change scored as an update: %v", factorCodes(t, ctx, d, host))
+	}
+	if !hasCode(t, ctx, d, host, security.CodeDriftByUpdate) {
+		t.Fatalf("the proven file is not marked an update: %v", factorCodes(t, ctx, d, host))
+	}
+	_, ev := eventEvidence(t, ctx, d, host, "cfg:"+host+":/etc/ssh/sshd_config")
+	if ev["pkg_updated"] == true || ev["pkg_unproven"] != true {
+		t.Fatalf("evidence %v", ev)
+	}
+	if n := len(openOfType(t, ctx, d, host, "config_drift")); n != 1 {
+		t.Fatalf("%d config_drift events, want 1", n)
+	}
+}
+
+// RPM hosts get no audit attribution: an update rewriting PAM raises a
+// sensitive-file alert, whether a scriptlet's helper or rpm itself wrote
+// it. config_drift opens unless rpm verified the content (the digest in a
+// package signed by an imported key), which is the proof there even with
+// file_access on. The same claim from a dpkg host, or one that does not
+// say which database checked it, needs the audit proof.
+func TestSecurityIngestRPMPamUpdateAlerts(t *testing.T) {
+	changed := time.Now().UTC().Add(-2 * time.Hour)
+	cfg := with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/pam.d/system-auth", "sha256": sha('b'), "pkg": "authselect", "pkg_changed_at": changed},
+	}, "")
+	verified := with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/pam.d/system-auth", "sha256": sha('b'), "pkg": "authselect", "pkg_changed_at": changed, "pkg_verified": true},
+	}, "")
+	verifiedBy := func(db string) reportOpt {
+		c := map[string]any{"path": "/etc/pam.d/system-auth", "sha256": sha('b'), "pkg": "authselect", "pkg_changed_at": changed, "pkg_verified": true}
+		if db != "" {
+			c["pkg_db"] = db
+		}
+		return with(CollectorConfigs, []map[string]any{c}, "")
+	}
+	for _, exe := range []string{"/usr/bin/authselect", "/usr/bin/rpm", "/usr/bin/dnf", "verified", "verified by rpm", "verified by dpkg"} {
+		t.Run(exe, func(t *testing.T) {
+			ctx, d, s, host := newIngestHost(t)
+			salt := saltID(t, ctx, d, host)
+			mustIngest(t, ctx, s, host, report(salt))
+			persistLearned(t, ctx, d, host)
+			ageKeysAndSeen(t, ctx, d, host, "config", CollectorConfigs, 3*time.Hour)
+			c, want := cfg, 1
+			switch exe {
+			case "verified":
+				c, exe = verified, "/usr/bin/rpm"
+			case "verified by rpm":
+				c, exe, want = verifiedBy("rpm"), "/usr/bin/rpm", 0
+			case "verified by dpkg":
+				c, exe = verifiedBy("dpkg"), "/usr/bin/rpm"
+			}
+			hits := []map[string]any{{"path": "/etc/pam.d/system-auth", "exe": exe, "op": "write", "count": 1}}
+			mustIngest(t, ctx, s, host, report(salt, c, with(CollectorFileAccess, map[string]any{"hits": hits, "local_pkgs": false}, "")))
+			if n := len(openOfType(t, ctx, d, host, "config_drift")); n != want {
+				t.Fatalf("config_drift open %d, want %d (%v)", n, want, factorCodes(t, ctx, d, host))
+			}
+			if n := len(openOfType(t, ctx, d, host, "sensitive_file_change")); n != 1 {
+				t.Fatalf("sensitive_file_change open %d, want 1", n)
+			}
+		})
+	}
+}
+
+// A config the package window guards by itself (not PAM or sshd_config)
+// is still taken in without an alert when its package changed, with or
+// without audit hits.
+func TestSecurityIngestUnguardedConfigPkgWindow(t *testing.T) {
+	changed := time.Now().UTC().Add(-2 * time.Hour)
+	cfg := with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "sha256": sha('a')},
+		{"path": "/etc/sudoers", "sha256": sha('b'), "pkg": "sudo", "pkg_changed_at": changed},
+	}, "")
+	for _, noFA := range []bool{false, true} {
+		t.Run(fmt.Sprintf("file_access absent %v", noFA), func(t *testing.T) {
+			ctx, d, s, host := newIngestHost(t)
+			salt := saltID(t, ctx, d, host)
+			mustIngest(t, ctx, s, host, report(salt))
+			persistLearned(t, ctx, d, host)
+			ageKeysAndSeen(t, ctx, d, host, "config", CollectorConfigs, 3*time.Hour)
+			rep := report(salt, cfg, with(CollectorFileAccess, map[string]any{"hits": []map[string]any{}}, ""))
+			if noFA {
+				delete(rep.Collectors, CollectorFileAccess)
+			}
+			mustIngest(t, ctx, s, host, rep)
+			if n := len(openOfType(t, ctx, d, host, "config_drift")); n != 0 {
+				t.Fatalf("config_drift open %d, want 0 (%v)", n, factorCodes(t, ctx, d, host))
+			}
+			if !hasCode(t, ctx, d, host, security.CodeDriftByUpdate) {
+				t.Fatalf("drift by update not marked: %v", factorCodes(t, ctx, d, host))
+			}
+		})
 	}
 }
 
@@ -1239,7 +1462,7 @@ func TestSecurityIngestSkipsDiffWhenPackageExplained(t *testing.T) {
 	changed := time.Now().UTC().Add(-2 * time.Hour)
 	mustIngest(t, ctx, s, host, report(salt, with(CollectorConfigs, []map[string]any{
 		{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changed, "diff": cronDiff(testSHA)},
-	}, "")))
+	}, ""), pkgWrote("/etc/ssh/sshd_config")))
 	if evs := openOfType(t, ctx, d, host, "config_drift"); len(evs) != 0 {
 		t.Fatalf("update must explain the change: %v", evs)
 	}

@@ -13,7 +13,8 @@ import (
 )
 
 const allKeysLoaded = "-w /usr/bin/sudo -p x -k pm_priv\n-w /usr/bin/su -p x -k pm_su\n-w /etc/passwd -p wa -k pm_file\n" +
-	"-a always,exit -S all -F dir=/etc -F perm=a -F auid>=1000 -F auid!=-1 -F key=pm_perm\n-w /tmp -p x -k pm_tmpexec\n"
+	"-a always,exit -S all -F dir=/etc -F perm=a -F auid>=1000 -F auid!=-1 -F key=pm_perm\n-w /tmp -p x -k pm_tmpexec\n" +
+	"-w /usr/bin/dpkg -p x -k pm_pkg\n-w /var/lib/dpkg -p wa -k pm_pkginfo\n"
 
 // fakeRun answers commands from a table keyed by the command line; a missing
 // entry is a program that is not installed.
@@ -128,7 +129,7 @@ func TestInstallAuditRulesFailures(t *testing.T) {
 		{name: "locked old format", loaded: "No rules\n", answers: map[string]fakeAnswer{
 			"augenrules --load": {}, "auditctl -s": {out: "AUDIT_STATUS: enabled=2 flag=1 pid=412\n"}}, want: "locked until it restarts"},
 		{name: "keys missing", loaded: "-w /usr/bin/sudo -p x -k pm_priv\n", answers: map[string]fakeAnswer{
-			"augenrules --load": {}, "auditctl -s": {out: "enabled 1\n"}}, want: "these keys are not active: pm_su, pm_file, pm_perm, pm_tmpexec"},
+			"augenrules --load": {}, "auditctl -s": {out: "enabled 1\n"}}, want: "these keys are not active: pm_su, pm_file, pm_perm, pm_tmpexec, pm_pkg, pm_pkginfo"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

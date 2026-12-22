@@ -238,7 +238,7 @@ func fileAccessView(f *secFileAccessData) *SecurityFileAccessView {
 	}
 	v := &SecurityFileAccessView{PermChanges: []SecurityFileHitView{}}
 	for _, h := range f.PermChanges {
-		v.PermChanges = append(v.PermChanges, SecurityFileHitView(h))
+		v.PermChanges = append(v.PermChanges, SecurityFileHitView{Path: h.Path, Exe: h.Exe, User: h.User, Op: h.Op, Count: h.Count})
 	}
 	slices.SortStableFunc(v.PermChanges, func(a, b SecurityFileHitView) int { return cmp.Compare(b.Count, a.Count) })
 	return v

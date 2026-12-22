@@ -28,6 +28,42 @@ func (q *Queries) ClearHostSecurityAcceptedHash(ctx context.Context, arg ClearHo
 	return err
 }
 
+const countFleetOpenSecurityEvents = `-- name: CountFleetOpenSecurityEvents :many
+SELECT e.type, e.severity, COUNT(*)::INTEGER AS events
+FROM host_security_events e
+JOIN hosts h ON h.id = e.host_id
+WHERE e.resolved_at IS NULL AND h.security_enabled
+GROUP BY e.type, e.severity
+ORDER BY e.type, e.severity
+`
+
+type CountFleetOpenSecurityEventsRow struct {
+	Type     string `json:"type"`
+	Severity string `json:"severity"`
+	Events   int32  `json:"events"`
+}
+
+// Every open event on hosts whose watchdog is on, counted by type and severity.
+func (q *Queries) CountFleetOpenSecurityEvents(ctx context.Context) ([]CountFleetOpenSecurityEventsRow, error) {
+	rows, err := q.db.Query(ctx, countFleetOpenSecurityEvents)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountFleetOpenSecurityEventsRow
+	for rows.Next() {
+		var i CountFleetOpenSecurityEventsRow
+		if err := rows.Scan(&i.Type, &i.Severity, &i.Events); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countFleetPendingByExposure = `-- name: CountFleetPendingByExposure :one
 SELECT
   (SELECT count(*) FROM hosts h WHERE h.security_enabled AND h.os_type NOT ILIKE 'windows%'
@@ -2219,6 +2255,63 @@ func (q *Queries) ListHostSecurityReports(ctx context.Context, arg ListHostSecur
 	return items, nil
 }
 
+const listHostSecuritySettings = `-- name: ListHostSecuritySettings :many
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.os_type, h.agent_version, h.api_id,
+       h.security_enabled, h.security_collectors, h.security_interval_s,
+       COALESCE(h.security_interval_s, (SELECT st.security_interval_s FROM settings st LIMIT 1), 300)::INTEGER AS effective_interval_s,
+       s.last_report_at
+FROM hosts h
+LEFT JOIN host_security_state s ON s.host_id = h.id
+ORDER BY lower(COALESCE(NULLIF(h.friendly_name, ''), h.hostname, h.id)), h.id
+`
+
+type ListHostSecuritySettingsRow struct {
+	HostID             string           `json:"host_id"`
+	FriendlyName       string           `json:"friendly_name"`
+	Hostname           *string          `json:"hostname"`
+	OsType             string           `json:"os_type"`
+	AgentVersion       *string          `json:"agent_version"`
+	ApiID              string           `json:"api_id"`
+	SecurityEnabled    bool             `json:"security_enabled"`
+	SecurityCollectors []byte           `json:"security_collectors"`
+	SecurityIntervalS  *int32           `json:"security_interval_s"`
+	EffectiveIntervalS int32            `json:"effective_interval_s"`
+	LastReportAt       pgtype.Timestamp `json:"last_report_at"`
+}
+
+// Every host's watchdog settings, watchdog on or off, for the bulk settings view.
+func (q *Queries) ListHostSecuritySettings(ctx context.Context) ([]ListHostSecuritySettingsRow, error) {
+	rows, err := q.db.Query(ctx, listHostSecuritySettings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostSecuritySettingsRow
+	for rows.Next() {
+		var i ListHostSecuritySettingsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.OsType,
+			&i.AgentVersion,
+			&i.ApiID,
+			&i.SecurityEnabled,
+			&i.SecurityCollectors,
+			&i.SecurityIntervalS,
+			&i.EffectiveIntervalS,
+			&i.LastReportAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listHostSecurityStates = `-- name: ListHostSecurityStates :many
 SELECT s.host_id, s.last_report_at, s.sample_count, s.phase, s.risk_score, s.posture, s.risk_high_since, s.below_clear_count, s.accepted_hashes, s.expected_salt_id, s.last_factors, s.updated_at, s.latest_detail, s.listener_failures, s.listener_misses, s.anomaly_state, h.friendly_name, h.hostname
 FROM host_security_state s
@@ -2902,6 +2995,51 @@ func (q *Queries) LockHostForSecurityIngest(ctx context.Context, id string) (str
 	row := q.db.QueryRow(ctx, lockHostForSecurityIngest, id)
 	err := row.Scan(&id)
 	return id, err
+}
+
+const lockHostSecuritySettings = `-- name: LockHostSecuritySettings :many
+SELECT h.id AS host_id, h.friendly_name, h.hostname, h.security_enabled, h.security_collectors, h.security_interval_s
+FROM hosts h
+WHERE h.id = ANY($1::TEXT[])
+ORDER BY h.id
+FOR UPDATE
+`
+
+type LockHostSecuritySettingsRow struct {
+	HostID             string  `json:"host_id"`
+	FriendlyName       string  `json:"friendly_name"`
+	Hostname           *string `json:"hostname"`
+	SecurityEnabled    bool    `json:"security_enabled"`
+	SecurityCollectors []byte  `json:"security_collectors"`
+	SecurityIntervalS  *int32  `json:"security_interval_s"`
+}
+
+// The listed hosts' current settings, locked for a bulk change.
+func (q *Queries) LockHostSecuritySettings(ctx context.Context, ids []string) ([]LockHostSecuritySettingsRow, error) {
+	rows, err := q.db.Query(ctx, lockHostSecuritySettings, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockHostSecuritySettingsRow
+	for rows.Next() {
+		var i LockHostSecuritySettingsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.FriendlyName,
+			&i.Hostname,
+			&i.SecurityEnabled,
+			&i.SecurityCollectors,
+			&i.SecurityIntervalS,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const redactHostSecurityPeers = `-- name: RedactHostSecurityPeers :execrows

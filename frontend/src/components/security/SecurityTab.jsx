@@ -51,7 +51,7 @@ import {
 	POSTURES,
 	TONE_CLASSES,
 } from "./securityLabels";
-import { Badge, Card, ProcessChain } from "./ui";
+import { Badge, Card, ProcessChain, Switch } from "./ui";
 import { WatchedFilesCard } from "./WatchedFiles";
 
 // The process explorer is loaded only when a host's tab shows it.
@@ -64,28 +64,6 @@ const AUDITD_INSTALL_WAIT_MS = 6 * 60 * 1000;
 const AUDIT_COLLECTORS = ["privesc", "file_access", "tmp_exec"];
 
 const securityKey = (hostId) => ["host-security", hostId];
-
-function Switch({ checked, onChange, disabled, label }) {
-	return (
-		<button
-			type="button"
-			role="switch"
-			aria-checked={checked}
-			aria-label={label}
-			disabled={disabled}
-			onClick={() => onChange(!checked)}
-			className={`relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${
-				checked ? "bg-primary-600" : "bg-secondary-300 dark:bg-secondary-600"
-			}`}
-		>
-			<span
-				className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-					checked ? "translate-x-4" : "translate-x-0.5"
-				}`}
-			/>
-		</button>
-	);
-}
 
 // checkStatus says what a turned-on check is doing, from the latest report.
 function checkStatus(settings, latest, name) {

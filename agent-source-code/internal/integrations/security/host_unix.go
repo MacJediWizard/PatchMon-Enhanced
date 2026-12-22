@@ -31,11 +31,30 @@ type pkgDB interface {
 	ChangedAt(ctx context.Context, pkg string) *time.Time
 }
 
+// pkgVerifier is a pkgDB that can tell whether a file holds what its
+// package shipped, from a trusted source. sum is the sha256 of the content
+// the caller read; a file that no longer has it is not verified.
+type pkgVerifier interface {
+	// VerifiedBy returns the package database that vouched for the
+	// content (PkgDBDpkg or PkgDBRPM), or "" when it does not check out.
+	VerifiedBy(ctx context.Context, path, pkg, sum string) string
+}
+
 // batchOwner is a pkgDB that can look up many paths in one call. The map
 // holds every path it answered ("" = no package owns it); a path left out
 // was not answered. An error means none of them were.
 type batchOwner interface {
 	Owners(ctx context.Context, paths []string) (map[string]string, error)
+}
+
+// pkgGuardedPath is a file whose package changes the server accepts only
+// with proof: PAM and sshd_config. The same list as the server's
+// pkgGuardedConfig.
+func pkgGuardedPath(p string) bool {
+	if rest, ok := strings.CutPrefix(p, "/etc/pam.d/"); ok {
+		return rest != "" && !strings.Contains(rest, "/")
+	}
+	return p == "/etc/ssh/sshd_config"
 }
 
 // procHost collects on Linux and FreeBSD. Config hashing, SSH login counts
@@ -348,13 +367,17 @@ func (h *procHost) configsCheck(ctx context.Context, env Env) (cs, withDiffs []C
 		prev, had := h.configs[p]
 		h.mu.Unlock()
 		if had && prev.SHA256 == sum {
-			c.Pkg, c.PkgChangedAt = prev.Pkg, prev.PkgChangedAt
+			c.Pkg, c.PkgChangedAt, c.PkgVerified, c.PkgDB = prev.Pkg, prev.PkgChangedAt, prev.PkgVerified, prev.PkgDB
 		} else {
 			// Content changed (or first look): ask the package manager whether a
 			// package update explains it.
 			c.Pkg = h.owner(ctx, p)
 			if c.Pkg != "" && h.pkgs != nil {
 				c.PkgChangedAt = h.pkgs.ChangedAt(ctx, c.Pkg)
+				if v, ok := h.pkgs.(pkgVerifier); ok && pkgGuardedPath(p) {
+					c.PkgDB = v.VerifiedBy(ctx, p, c.Pkg, sum)
+					c.PkgVerified = c.PkgDB != ""
+				}
 			}
 		}
 		current[p] = c

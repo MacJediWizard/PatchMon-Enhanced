@@ -70,7 +70,7 @@ func report(saltID string, opts ...reportOpt) *SecurityReport {
 	r.Collectors[CollectorAuth] = ok(map[string]any{"failures": 0, "successes": 1,
 		"by_source": []map[string]any{{"ip": "10.0.0.5", "failures": 0, "successes": 1}}}, "")
 	r.Collectors[CollectorPrivesc] = ok(map[string]any{"count": 2}, "")
-	r.Collectors[CollectorFileAccess] = ok(map[string]any{"hits": []any{}}, "")
+	r.Collectors[CollectorFileAccess] = ok(map[string]any{"hits": []any{}, "local_pkgs": false}, "")
 	r.Collectors[CollectorTmpExec] = ok(map[string]any{"execs": []any{}}, "")
 	r.Collectors[CollectorListeners] = ok([]map[string]any{
 		{"proto": "tcp", "addr": "0.0.0.0", "port": 22, "proc": "sshd", "pkg": "openssh-server"},
@@ -93,6 +93,15 @@ func with(name string, data any, hash string) reportOpt {
 	return func(r *SecurityReport) {
 		r.Collectors[name] = SecurityCollectorResult{Status: "ok", Hash: hash, Data: raw(data)}
 	}
+}
+
+// pkgWrote is a file_access result showing a process a package manager
+// started writing path: the proof PAM and sshd_config need before a
+// package change is taken into the baseline.
+func pkgWrote(path string) reportOpt {
+	return with(CollectorFileAccess, map[string]any{"hits": []map[string]any{
+		{"path": path, "exe": "/usr/bin/perl", "op": "write", "count": 1, "pkg_op": true},
+	}, "local_pkgs": false}, "")
 }
 
 func saltID(t *testing.T, ctx context.Context, d *database.DB, host string) string {
@@ -239,7 +248,8 @@ func TestSecurityIngestDockerPortsAndPackageUpdatesAreExplained(t *testing.T) {
 		}, "h-lst-3"),
 		with(CollectorConfigs, []map[string]any{
 			{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changed},
-		}, "h-cfg-3"))
+		}, "h-cfg-3"),
+		pkgWrote("/etc/ssh/sshd_config"))
 	res, err := s.Ingest(ctx, host, rep)
 	if err != nil {
 		t.Fatal(err)

@@ -206,6 +206,9 @@ export const securityAPI = {
 	// Scoring and baseline tuning, plus the global check interval.
 	getTuning: () => api.get("/settings/security/tuning"),
 	updateTuning: (tuning) => api.put("/settings/security/tuning", tuning),
+	// Every host's watchdog settings, and changing several hosts at once.
+	listHostSettings: () => api.get("/security/hosts/settings"),
+	bulkUpdateSettings: (body) => api.put("/security/hosts/settings", body),
 };
 
 // Host health checks: what each check finds now, for all hosts or one host.

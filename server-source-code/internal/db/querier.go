@@ -187,6 +187,8 @@ type Querier interface {
 	// Dashboard stats
 	CountDockerHosts(ctx context.Context) (int32, error)
 	CountEnabledHostRepositories(ctx context.Context) (int32, error)
+	// Every open event on hosts whose watchdog is on, counted by type and severity.
+	CountFleetOpenSecurityEvents(ctx context.Context) ([]CountFleetOpenSecurityEventsRow, error)
 	// Watchdog hosts with no listener rows, and pending updates on watchdog hosts.
 	CountFleetPendingByExposure(ctx context.Context) (CountFleetPendingByExposureRow, error)
 	CountHostBaselineKeysByKind(ctx context.Context, arg CountHostBaselineKeysByKindParams) (int32, error)
@@ -756,6 +758,8 @@ type Querier interface {
 	// with the latest report's check statuses.
 	ListHostSecurityMonitorRows(ctx context.Context) ([]ListHostSecurityMonitorRowsRow, error)
 	ListHostSecurityReports(ctx context.Context, arg ListHostSecurityReportsParams) ([]HostSecurityReport, error)
+	// Every host's watchdog settings, watchdog on or off, for the bulk settings view.
+	ListHostSecuritySettings(ctx context.Context) ([]ListHostSecuritySettingsRow, error)
 	ListHostSecurityStates(ctx context.Context) ([]ListHostSecurityStatesRow, error)
 	ListHostSecurityUpdatePackageNames(ctx context.Context, hostID string) ([]string, error)
 	ListHosts(ctx context.Context) ([]Host, error)
@@ -866,6 +870,8 @@ type Querier interface {
 	LockAdminSet(ctx context.Context) error
 	// Serialises reports from one host so baselines are updated one at a time.
 	LockHostForSecurityIngest(ctx context.Context, id string) (string, error)
+	// The listed hosts' current settings, locked for a bulk change.
+	LockHostSecuritySettings(ctx context.Context, ids []string) ([]LockHostSecuritySettingsRow, error)
 	LockPatchRunStatus(ctx context.Context, arg LockPatchRunStatusParams) (LockPatchRunStatusRow, error)
 	LockUserForApiTokens(ctx context.Context, id string) (string, error)
 	LockUserForMobileDevices(ctx context.Context, id string) (string, error)

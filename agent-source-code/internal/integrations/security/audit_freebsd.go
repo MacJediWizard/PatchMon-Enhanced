@@ -814,7 +814,7 @@ func (t *bsmTally) data(check string) any {
 			perms := t.fileHits(t.perms)
 			st.PermChanges = make([]PermChange, len(perms))
 			for i, h := range perms {
-				st.PermChanges[i] = PermChange(h)
+				st.PermChanges[i] = PermChange{Path: h.Path, Exe: h.Exe, User: h.User, Op: h.Op, Count: h.Count}
 			}
 		}
 		return st

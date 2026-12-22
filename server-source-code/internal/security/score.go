@@ -128,6 +128,10 @@ func Loopback(addr string) bool {
 type ConfigChange struct {
 	Path string
 	Pkg  string // owning package, "" if unknown
+	// Unproven: the package changed, but neither the file's content nor
+	// the audit log shows the package wrote this file (PAM, sshd_config).
+	// The change is drift even though Pkg is in UpdatedPackages.
+	Unproven bool
 }
 
 // SetuidChange is a privileged (setuid, setgid or file-capability) program
@@ -521,7 +525,7 @@ func Score(in Input) (risk int, factors []Factor) {
 			continue
 		}
 		seen[c.Path] = true
-		if c.Pkg != "" && in.Context.UpdatedPackages[c.Pkg] {
+		if c.Pkg != "" && !c.Unproven && in.Context.UpdatedPackages[c.Pkg] {
 			explained = append(explained, c.Path)
 			continue
 		}

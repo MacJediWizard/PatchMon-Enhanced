@@ -250,14 +250,25 @@ func TestIngestAnnotatesPkgUpdated(t *testing.T) {
 	connectionsLearned(t, ctx, d, host)
 
 	// The package that owns a watched config changed in this report window,
-	// so the new connection from a program in that package is marked.
+	// but nothing shows it wrote sshd_config: the package is not taken as
+	// updated, so the new connection is not marked.
 	changed := time.Now().UTC()
 	p := peer("nc", "93.184.216.34", 4444, 40003)
 	p["pkg"] = "openssh-server"
 	rep := report(salt, conns(p), with(CollectorConfigs, []map[string]any{
-		{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changed},
+		{"path": "/etc/ssh/sshd_config", "sha256": sha('c'), "pkg": "openssh-server", "pkg_changed_at": changed},
 	}, ""))
 	rep.CollectedAt = changed.Add(time.Second)
+	mustIngest(t, ctx, s, host, rep)
+	if _, ev := eventEvidence(t, ctx, d, host, "out:"+host+":nc:4444"); ev["pkg_updated"] != nil {
+		t.Fatalf("an unproven change marked the connection: %v", ev)
+	}
+
+	// The audit log now shows the package wrote it: the connection is marked.
+	rep = report(salt, conns(p), with(CollectorConfigs, []map[string]any{
+		{"path": "/etc/ssh/sshd_config", "sha256": sha('b'), "pkg": "openssh-server", "pkg_changed_at": changed},
+	}, ""), pkgWrote("/etc/ssh/sshd_config"))
+	rep.CollectedAt = changed.Add(2 * time.Second)
 	mustIngest(t, ctx, s, host, rep)
 	if _, ev := eventEvidence(t, ctx, d, host, "out:"+host+":nc:4444"); ev["pkg_updated"] != true {
 		t.Fatalf("evidence %v", ev)

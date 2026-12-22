@@ -15,7 +15,7 @@ export const COLLECTORS = [
 	{
 		name: "file_access",
 		label: "Sensitive file changes",
-		help: "Reports changes to files such as /etc/shadow and sudoers, and permission or owner changes by logged-in users under /etc and the system program folders. Needs the audit rules (Linux) or auditd (FreeBSD).",
+		help: "Reports changes to files such as /etc/shadow and sudoers, and permission or owner changes by logged-in users under /etc and the system program folders. On Debian and Ubuntu it also shows which PAM and sshd_config changes a package update made; with it off, such a change counts as the update only when its content matches what the package shipped, a check root can get past. Needs the audit rules (Linux) or auditd (FreeBSD).",
 	},
 	{
 		name: "tmp_exec",

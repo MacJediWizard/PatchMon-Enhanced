@@ -176,10 +176,166 @@ func validateFileHits(field string, hits []secFileHit) error {
 	return nil
 }
 
-// packageManagers are programs whose writes to watched files are package
-// installs and updates, not someone editing the file.
-var packageManagers = map[string]bool{"dpkg": true, "rpm": true, "apt": true, "apt-get": true, "dnf": true, "yum": true,
-	"microdnf": true, "zypper": true, "pkg": true, "apk": true, "pacman": true, "pkg-static": true}
+// pkgWriterPaths are package-manager programs that write only what the
+// packages they install hold, so their own writes to watched files are
+// package installs and updates, not someone editing the file. They match by
+// full path, as any program can be named dpkg. Programs that run package
+// code inside themselves are left out, as that code can write anything:
+// rpm and the tools that run it in-process (dnf, yum, zypper, microdnf),
+// through rpm --eval and Lua macros, and FreeBSD pkg and pkg-static,
+// through package Lua scripts.
+var pkgWriterPaths = map[string]bool{
+	"/usr/bin/dpkg": true, "/bin/dpkg": true,
+	"/usr/bin/pacman": true,
+	"/sbin/apk":       true, "/usr/sbin/apk": true,
+}
+
+// dpkgWriterPaths are the pkgWriterPaths the agent can check: it reports
+// local_pkgs when dpkg installed a package no apt source offers.
+var dpkgWriterPaths = map[string]bool{"/usr/bin/dpkg": true, "/bin/dpkg": true}
+
+// pkgAlwaysAlert reports whether a write to p alerts whoever made it, a
+// package program included: account files, sudo, ld.so.preload and root's
+// SSH keys, as a package can ship any of these, so dpkg -i of a crafted
+// package is a way to change them; and dpkg's own records (the agent sends
+// only the writes there that dpkg did not make), as an edited maintainer
+// script runs at the next update.
+func pkgAlwaysAlert(p string) bool {
+	switch p {
+	case "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers", "/etc/ld.so.preload":
+		return true
+	}
+	return strings.HasPrefix(p, "/etc/sudoers.d/") || p == "/etc/sudoers.d" ||
+		strings.HasPrefix(p, "/root/.ssh/") || p == "/root/.ssh" ||
+		strings.HasPrefix(p, "/var/lib/dpkg/")
+}
+
+// pkgScriptWrite reports whether a hit is a dpkg run, or a maintainer
+// script it started, writing a file the configs check also watches: PAM
+// and sshd_config. The agent sets pkg_op only from the audit exec chain
+// from dpkg or /proc ancestry to a script it logged, never from timing.
+func pkgScriptWrite(h secFileHit) bool {
+	return pkgGuardedConfig(h.Path) && (h.PkgOp || dpkgWriterPaths[h.Exe])
+}
+
+// pkgExplainedWrite reports whether a file_access hit is a package update,
+// so it raises no sensitive_file_change and is not scored. localPkgs is the
+// agent's local_pkgs: dpkg installed, in this read, a package version no
+// apt source offers, so a dpkg write may be a crafted package.
+//
+//   - Accounts, sudo, ld.so.preload and root's SSH keys: never.
+//   - PAM and sshd_config: only dpkg or a maintainer script (pkgScriptWrite),
+//     and only when no local package was installed. pacman, apk, pkg
+//     and rpm writes to them alert, as their packages cannot be checked.
+//   - Other watched files: pacman, apk or dpkg at its system path, dpkg
+//     only when no local package was installed. rpm and FreeBSD pkg run
+//     package code inside themselves, so their writes always alert.
+func pkgExplainedWrite(h secFileHit, localPkgs bool) bool {
+	switch {
+	case pkgAlwaysAlert(h.Path):
+		return false
+	case pkgGuardedConfig(h.Path):
+		return !localPkgs && pkgScriptWrite(h)
+	}
+	return pkgWriterPaths[h.Exe] && (!localPkgs || !dpkgWriterPaths[h.Exe])
+}
+
+// pkgTempSuffixes are the names package tools write next to a config before
+// moving it into place (dpkg, ucf, pam-auth-update) or keep beside it (rpm,
+// pacman, apk). A write to p plus one of these counts as a write to p.
+var pkgTempSuffixes = []string{
+	".dpkg-new", ".dpkg-old", ".dpkg-dist", ".dpkg-tmp",
+	".ucf-new", ".ucf-old", ".ucf-dist",
+	".pam-new", ".pam-old",
+	".rpmnew", ".rpmsave", ".rpmorig",
+	".pacnew", ".pacsave", ".apk-new",
+}
+
+// pkgTempOf returns the config a package tool's temporary file stands for
+// (sshd_config.ucf-new -> sshd_config), and false for any other name.
+func pkgTempOf(p string) (string, bool) {
+	for _, s := range pkgTempSuffixes {
+		if base, ok := strings.CutSuffix(p, s); ok && base != "" && !strings.HasSuffix(base, "/") {
+			return base, true
+		}
+	}
+	return "", false
+}
+
+// pkgGuardedConfig reports whether a path is one a package update is let
+// to change without an alert only with proof: a PAM file, or sshd_config
+// and the temporary files package tools write next to it
+// (sshd_config.ucf-new, sshd_config.dpkg-new). Other names beside it, the
+// sshd_config.d folder, and files in folders below /etc/pam.d (which PAM
+// does not read; the agent does not verify them either) are not.
+func pkgGuardedConfig(p string) bool {
+	if base, ok := pkgTempOf(p); ok {
+		p = base
+	}
+	name, ok := strings.CutPrefix(p, "/etc/pam.d/")
+	return (ok && name != "" && !strings.Contains(name, "/")) || p == "/etc/ssh/sshd_config"
+}
+
+// localPkgs is the read's local_pkgs. An agent that leaves it out (one
+// from before the field) does not check, so its dpkg writes prove nothing.
+func (f secFileAccessData) localPkgs() bool { return f.LocalPkgs == nil || *f.LocalPkgs }
+
+// pkgProven reports whether a package change to a PAM file or sshd_config
+// is shown to be the package's: by the audit log when file_access is on
+// (auditProof), else by the content check.
+func pkgProven(verified, auditProof, auditExplains bool) bool {
+	if auditProof {
+		return auditExplains
+	}
+	return verified
+}
+
+// pkgConfigWrites records, per written path, whether dpkg or a maintainer
+// script wrote it (pkg) and whether anything else did (other). It is the
+// audit proof that a package update, not someone else, changed a PAM file
+// or sshd_config.
+type pkgConfigWrites map[string]struct{ pkg, other bool }
+
+// newPkgConfigWrites builds the proof from one file_access read. A read
+// that installed a local package, or that was cut short (some writes left
+// out), proves nothing.
+func newPkgConfigWrites(f secFileAccessData) pkgConfigWrites {
+	if f.localPkgs() || f.Truncated {
+		return nil
+	}
+	w := pkgConfigWrites{}
+	for _, h := range f.Hits {
+		if h.Op == "attr" || !pkgGuardedConfig(h.Path) {
+			continue
+		}
+		e := w[h.Path]
+		if pkgScriptWrite(h) {
+			e.pkg = true
+		} else {
+			e.other = true
+		}
+		w[h.Path] = e
+	}
+	return w
+}
+
+// explains reports whether config path p was written by a package and by
+// nothing else. Writes to a package tool's temporary name next to it
+// (common-auth.pam-new, sshd_config.ucf-new) count for p; other names do
+// not.
+func (w pkgConfigWrites) explains(p string) bool {
+	pkg := false
+	for hp, e := range w {
+		if base, ok := pkgTempOf(hp); hp != p && (!ok || base != p) {
+			continue
+		}
+		if e.other {
+			return false
+		}
+		pkg = pkg || e.pkg
+	}
+	return pkg
+}
 
 // sensitiveFileSample is how many paths one event names.
 const sensitiveFileSample = 5
@@ -187,10 +343,13 @@ const sensitiveFileSample = 5
 // sensitiveFileEvents opens one sensitive_file_change per program per
 // report for writes to the pm_file watch list, so a run that touches many
 // files raises one alert. The event names the most-changed path and a
-// sample of the others. Package managers are left out. perm_changes are
-// not used here: they cover whole system folders, and config_perm_change
-// already reports watched files whose mode or owner changed.
-func sensitiveFileEvents(hostID string, hits []secFileHit) []secEvent {
+// sample of the others. Package updates are left out (pkgExplainedWrite);
+// the configs check lists those changes and takes them into the baseline
+// only when the package explains them.
+// perm_changes are not used here: they cover whole system folders, and
+// config_perm_change already reports watched files whose mode or owner
+// changed.
+func sensitiveFileEvents(hostID string, hits []secFileHit, localPkgs bool) []secEvent {
 	type group struct {
 		ev    map[string]any
 		paths []string
@@ -198,7 +357,7 @@ func sensitiveFileEvents(hostID string, hits []secFileHit) []secEvent {
 	var order []string
 	groups := map[string]*group{}
 	for _, h := range hits {
-		if h.Exe != "" && packageManagers[path.Base(h.Exe)] {
+		if pkgExplainedWrite(h, localPkgs) {
 			continue
 		}
 		key := "sfc:" + hostID + ":" + boundProcessKey(h.Exe)

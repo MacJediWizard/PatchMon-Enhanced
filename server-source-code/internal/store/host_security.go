@@ -156,6 +156,14 @@ type secFileAccessData struct {
 	PermChanges []secFileHit `json:"perm_changes"`
 	// RulesVersion: see secPrivescData.
 	RulesVersion *int `json:"rules_version,omitempty"`
+	// LocalPkgs: dpkg installed, in this read, a package version no apt
+	// source offers (or the agent could not tell), or something other than
+	// dpkg wrote to /var/lib/dpkg/info. dpkg writes are then not taken as
+	// package updates. Older agents omit it; see localPkgs.
+	LocalPkgs *bool `json:"local_pkgs"`
+	// Truncated: the agent left hits out (more than it sends). Such a read
+	// is no proof that only a package wrote a file.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // secFileHit is one watched file and the program that changed it. User is
@@ -166,6 +174,10 @@ type secFileHit struct {
 	User  string `json:"user"`
 	Op    string `json:"op"`
 	Count int    `json:"count"`
+	// PkgOp: a dpkg maintainer script, or a program one started, made the
+	// change (the agent's audit exec chain from dpkg, or /proc ancestry to
+	// such a script). Older agents omit it. See pkgExplainedWrite.
+	PkgOp bool `json:"pkg_op"`
 }
 
 type secTmpExecData struct {
@@ -200,7 +212,21 @@ type secConfig struct {
 	// Mtime is the file's modified time (RFC 3339), shown but never part of
 	// the baseline key. Older agents leave it empty.
 	Mtime string `json:"mtime"`
+	// PkgVerified: the content is what Pkg shipped, and Pkg came from a
+	// trusted source (an apt source offers that version, or an imported
+	// key signed the rpm). Only PAM and sshd_config; older agents omit it.
+	PkgVerified bool `json:"pkg_verified"`
+	// PkgDB is the package database that verified it: "dpkg" or "rpm"
+	// ("" from older agents). See rpmVerified.
+	PkgDB string `json:"pkg_db"`
 }
+
+// rpmVerified reports whether rpm verified a config's content: the file
+// matches the digest in a package signed by an imported key. rpm hosts
+// leave no package-script trail in the audit log (rpm runs scriptlets
+// through a shell the log cannot tell apart), so for them that check is
+// the proof even with file_access on.
+func (c secConfig) rpmVerified() bool { return c.PkgVerified && c.PkgDB == "rpm" }
 
 type secProcessData struct {
 	Total   int         `json:"total"`
@@ -1454,6 +1480,25 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	baselineOnly := map[string]float64{}
 	var prune [][2]string // superseded (kind, key) to delete
 	win := pkgWindow{lastSeenByPath: lastSeenByPath, seenAt: seenAt, collectedAt: rep.CollectedAt, slack: 2 * interval}
+	// PAM and sshd_config are taken into the baseline after a package change
+	// only when the agent shows the package wrote them; the package change
+	// time alone comes from the host. With file_access on, the proof is this
+	// report's audit hits showing only dpkg or a maintainer script writing
+	// them (pkgConfigWrites). The content check (pkg_verified) is not enough
+	// there: it trusts the dpkg and ucf records and apt sources, which root
+	// can rewrite. A file_access read that failed or proves nothing does
+	// not fall back to it, so stopping auditd gains nothing. With file_access
+	// off, or on an agent that cannot run it, the content check is the only
+	// proof, and on rpm hosts it is the proof either way (rpmVerified).
+	fa, faSent := rep.Collectors[CollectorFileAccess]
+	auditProof := enabled[CollectorFileAccess] && (!faSent || fa.Status != security.CollectorUnsupported)
+	var pkgWrites pkgConfigWrites
+	if c, ok := rep.Collectors[CollectorFileAccess]; ok && enabled[CollectorFileAccess] && c.Status == security.CollectorOK && len(c.Data) > 0 {
+		var f secFileAccessData
+		if json.Unmarshal(c.Data, &f) == nil {
+			pkgWrites = newPkgConfigWrites(f)
+		}
+	}
 	for name := range enabled {
 		c, ok := rep.Collectors[name]
 		if reason, late := securityLateCollectors[name]; !ok && late {
@@ -1587,6 +1632,11 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 			}
 			total := 0
 			for _, h := range f.Hits {
+				if pkgExplainedWrite(h, f.localPkgs()) {
+					// A package update, as in sensitiveFileEvents: counted, not scored.
+					total += max(h.Count, 1)
+					continue
+				}
 				in.SensitiveFiles = append(in.SensitiveFiles, h.Path)
 				in.SensitiveExes[h.Path] = append(in.SensitiveExes[h.Path], h.Exe)
 				total += max(h.Count, 1)
@@ -1600,7 +1650,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 				}
 				metrics["perm_change_count"] = float64(permTotal)
 			}
-			events = append(events, sensitiveFileEvents(hostID, f.Hits)...)
+			events = append(events, sensitiveFileEvents(hostID, f.Hits, f.localPkgs())...)
 			detail.FileAccess = fileAccessView(&f)
 		case CollectorTmpExec:
 			var t secTmpExecData
@@ -1752,6 +1802,12 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 						map[string]any{"path": cf.Path, "mode": cf.Mode, "owner": cf.Owner}})
 				}
 				updated := win.explains("config", CollectorConfigs, cf.Path, cf.Pkg, cf.PkgChangedAt)
+				unproven := false
+				if updated && pkgGuardedConfig(cf.Path) && !pkgProven(cf.PkgVerified, auditProof && !cf.rpmVerified(), pkgWrites.explains(cf.Path)) {
+					// The package changed, but nothing shows it wrote this
+					// file.
+					updated, unproven = false, true
+				}
 				if updated {
 					in.Context.UpdatedPackages[cf.Pkg] = true
 				}
@@ -1764,13 +1820,18 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 					touch = append(touch, [2]string{"config", key})
 					continue
 				}
-				in.ConfigChanges = append(in.ConfigChanges, security.ConfigChange{Path: cf.Path, Pkg: cf.Pkg})
+				in.ConfigChanges = append(in.ConfigChanges, security.ConfigChange{Path: cf.Path, Pkg: cf.Pkg, Unproven: unproven})
 				if updated {
 					touch = append(touch, [2]string{"config", key})
 					continue
 				}
 				clean = false
 				drift := map[string]any{"path": cf.Path, "sha256": cf.SHA256, "mode": cf.Mode, "owner": cf.Owner, "pkg": cf.Pkg}
+				if unproven {
+					// Keeps pkg_updated off below even when the package
+					// updated other files.
+					drift["pkg_unproven"] = true
+				}
 				if attr.mtime != "" {
 					drift["mtime"] = attr.mtime
 				}
@@ -2018,7 +2079,7 @@ func (s *SecurityStore) ingest(ctx context.Context, q *db.Queries, hostID string
 	// upsert keeps a stored flag and drops a new one on an event first seen
 	// outside the package window, so an old event never gains it later.
 	for _, e := range events {
-		if pkg, _ := e.evidence["pkg"].(string); pkg != "" && in.Context.UpdatedPackages[pkg] {
+		if pkg, _ := e.evidence["pkg"].(string); pkg != "" && in.Context.UpdatedPackages[pkg] && e.evidence["pkg_unproven"] != true {
 			e.evidence["pkg_updated"] = true
 		}
 	}
