@@ -351,6 +351,12 @@ func TestHostHealth_GroupDrift(t *testing.T) {
 	}
 	// web1 lacks four common packages and runs another version of the fifth.
 	e.installPackage(e.host, pkgs[4], "0.9")
+	// Winget and Windows Update rows for common packages do not count as having them.
+	wingetRow, wuaRow := uuid.NewString(), uuid.NewString()
+	e.sql(`INSERT INTO host_packages (id, host_id, package_id, current_version, winget_id) VALUES ($1, $2, $3, '1.0', 'Vendor.Auditd')`,
+		wingetRow, e.host, pkgs[0])
+	e.sql(`INSERT INTO host_packages (id, host_id, package_id, current_version, wua_guid) VALUES ($1, $2, $3, '1.0', 'c0ffee00-0000-4000-8000-000000000001')`,
+		wuaRow, e.host, pkgs[1])
 	for _, h := range peers {
 		e.sql(`INSERT INTO host_security_configs (host_id, path, sha256) VALUES ($1, '/etc/ssh/sshd_config', 'aaa')`, h)
 	}
@@ -369,6 +375,7 @@ func TestHostHealth_GroupDrift(t *testing.T) {
 	}
 
 	// web1 gets the missing packages: 2 differences left, under 5.
+	e.sql(`DELETE FROM host_packages WHERE id IN ($1, $2)`, wingetRow, wuaRow)
 	for _, id := range pkgs[:4] {
 		e.installPackage(e.host, id, "1.0")
 	}

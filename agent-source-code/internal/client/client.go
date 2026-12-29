@@ -42,6 +42,17 @@ func IsSkipSSLVerifyEnvSet() bool {
 	return v == "true" || v == "1"
 }
 
+// StatusError is a reply from the server with a status other than 200.
+type StatusError struct {
+	Op   string
+	Code int
+	Body string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s request failed with status %d: %s", e.Op, e.Code, e.Body)
+}
+
 // New creates a new HTTP client
 func New(configMgr *config.Manager, logger *logrus.Logger) *Client {
 	client := resty.New()
@@ -105,7 +116,7 @@ func (c *Client) Ping(ctx context.Context, req *models.PingRequest) (*models.Pin
 
 	if resp.StatusCode() != 200 {
 		c.logger.WithField("response", resp.String()).Debug("Full error response from ping request")
-		return nil, fmt.Errorf("ping request failed with status %d: %s", resp.StatusCode(), truncateResponse(resp.String(), 200))
+		return nil, &StatusError{Op: "ping", Code: resp.StatusCode(), Body: truncateResponse(resp.String(), 200)}
 	}
 
 	result, ok := resp.Result().(*models.PingResponse)

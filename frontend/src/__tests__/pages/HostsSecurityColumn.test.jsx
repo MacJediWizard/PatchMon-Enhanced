@@ -158,7 +158,9 @@ const rowOrder = () => {
 		.filter((n, i, all) => all.indexOf(n) === i);
 };
 
-describe("Hosts table security column", () => {
+// Each test renders the whole Hosts page, which takes seconds in jsdom: the
+// 5 s default timed out when the pre-commit hook ran the Go checks alongside.
+describe("Hosts table security column", { timeout: 15000 }, () => {
 	it("hides the Security column by default", async () => {
 		renderHosts();
 		await screen.findAllByText("high-risk");

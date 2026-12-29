@@ -199,7 +199,11 @@ WITH members AS (
     FROM members mb
     JOIN common c ON c.group_id = mb.group_id AND c.os_type = mb.os_type
     JOIN packages pkg ON pkg.id = c.package_id
-    LEFT JOIN pkgs pk ON pk.group_id = mb.group_id AND pk.host_id = mb.host_id AND pk.package_id = c.package_id
+    -- Join host_packages directly (unique on host_id, package_id) rather than
+    -- the pkgs CTE: a CTE scan has no index, so the planner fell back to a
+    -- nested loop over every pkgs row (about 8 s for 9 hosts).
+    LEFT JOIN host_packages pk ON pk.host_id = mb.host_id AND pk.package_id = c.package_id
+        AND pk.wua_guid IS NULL AND pk.winget_id IS NULL
 )
 SELECT ph.group_id, g.name AS group_name, ph.host_id, h.friendly_name, h.hostname,
        COUNT(*) FILTER (WHERE ph.missing)::BIGINT AS missing,
