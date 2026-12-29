@@ -17,7 +17,10 @@ const (
 	rebootCancelledAfter = 5 * time.Minute
 )
 
-var errRebootPending = errors.New("a restart is already pending on this host")
+var (
+	errRebootPending   = errors.New("a restart is already pending on this host")
+	errAgentRestarting = errors.New("the agent is restarting, retry shortly")
+)
 
 var (
 	// rebootDue is guarded by patchUpdateMu. Zero means no restart was requested.
@@ -42,6 +45,9 @@ func patchRefusalReason() string {
 	defer patchUpdateMu.Unlock()
 	if rebootPendingLocked() {
 		return msgRebootPending
+	}
+	if agentRestarting || agentRestartDeferred {
+		return msgAgentRestarting
 	}
 	return msgAgentUpdating
 }
@@ -83,6 +89,9 @@ func scheduleReboot(delayMinutes int, reason string, ownRuns int) error {
 	case agentUpdating:
 		patchUpdateMu.Unlock()
 		return errors.New("the agent is updating, retry shortly")
+	case agentRestarting:
+		patchUpdateMu.Unlock()
+		return errAgentRestarting
 	case rebootPendingLocked():
 		patchUpdateMu.Unlock()
 		return errRebootPending
@@ -94,6 +103,8 @@ func scheduleReboot(delayMinutes int, reason string, ownRuns int) error {
 		patchUpdateMu.Lock()
 		rebootDue = time.Time{}
 		patchUpdateMu.Unlock()
+		// Work deferred behind this host restart would otherwise wait out its window.
+		applyDeferredWork()
 		return err
 	}
 	return nil

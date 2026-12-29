@@ -44,6 +44,10 @@ func TestRebootRefusedDuringPatchRunOrAgentUpdate(t *testing.T) {
 func TestPendingRebootBlocksRunsUpdatesAndRepeats(t *testing.T) {
 	updates := stubAgentUpdater(t)
 	calls := stubReboot(t, nil)
+	var retry func()
+	prevWindow := afterRebootWindow
+	afterRebootWindow = func(_ time.Duration, f func()) { retry = f }
+	t.Cleanup(func() { afterRebootWindow = prevWindow })
 	if err := requestReboot(10, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -53,8 +57,8 @@ func TestPendingRebootBlocksRunsUpdatesAndRepeats(t *testing.T) {
 	if patchRefusalReason() != msgRebootPending {
 		t.Fatal("wrong refusal reason")
 	}
-	if _, err := updateAgentUnlessPatching(); err == nil || *updates != 0 {
-		t.Fatal("an agent update ran with a restart pending")
+	if deferred, err := updateAgentUnlessPatching(); !deferred || err != nil || *updates != 0 {
+		t.Fatalf("update with a restart pending: deferred=%v err=%v updates=%d", deferred, err, *updates)
 	}
 	if requestReboot(1, "") == nil || *calls != 1 {
 		t.Fatal("a second restart was accepted")
@@ -64,6 +68,13 @@ func TestPendingRebootBlocksRunsUpdatesAndRepeats(t *testing.T) {
 	patchUpdateMu.Lock()
 	rebootDue = time.Now().Add(-rebootCancelledAfter - time.Second)
 	patchUpdateMu.Unlock()
+	if retry == nil {
+		t.Fatal("no retry scheduled for the update deferred behind the restart")
+	}
+	retry()
+	if *updates != 1 {
+		t.Fatalf("deferred update ran %d times after the restart lapsed, want 1", *updates)
+	}
 	end, ok := beginPatchRun()
 	if !ok {
 		t.Fatal("a cancelled restart blocks patch runs forever")
@@ -71,6 +82,46 @@ func TestPendingRebootBlocksRunsUpdatesAndRepeats(t *testing.T) {
 	end()
 	if patchRefusalReason() != msgAgentUpdating {
 		t.Fatal("wrong refusal reason after the restart lapsed")
+	}
+}
+
+// A host restart that fails to schedule unblocks work deferred behind it at once,
+// instead of leaving it to wait out the restart window.
+func TestFailedRebootRunsDeferredWork(t *testing.T) {
+	stubAgentUpdater(t)
+	restarts := stubAgentRestarter(t)
+	afterRebootWindow = func(time.Duration, func()) {}
+	stubReboot(t, errors.New("shutdown failed"))
+	prev := executeReboot
+	executeReboot = func(d int, r string) error {
+		if deferred, _ := restartAgentUnlessPatching(); !deferred {
+			t.Error("restart not deferred while the host restart was being scheduled")
+		}
+		return prev(d, r)
+	}
+	if requestReboot(1, "") == nil {
+		t.Fatal("failed host restart reported as scheduled")
+	}
+	if restarts.Load() != 1 {
+		t.Errorf("restarts %d, want 1", restarts.Load())
+	}
+}
+
+// A host restart is not scheduled while the agent restarts.
+func TestRebootRefusedDuringAgentRestart(t *testing.T) {
+	stubAgentUpdater(t)
+	restarts := stubAgentRestarter(t)
+	calls := stubReboot(t, nil)
+	agentRestarter = func() error {
+		restarts.Add(1)
+		if requestReboot(1, "") == nil {
+			t.Error("a host restart was accepted during an agent restart")
+		}
+		return errors.New("no service manager")
+	}
+	_, _ = restartAgentUnlessPatching()
+	if *calls != 0 || restarts.Load() != 1 {
+		t.Errorf("shutdown ran %d times, restarts %d", *calls, restarts.Load())
 	}
 }
 

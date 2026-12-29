@@ -116,14 +116,54 @@ func appendAgentKnownHost(path, hostname string, key ssh.PublicKey) error {
 	return err
 }
 
+// fetchStartupSettings syncs the interval and integration settings from the server
+// into config.yml. It returns the interval to use, and fetchFailed when either fetch
+// failed, so the startup catch-up runs once the server answers.
+func fetchStartupSettings(ctx context.Context, httpClient *client.Client, intervalMinutes int) (int, bool) {
+	fetchFailed := false
+	// Fetch interval from server and update config if different
+	if resp, err := httpClient.GetUpdateInterval(ctx); err == nil && resp.UpdateInterval > 0 {
+		if resp.UpdateInterval != intervalMinutes {
+			logger.WithFields(logutil.SanitizeMap(map[string]interface{}{
+				"config_interval": intervalMinutes,
+				"server_interval": resp.UpdateInterval,
+			})).Info("Server interval differs from config, updating config.yml")
+
+			if err := cfgManager.SetUpdateInterval(resp.UpdateInterval); err != nil {
+				logger.WithError(err).Warn("Failed to save interval to config.yml")
+			} else {
+				intervalMinutes = resp.UpdateInterval
+				logger.WithField("interval", intervalMinutes).Info("Updated interval in config.yml")
+			}
+		}
+		applyAptDisableRetries(resp.AptDisableRetries)
+	} else if err != nil {
+		fetchFailed = true
+		logger.WithError(err).Warn("Failed to fetch interval from server, using config value")
+	}
+
+	// Fetch integration status from server and sync with config.yml
+	logger.Info("Syncing integration status from server...")
+	if integrationResp, err := httpClient.GetIntegrationStatus(ctx); err == nil && integrationResp.Success {
+		syncIntegrationStatus(integrationResp)
+	} else {
+		fetchFailed = true
+		if err == nil {
+			err = errors.New("server reported failure")
+		}
+		logger.WithError(err).Warn("Failed to fetch integration status from server, using config values")
+	}
+	return intervalMinutes, fetchFailed
+}
+
 // syncIntegrationStatus reconciles config.yml with the integration state the
-// server reports at startup.
+// server reports at startup, and reports whether it changed anything.
 //
 // Compliance is three-state on the server (disabled / on-demand / enabled) but
 // only two-state in the integrations map, so the boolean alone cannot say
 // whether scans are scheduled. It is synced from compliance_mode, and the
 // boolean is used only for a server too old to send that field.
-func syncIntegrationStatus(integrationResp *models.IntegrationStatusResponse) {
+func syncIntegrationStatus(integrationResp *models.IntegrationStatusResponse) bool {
 	configUpdated := false
 	serverComplianceMode, serverSentComplianceMode := config.ParseComplianceMode(integrationResp.ComplianceMode)
 	if integrationResp.ComplianceMode != "" && !serverSentComplianceMode {
@@ -213,6 +253,7 @@ func syncIntegrationStatus(integrationResp *models.IntegrationStatusResponse) {
 	} else {
 		logger.Debug("Integration status matches config, no update needed")
 	}
+	return configUpdated
 }
 
 // runServiceLoop is the main service loop. stopCh signals shutdown (nil = run forever on Unix)
@@ -272,33 +313,7 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 		logger.WithField("interval", intervalMinutes).Info("Loaded interval from config.yml")
 	}
 
-	// Fetch interval from server and update config if different
-	if resp, err := httpClient.GetUpdateInterval(ctx); err == nil && resp.UpdateInterval > 0 {
-		if resp.UpdateInterval != intervalMinutes {
-			logger.WithFields(logutil.SanitizeMap(map[string]interface{}{
-				"config_interval": intervalMinutes,
-				"server_interval": resp.UpdateInterval,
-			})).Info("Server interval differs from config, updating config.yml")
-
-			if err := cfgManager.SetUpdateInterval(resp.UpdateInterval); err != nil {
-				logger.WithError(err).Warn("Failed to save interval to config.yml")
-			} else {
-				intervalMinutes = resp.UpdateInterval
-				logger.WithField("interval", intervalMinutes).Info("Updated interval in config.yml")
-			}
-		}
-		applyAptDisableRetries(resp.AptDisableRetries)
-	} else if err != nil {
-		logger.WithError(err).Warn("Failed to fetch interval from server, using config value")
-	}
-
-	// Fetch integration status from server and sync with config.yml
-	logger.Info("Syncing integration status from server...")
-	if integrationResp, err := httpClient.GetIntegrationStatus(ctx); err == nil && integrationResp.Success {
-		syncIntegrationStatus(integrationResp)
-	} else if err != nil {
-		logger.WithError(err).Warn("Failed to fetch integration status from server, using config values")
-	}
+	intervalMinutes, startupFetchFailed := fetchStartupSettings(ctx, httpClient, intervalMinutes)
 
 	// Load or calculate offset based on api_id to stagger reporting times
 	var offset time.Duration
@@ -330,22 +345,18 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 		}
 	}
 
+	messages := make(chan wsMsg, 10)
+
 	// Send startup ping to notify server that agent has started
 	logger.Info("Agent starting up, notifying server...")
-	// Startup ping uses nil request body — no hashes available yet (collectors
-	// haven't run), and metrics will ride on the first tick's check-in.
-	// Server treats this empty-body ping as a legacy heartbeat.
-	if resp, err := httpClient.Ping(ctx, nil); err != nil {
-		logger.WithError(err).Warn("startup ping failed, will retry")
-	} else {
-		recordServerCapabilities(resp)
-		logger.Info("Startup notification sent to server")
-		reconcileHostID(resp.HostID)
-	}
+	// Cancelled when runServiceLoop returns on stop. The catch-up work runs in
+	// the service loop, so it stops with the service too.
+	startupCtx, cancelStartup := context.WithCancel(ctx)
+	defer cancelStartup()
+	initialReport, _ := startStartup(startupCtx, httpClient, startupFetchFailed, sendReport, messages)
 
 	// Start websocket loop FIRST so agent appears online immediately
 	logger.Info("Establishing WebSocket connection...")
-	messages := make(chan wsMsg, 10)
 	dockerEvents := make(chan interface{}, 100)
 	go wsLoop(messages)
 	go consumeDockerEvents(ctx, dockerEvents)
@@ -361,14 +372,7 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 	}()
 
 	// Run initial report in background so it doesn't block WebSocket
-	go func() {
-		logger.Info("Sending initial report on startup (background)...")
-		if err := sendReport(false); err != nil {
-			logger.WithError(err).Warn("initial report failed")
-		} else {
-			logger.Info("Initial report sent successfully")
-		}
-	}()
+	go initialReport()
 
 	// Security watchdog: idle until the server enables it for this host.
 	secCtx, secCancel := context.WithCancel(ctx)
@@ -438,6 +442,9 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 		case m := <-messages:
 			switch m.kind {
 			case "settings_update":
+				if !acceptSettingsUpdate(m) {
+					break
+				}
 				if m.interval > 0 && m.interval != currentInterval {
 					// Save new interval to config.yml
 					if err := cfgManager.SetUpdateInterval(m.interval); err != nil {
@@ -496,6 +503,8 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 				if err := sendReport(false); err != nil {
 					logger.WithError(err).Warn("report_now failed")
 				}
+			case msgStartupCheckIn:
+				runStartupWork(ctx, m)
 			case "update_agent":
 				if _, err := updateAgentUnlessPatching(); err != nil {
 					logger.WithError(err).Warn("update_agent failed")
@@ -699,10 +708,9 @@ func runServiceLoop(stopCh <-chan struct{}) error {
 					}
 				}(m)
 			case "apply_config":
+				integrationGen.Add(1)
 				if err := applyConfig(m.applyConfig); err != nil {
 					logger.WithError(err).Warn("apply_config failed")
-				} else {
-					logger.Info("apply_config completed, service will restart")
 				}
 			case "ssh_proxy":
 				logger.WithField("session_id", logutil.Sanitize(m.sshProxySessionID)).Info("Handling SSH proxy connection request")
@@ -1399,6 +1407,13 @@ type wsMsg struct {
 	containerName             string                 // For docker_image_scan: Docker container to scan
 	scanAllImages             bool                   // For docker_image_scan: scan all images on system
 	applyConfig               map[string]interface{} // For apply_config: full config to apply
+
+	// For startup_check_in: integration settings fetched late, nil if not fetched.
+	integrationStatus *models.IntegrationStatusResponse
+	// Set by resyncAfterLateStartup: the loop applies its settings_update or
+	// integrationStatus only if no newer push arrived since fetchedAtGen was read.
+	fromResync   bool
+	fetchedAtGen uint64
 	// SSH proxy fields
 	sshProxySessionID  string // Unique session ID for SSH proxy
 	sshProxyHost       string // SSH target host
@@ -3203,8 +3218,13 @@ func applyConfig(cfg map[string]interface{}) error {
 	}
 	logger.WithFields(logutil.SanitizeMap(map[string]interface{}{"openscap": openscap, "docker_bench": dockerBench})).Info("Compliance scanner toggles updated")
 
-	logger.Info("Config updated, restarting patchmon-agent service...")
-	return restartService("", "")
+	logger.Info("Config updated, restarting patchmon-agent service to apply it")
+	// A restart would kill a running patch run, so it waits for the run to end.
+	deferred, err := restartAgentUnlessPatching()
+	if deferred && err == nil {
+		logger.Info("Config saved; the agent restarts to apply it once nothing blocks the restart (see the previous line)")
+	}
+	return err
 }
 
 // sendComplianceProgress sends a progress update via the global channel
